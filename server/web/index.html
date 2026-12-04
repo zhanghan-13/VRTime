@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VR Time · 云端 VR 时光看板</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --panel: #141a24;
+      --panel-alt: #10151f;
+      --border: #222b3b;
+      --text: #edf2f7;
+      --text-2: #8e9bb0;
+      --text-3: #64748b;
+      --accent: #39d353;
+      --accent-dim: #238636;
+      --stream: #c084fc;
+      --quest: #60a5fa;
+      --pico: #fbbf24;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    .num { font-variant-numeric: tabular-nums; }
+    .layout { max-width: 1180px; margin: 0 auto; padding: 24px 20px 48px; }
+    .topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; padding-bottom: 18px; border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand-icon {
+      width: 34px; height: 34px; border-radius: 9px; background: #16202f;
+      border: 1px solid #2b374c; display: grid; place-items: center;
+    }
+    .brand h1 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -0.02em; }
+    .brand small { color: var(--text-2); font-size: 12px; display: block; }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .seg {
+      display: inline-flex; background: #111620; border: 1px solid var(--border);
+      border-radius: 9px; padding: 3px; gap: 3px;
+    }
+    .seg button, .btn {
+      background: transparent; color: var(--text-2); border: 1px solid transparent;
+      border-radius: 6px; padding: 6px 12px; font-size: 12px; font-weight: 500;
+      cursor: pointer; transition: 120ms ease; text-decoration: none;
+    }
+    .seg button:hover, .btn:hover { color: var(--text); background: #1a2232; }
+    .seg button.active { background: #223045; color: var(--text); }
+    .btn { border-color: #2b374c; background: #151c29; color: var(--text); }
+    .btn-primary { background: var(--accent-dim); border-color: #2ea043; color: #fff; }
+    .btn-primary:hover { background: #2ea043; }
+    .token-bar {
+      margin-top: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+      padding: 12px 14px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    }
+    .token-bar input {
+      flex: 1; min-width: 200px; background: #0c1017; border: 1px solid #273246;
+      color: var(--text); padding: 7px 10px; border-radius: 7px; font-family: monospace; font-size: 12px;
+    }
+    .panel {
+      margin-top: 16px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    }
+    .stats-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    }
+    .stat-item {
+      padding: 15px 18px; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border);
+    }
+    .stat-label { font-size: 12px; color: var(--text-2); }
+    .stat-val { font-size: 22px; font-weight: 600; margin-top: 4px; }
+    .stat-sub { font-size: 12px; color: var(--text-3); margin-top: 2px; }
+    .heatmap-box { padding: 16px 18px; }
+    .section-head {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 8px; margin-bottom: 12px;
+    }
+    .section-head h2 { margin: 0; font-size: 14px; font-weight: 600; }
+    .heatmap-scroll { overflow-x: auto; padding-bottom: 4px; }
+    .heatmap-wrap { display: inline-flex; gap: 8px; align-items: flex-start; }
+    .weekdays {
+      display: grid; grid-template-rows: repeat(7, 13px); gap: 4px;
+      padding-top: 20px; font-size: 11px; color: var(--text-3);
+    }
+    .months { display: flex; gap: 4px; height: 18px; font-size: 11px; color: var(--text-2); margin-bottom: 2px; }
+    .month-cell { width: 13px; white-space: nowrap; }
+    .grid-cols { display: flex; gap: 4px; }
+    .grid-col { display: flex; flex-direction: column; gap: 4px; }
+    .cell {
+      width: 13px; height: 13px; border-radius: 3px; cursor: pointer;
+      transition: transform 120ms ease;
+    }
+    .cell:hover { transform: scale(1.22); }
+    .cell.selected { outline: 2px solid #edf2f7; outline-offset: 1px; }
+    .split { display: grid; grid-template-columns: 7fr 5fr; gap: 16px; margin-top: 16px; }
+    @media (max-width: 900px) { .split { grid-template-columns: 1fr; } }
+    .box { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
+    .session-row {
+      display: flex; justify-content: space-between; align-items: center; gap: 12px;
+      padding: 10px 12px; background: var(--panel-alt); border: 1px solid #1e2736;
+      border-radius: 9px; margin-top: 8px;
+    }
+    .tag {
+      display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 4px;
+      margin-left: 6px; vertical-align: middle;
+    }
+    .tag-stream { background: #241935; color: #d8b4fe; border: 1px solid #3e275e; }
+    .tag-quest { background: #162236; color: var(--quest); }
+    .tag-pico { background: #2b2111; color: var(--pico); }
+    .bar-row { margin-top: 12px; }
+    .bar-head { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 5px; }
+    .bar-track { height: 6px; border-radius: 99px; background: #1d2534; overflow: hidden; }
+    .bar-fill { height: 100%; border-radius: 99px; }
+    .muted { color: var(--text-2); font-size: 12px; }
+    .empty { padding: 28px 12px; text-align: center; color: var(--text-3); font-size: 12px; }
+    .status-msg { font-size: 12px; color: var(--accent); }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <div class="topbar">
+      <div class="brand">
+        <div class="brand-icon">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#39D353" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="7" width="20" height="10" rx="4"></rect>
+            <path d="M9.5 17l1.3-2.6a1.4 1.4 0 0 1 2.4 0L14.5 17"></path>
+            <circle cx="8" cy="12" r="1.2" fill="#39D353"></circle>
+            <circle cx="16" cy="12" r="1.2" fill="#39D353"></circle>
+          </svg>
+        </div>
+        <div>
+          <h1>VR Time</h1>
+          <small id="devices-line">Meta Quest · PICO · PCVR 串流多端同步</small>
+        </div>
+      </div>
+      <div class="controls">
+        <div class="seg" id="filter-seg">
+          <button data-mode="all" class="active">全部设备</button>
+          <button data-mode="quest">Meta Quest</button>
+          <button data-mode="pico">PICO</button>
+          <button data-mode="streaming">仅串流</button>
+        </div>
+        <a href="/emulator" id="btn-emu-link" class="btn" style="display:none;border-color:#23452e;background:#16291d;color:#39d353;">打开安卓模拟器</a>
+        <button class="btn" id="btn-export-json">导出 JSON</button>
+        <button class="btn" id="btn-export-csv">导出 CSV</button>
+        <a href="https://github.com/zhanghan-13/vr-time" target="_blank" rel="noopener" class="btn">GitHub</a>
+        <button class="btn btn-primary" id="btn-refresh">刷新</button>
+      </div>
+    </div>
+
+    <div class="token-bar">
+      <span class="muted">同步口令：</span>
+      <input id="token-input" type="password" placeholder="输入同步口令（本地默认 vrtime-demo-key）" />
+      <button class="btn" id="btn-save-token">加载数据</button>
+      <button class="btn" id="btn-seed">注入示例数据</button>
+      <span id="status-msg" class="status-msg"></span>
+    </div>
+
+    <div class="panel stats-grid">
+      <div class="stat-item">
+        <div class="stat-label">今日游玩</div>
+        <div class="stat-val num" id="s-today">--</div>
+        <div class="stat-sub num" id="s-today-sub">0 次会话</div>
+      </div>
+      <div class="stat-item">
+        <div class="stat-label">近 7 天</div>
+        <div class="stat-val num" id="s-7d">--</div>
+        <div class="stat-sub num" id="s-7d-sub">日均 --</div>
+      </div>
+      <div class="stat-item">
+        <div class="stat-label">近半年总计</div>
+        <div class="stat-val num" id="s-total">--</div>
+        <div class="stat-sub num" id="s-total-sub">活跃 0 天</div>
+      </div>
+      <div class="stat-item">
+        <div class="stat-label">连续打卡</div>
+        <div class="stat-val num" style="color:var(--accent)" id="s-streak">0 天</div>
+        <div class="stat-sub num" id="s-streak-sub">最长 0 天</div>
+      </div>
+      <div class="stat-item">
+        <div class="stat-label">串流占比</div>
+        <div class="stat-val num" style="color:var(--stream)" id="s-stream">0%</div>
+        <div class="stat-sub num" id="s-stream-sub">0m</div>
+      </div>
+    </div>
+
+    <div class="panel heatmap-box">
+      <div class="section-head">
+        <h2>VR 活跃热力图（近 26 周）</h2>
+        <div class="muted" style="display:flex;align-items:center;gap:5px;">
+          <span>少</span>
+          <span class="cell" style="background:#1a212e;cursor:default"></span>
+          <span class="cell" style="background:#0e4429;cursor:default"></span>
+          <span class="cell" style="background:#006d32;cursor:default"></span>
+          <span class="cell" style="background:#26a641;cursor:default"></span>
+          <span class="cell" style="background:#39d353;cursor:default"></span>
+          <span>多</span>
+        </div>
+      </div>
+      <div class="heatmap-scroll">
+        <div class="heatmap-wrap">
+          <div class="weekdays">
+            <span></span><span>一</span><span></span><span>三</span><span></span><span>五</span><span></span>
+          </div>
+          <div>
+            <div class="months" id="hm-months"></div>
+            <div class="grid-cols" id="hm-grid"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="split">
+      <div class="box">
+        <div class="section-head">
+          <h2 id="day-heading">当日游玩明细</h2>
+          <span class="muted num" id="day-meta"></span>
+        </div>
+        <div id="day-list"><div class="empty">加载中...</div></div>
+      </div>
+      <div class="box">
+        <div class="section-head">
+          <h2>最常游玩应用</h2>
+          <span class="muted">按累计时长</span>
+        </div>
+        <div id="apps-list"><div class="empty">暂无数据</div></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let mode = "all";
+    let selectedDate = "";
+    let token = localStorage.getItem("vrtime_token") || "vrtime-demo-key";
+    document.getElementById("token-input").value = token;
+
+    function fmtMs(ms) {
+      const mins = Math.round((ms || 0) / 60000);
+      if (mins <= 0) return "0m";
+      const h = Math.floor(mins / 60);
+      const m = mins % 60;
+      if (h === 0) return `${m}m`;
+      if (m === 0) return `${h}h`;
+      return `${h}h ${m}m`;
+    }
+
+    function heatColor(ms) {
+      const m = (ms || 0) / 60000;
+      if (m <= 0) return "#1a212e";
+      if (m < 30) return "#0e4429";
+      if (m < 60) return "#006d32";
+      if (m < 120) return "#26a641";
+      return "#39d353";
+    }
+
+    function queryParams() {
+      if (mode === "quest") return "platform=quest&category=all";
+      if (mode === "pico") return "platform=pico&category=all";
+      if (mode === "streaming") return "platform=all&category=streaming";
+      return "platform=all&category=all";
+    }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        ...opts,
+        headers: {
+          "Authorization": `Bearer ${token}`,
+          "Content-Type": "application/json",
+          ...(opts.headers || {})
+        }
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+
+    async function downloadExport(fmt) {
+      try {
+        const res = await fetch(`/api/v1/export?format=${fmt}`, {
+          headers: { "Authorization": `Bearer ${token}` }
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `vrtime-export.${fmt}`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        setStatus(`已导出 ${fmt.toUpperCase()} 文件`);
+      } catch (e) {
+        setStatus(`导出失败：${e.message}`, true);
+      }
+    }
+
+    function setStatus(msg, isErr = false) {
+      const el = document.getElementById("status-msg");
+      el.textContent = msg;
+      el.style.color = isErr ? "#f87171" : "#39d353";
+    }
+
+    async function loadDay(dateStr) {
+      selectedDate = dateStr;
+      document.getElementById("day-heading").textContent = `${dateStr} 游玩明细`;
+      try {
+        const data = await api(`/api/v1/stats/day?date=${encodeURIComponent(dateStr)}&${queryParams()}`);
+        document.getElementById("day-meta").textContent =
+          data.totalMs > 0 ? `共 ${fmtMs(data.totalMs)} · 串流 ${fmtMs(data.streamingMs)}` : "无记录";
+        const box = document.getElementById("day-list");
+        if (!data.sessions.length) {
+          box.innerHTML = `<div class="empty">当天暂无游玩会话</div>`;
+          return;
+        }
+        box.innerHTML = data.sessions.map(s => {
+          const st = new Date(s.startTimeMs);
+          const ed = new Date(s.endTimeMs);
+          const pad = n => String(n).padStart(2, "0");
+          const range = `${pad(st.getHours())}:${pad(st.getMinutes())} – ${pad(ed.getHours())}:${pad(ed.getMinutes())}`;
+          const devCls = s.platform === "quest" ? "tag-quest" : "tag-pico";
+          return `
+            <div class="session-row">
+              <div>
+                <div style="font-weight:500;">
+                  ${s.appName}
+                  ${s.category === "streaming" ? `<span class="tag tag-stream">串流</span>` : ""}
+                </div>
+                <div class="muted num" style="margin-top:2px;">
+                  ${range}
+                  <span class="tag ${devCls}">${s.deviceName || s.platform}</span>
+                </div>
+              </div>
+              <div class="num" style="font-weight:600;">${fmtMs(s.durationMs)}</div>
+            </div>
+          `;
+        }).join("");
+      } catch (e) {
+        setStatus(e.message, true);
+      }
+    }
+
+    async function loadOverview() {
+      try {
+        const data = await api(`/api/v1/stats/overview?days=182&${queryParams()}`);
+        setStatus(`已同步 ${data.devices.length} 台设备`);
+        if (data.devices.length) {
+          document.getElementById("devices-line").textContent =
+            "已同步设备：" + data.devices.map(d => d.deviceName).join(" · ");
+        }
+        const s = data.summary;
+        document.getElementById("s-today").textContent = fmtMs(s.todayMs);
+        document.getElementById("s-today-sub").textContent = `${s.todaySessions} 次会话`;
+        document.getElementById("s-7d").textContent = fmtMs(s.last7DaysMs);
+        document.getElementById("s-7d-sub").textContent = `日均 ${fmtMs(s.last7DaysMs / 7)}`;
+        document.getElementById("s-total").textContent = `${(s.totalMs / 3600000).toFixed(1)}h`;
+        document.getElementById("s-total-sub").textContent = `活跃 ${s.activeDays} 天`;
+        document.getElementById("s-streak").textContent = `${s.currentStreak} 天`;
+        document.getElementById("s-streak-sub").textContent = `最长 ${s.longestStreak} 天`;
+        document.getElementById("s-stream").textContent = `${s.streamingSharePct}%`;
+        document.getElementById("s-stream-sub").textContent = fmtMs(s.streamingMs);
+
+        if (!selectedDate) selectedDate = data.today;
+        renderHeatmap(data.startDate, data.today, data.heatmap);
+        renderTopApps(data.topApps);
+        await loadDay(selectedDate);
+      } catch (e) {
+        setStatus(`连接失败：${e.message}`, true);
+      }
+    }
+
+    function renderHeatmap(startStr, endStr, buckets) {
+      const map = new Map(buckets.map(b => [b.date, b]));
+      const start = new Date(startStr + "T00:00:00");
+      const end = new Date(endStr + "T00:00:00");
+      const cursor = new Date(start);
+      cursor.setDate(start.getDate() - start.getDay());
+
+      const grid = document.getElementById("hm-grid");
+      const months = document.getElementById("hm-months");
+      grid.innerHTML = "";
+      months.innerHTML = "";
+      let lastM = -1;
+
+      while (cursor <= end) {
+        const col = document.createElement("div");
+        col.className = "grid-col";
+        const mLabel = document.createElement("div");
+        mLabel.className = "month-cell";
+        if (cursor.getMonth() !== lastM && cursor >= start) {
+          mLabel.textContent = `${cursor.getMonth() + 1}月`;
+          lastM = cursor.getMonth();
+        }
+        months.appendChild(mLabel);
+
+        for (let r = 0; r < 7; r++) {
+          const d = new Date(cursor);
+          const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+          const cell = document.createElement("div");
+          if (d < start || d > end) {
+            cell.style.width = "13px"; cell.style.height = "13px";
+          } else {
+            const b = map.get(iso);
+            const ms = b ? b.totalMs : 0;
+            cell.className = "cell" + (iso === selectedDate ? " selected" : "");
+            cell.style.background = heatColor(ms);
+            cell.title = `${iso} · ${ms > 0 ? fmtMs(ms) : "未游玩"}`;
+            cell.onclick = async () => {
+              document.querySelectorAll(".cell.selected").forEach(el => el.classList.remove("selected"));
+              cell.classList.add("selected");
+              await loadDay(iso);
+            };
+          }
+          col.appendChild(cell);
+          cursor.setDate(cursor.getDate() + 1);
+        }
+        grid.appendChild(col);
+      }
+    }
+
+    function renderTopApps(apps) {
+      const el = document.getElementById("apps-list");
+      if (!apps.length) {
+        el.innerHTML = `<div class="empty">暂无应用数据，可点击“注入示例数据”体验</div>`;
+        return;
+      }
+      const maxMs = apps[0].totalMs || 1;
+      el.innerHTML = apps.map(a => `
+        <div class="bar-row">
+          <div class="bar-head">
+            <span>${a.appName}${a.category === "streaming" ? `<span class="tag tag-stream">串流</span>` : ""}</span>
+            <span class="num muted">${fmtMs(a.totalMs)}</span>
+          </div>
+          <div class="bar-track">
+            <div class="bar-fill" style="width:${Math.max(5, Math.round((a.totalMs / maxMs) * 100))}%;background:${a.category === "streaming" ? "#a855f7" : "#26a641"}"></div>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    document.querySelectorAll("#filter-seg button").forEach(b => {
+      b.onclick = () => {
+        document.querySelectorAll("#filter-seg button").forEach(x => x.classList.remove("active"));
+        b.classList.add("active");
+        mode = b.dataset.mode;
+        loadOverview();
+      };
+    });
+    document.getElementById("btn-save-token").onclick = () => {
+      token = document.getElementById("token-input").value.trim();
+      localStorage.setItem("vrtime_token", token);
+      loadOverview();
+    };
+    document.getElementById("btn-refresh").onclick = () => loadOverview();
+    document.getElementById("btn-export-json").onclick = () => downloadExport("json");
+    document.getElementById("btn-export-csv").onclick = () => downloadExport("csv");
+    document.getElementById("btn-seed").onclick = async () => {
+      try {
+        const res = await api("/api/v1/demo/seed", { method: "POST", body: JSON.stringify({ days: 182 }) });
+        setStatus(`已注入 ${res.seeded} 条示例会话`);
+        await loadOverview();
+      } catch (e) {
+        setStatus(e.message, true);
+      }
+    };
+
+    fetch("/api/v1/emulator/status").then(r => r.json()).then(st => {
+      if (st && st.enabled) {
+        document.getElementById("btn-emu-link").style.display = "inline-block";
+      }
+    }).catch(() => {});
+
+    loadOverview();
+  </script>
+</body>
+</html>

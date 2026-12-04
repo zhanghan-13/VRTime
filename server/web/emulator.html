@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VR Time · 常驻安卓模拟器实时控制</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --panel: #141a24;
+      --border: #222b3b;
+      --text: #edf2f7;
+      --muted: #8e9bb0;
+      --accent: #39d353;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 13px;
+    }
+    .wrap { max-width: 1320px; margin: 0 auto; padding: 16px 20px 32px; }
+    .bar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 10px; padding: 12px 16px; background: var(--panel); border: 1px solid var(--border);
+      border-radius: 12px; margin-bottom: 14px;
+    }
+    .left { display: flex; align-items: center; gap: 10px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); display: inline-block; }
+    .title { font-size: 15px; font-weight: 600; }
+    .sub { font-size: 12px; color: var(--muted); }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .btn {
+      background: #182130; color: var(--text); border: 1px solid #2b374c;
+      border-radius: 7px; padding: 6px 12px; font-size: 12px; cursor: pointer;
+      text-decoration: none; transition: 120ms ease;
+    }
+    .btn:hover { background: #223045; }
+    .btn-green { background: #16291d; border-color: #23452e; color: var(--accent); }
+    .stage {
+      position: relative;
+      background: #06080c;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      overflow: hidden;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 420px;
+      user-select: none;
+    }
+    #screen {
+      display: block;
+      width: 100%;
+      max-width: 1280px;
+      height: auto;
+      cursor: pointer;
+      -webkit-user-drag: none;
+    }
+    .ripple {
+      position: absolute;
+      width: 24px; height: 24px;
+      margin-left: -12px; margin-top: -12px;
+      border-radius: 50%;
+      border: 2px solid var(--accent);
+      background: rgba(57, 211, 83, 0.22);
+      pointer-events: none;
+      animation: pop 420ms ease-out forwards;
+    }
+    @keyframes pop {
+      from { transform: scale(0.4); opacity: 1; }
+      to { transform: scale(1.8); opacity: 0; }
+    }
+    .hint {
+      margin-top: 10px;
+      display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+      font-size: 12px; color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="bar">
+      <div class="left">
+        <span class="dot" id="dot"></span>
+        <div>
+          <div class="title">VR Time · 常驻 Android 模拟器实时画面（1280 × 760）</div>
+          <div class="sub" id="status">正在连接常驻模拟器...</div>
+        </div>
+      </div>
+      <div class="actions">
+        <button class="btn btn-green" onclick="sendAction('launch')">打开 VR Time</button>
+        <button class="btn" onclick="sendAction('back')">返回键</button>
+        <button class="btn" onclick="sendAction('home')">桌面键</button>
+        <button class="btn" id="btn-toggle" onclick="toggleRefresh()">暂停刷新</button>
+        <a class="btn" href="/">← 返回 Web 看板</a>
+      </div>
+    </div>
+
+    <div class="stage" id="stage">
+      <img id="screen" alt="Android Emulator Screen" />
+    </div>
+
+    <div class="hint">
+      <span>操作提示：直接用鼠标点击画面即可操控 VR Time；按住拖动或滚动滚轮可上下/左右滑动页面与热力图。</span>
+      <span id="fps-info">自动刷新中</span>
+    </div>
+  </div>
+
+  <script>
+    const img = document.getElementById("screen");
+    const stage = document.getElementById("stage");
+    const statusEl = document.getElementById("status");
+    const dotEl = document.getElementById("dot");
+    let autoRefresh = true;
+    let loading = false;
+    let dragStart = null;
+
+    function toDeviceCoords(clientX, clientY) {
+      const rect = img.getBoundingClientRect();
+      const natW = img.naturalWidth || 1280;
+      const natH = img.naturalHeight || 760;
+      const x = Math.round(((clientX - rect.left) / rect.width) * natW);
+      const y = Math.round(((clientY - rect.top) / rect.height) * natH);
+      return {
+        x: Math.max(0, Math.min(natW - 1, x)),
+        y: Math.max(0, Math.min(natH - 1, y))
+      };
+    }
+
+    function showRipple(clientX, clientY) {
+      const rect = stage.getBoundingClientRect();
+      const el = document.createElement("div");
+      el.className = "ripple";
+      el.style.left = (clientX - rect.left) + "px";
+      el.style.top = (clientY - rect.top) + "px";
+      stage.appendChild(el);
+      setTimeout(() => el.remove(), 450);
+    }
+
+    async function refreshFrame() {
+      if (loading) return;
+      loading = true;
+      const t0 = performance.now();
+      try {
+        const res = await fetch("/api/v1/emulator/frame?t=" + Date.now(), { cache: "no-store" });
+        if (!res.ok) throw new Error("模拟器启动中...");
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const prev = img.dataset.blobUrl;
+        img.src = url;
+        img.dataset.blobUrl = url;
+        if (prev) URL.revokeObjectURL(prev);
+        dotEl.style.background = "#39d353";
+        const ms = Math.round(performance.now() - t0);
+        statusEl.textContent = `常驻在线 · 真机实时画面 (${img.naturalWidth || 1280}×${img.naturalHeight || 760})`;
+        document.getElementById("fps-info").textContent = `画面延迟 ${ms} ms`;
+      } catch (e) {
+        dotEl.style.background = "#fbbf24";
+        statusEl.textContent = e.message || "等待模拟器连接...";
+      } finally {
+        loading = false;
+      }
+    }
+
+    img.addEventListener("pointerdown", (e) => {
+      dragStart = { clientX: e.clientX, clientY: e.clientY, time: Date.now() };
+    });
+
+    img.addEventListener("pointerup", async (e) => {
+      if (!dragStart) return;
+      const dx = e.clientX - dragStart.clientX;
+      const dy = e.clientY - dragStart.clientY;
+      const p1 = toDeviceCoords(dragStart.clientX, dragStart.clientY);
+      const p2 = toDeviceCoords(e.clientX, e.clientY);
+      dragStart = null;
+
+      showRipple(e.clientX, e.clientY);
+      if (Math.hypot(dx, dy) < 14) {
+        await fetch("/api/v1/emulator/tap", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ x: p2.x, y: p2.y })
+        });
+      } else {
+        await fetch("/api/v1/emulator/swipe", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, ms: 260 })
+        });
+      }
+      setTimeout(refreshFrame, 120);
+      setTimeout(refreshFrame, 420);
+    });
+
+    img.addEventListener("wheel", async (e) => {
+      e.preventDefault();
+      const p = toDeviceCoords(e.clientX, e.clientY);
+      const dy = e.deltaY > 0 ? -240 : 240;
+      await fetch("/api/v1/emulator/swipe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ x1: p.x, y1: p.y, x2: p.x, y2: Math.max(40, Math.min(720, p.y + dy)), ms: 180 })
+      });
+      setTimeout(refreshFrame, 160);
+    }, { passive: false });
+
+    async function sendAction(name) {
+      await fetch("/api/v1/emulator/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: name })
+      });
+      setTimeout(refreshFrame, 300);
+    }
+
+    function toggleRefresh() {
+      autoRefresh = !autoRefresh;
+      document.getElementById("btn-toggle").textContent = autoRefresh ? "暂停刷新" : "继续刷新";
+    }
+
+    refreshFrame();
+    setInterval(() => { if (autoRefresh) refreshFrame(); }, 650);
+  </script>
+</body>
+</html>

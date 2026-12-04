@@ -1,0 +1,18 @@
+[Unit]
+Description=VR Time Sync Server
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/vr-time/server
+Environment=VRTIME_HOST=127.0.0.1
+Environment=VRTIME_PORT=8787
+Environment=VRTIME_DB_PATH=/opt/vr-time/data/vrtime.db
+Environment=VRTIME_SYNC_TOKEN=replace-with-your-strong-secret-key
+Environment=VRTIME_TZ_OFFSET_MINUTES=480
+ExecStart=/usr/bin/python3 /opt/vr-time/server/vrtime_server.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
