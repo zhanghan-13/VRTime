@@ -22,6 +22,19 @@ enum class AppCategory(val apiValue: String, val label: String) {
     }
 }
 
+enum class LegacySource(val apiValue: String, val label: String) {
+    HEADSET_USAGE_STATS("headset_usage_stats", "头显历史存量"),
+    STEAM_IMPORT("steam_import", "SteamVR 导入"),
+    META_ARCHIVE("meta_archive", "Meta 归档"),
+    PC_FORENSICS("pc_forensics", "PC 日志抢救"),
+    MANUAL("manual", "手动补录");
+
+    companion object {
+        fun fromApi(value: String?): LegacySource =
+            entries.firstOrNull { it.apiValue.equals(value, ignoreCase = true) } ?: MANUAL
+    }
+}
+
 enum class FilterMode(val label: String) {
     ALL("全部设备"),
     QUEST("Meta Quest"),
@@ -51,6 +64,19 @@ data class PlaySession(
     val synced: Boolean = false
 )
 
+data class LegacyBaseline(
+    val baselineId: String,
+    val platform: DevicePlatform,
+    val packageName: String,
+    val appName: String,
+    val category: AppCategory,
+    val durationMs: Long,
+    val source: LegacySource = LegacySource.MANUAL,
+    val note: String = "",
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    val synced: Boolean = false
+)
+
 data class HeatmapDay(
     val date: String,
     val totalMs: Long,
@@ -63,18 +89,24 @@ data class AppStat(
     val packageName: String,
     val appName: String,
     val category: AppCategory,
+    val exactMs: Long,
+    val legacyMs: Long,
     val totalMs: Long,
     val questMs: Long,
     val picoMs: Long,
+    val pcvrMs: Long,
     val sessionCount: Int,
     val lastDate: String,
-    val recentSessions: List<PlaySession>
+    val recentSessions: List<PlaySession>,
+    val baselines: List<LegacyBaseline> = emptyList()
 )
 
 data class OverviewSummary(
     val todayMs: Long,
     val todaySessions: Int,
     val last7DaysMs: Long,
+    val exactWindowMs: Long,
+    val legacyMs: Long,
     val totalMs: Long,
     val streamingMs: Long,
     val streamingSharePct: Int,
@@ -98,6 +130,8 @@ data class SyncConfig(
 data class SyncResult(
     val pushed: Int,
     val pulled: Int,
+    val pushedBaselines: Int,
+    val pulledBaselines: Int,
     val serverTimeMs: Long,
     val latencyMs: Long
 )

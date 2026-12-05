@@ -3,6 +3,8 @@
 VR Time Sync Server
 Zero-dependency Python 3 + SQLite (WAL) backend for syncing VR playtime across
 Meta Quest, PICO, and optional PCVR streaming companions.
+Supports both exact daily sessions (play_sessions) and multi-year historical
+baselines (legacy_baselines) without polluting daily heatmaps.
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
 
@@ -105,6 +107,19 @@ class VRTimeStore:
                     deleted INTEGER NOT NULL DEFAULT 0
                 );
 
+                CREATE TABLE IF NOT EXISTS legacy_baselines (
+                    baseline_id TEXT PRIMARY KEY,
+                    platform TEXT NOT NULL,
+                    package_name TEXT NOT NULL,
+                    app_name TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    duration_ms INTEGER NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'manual',
+                    note TEXT NOT NULL DEFAULT '',
+                    updated_at_ms INTEGER NOT NULL,
+                    deleted INTEGER NOT NULL DEFAULT 0
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_sessions_date
                     ON play_sessions(local_date, deleted);
                 CREATE INDEX IF NOT EXISTS idx_sessions_pkg
@@ -113,6 +128,10 @@ class VRTimeStore:
                     ON play_sessions(updated_at_ms);
                 CREATE INDEX IF NOT EXISTS idx_sessions_device
                     ON play_sessions(device_id, updated_at_ms);
+                CREATE INDEX IF NOT EXISTS idx_baselines_pkg
+                    ON legacy_baselines(package_name, deleted);
+                CREATE INDEX IF NOT EXISTS idx_baselines_updated
+                    ON legacy_baselines(updated_at_ms);
                 """
             )
 
@@ -133,7 +152,12 @@ class VRTimeStore:
         if not isinstance(sessions, list):
             raise ValueError("Field 'sessions' must be a list")
 
+        baselines = payload.get("baselines") or []
+        if not isinstance(baselines, list):
+            raise ValueError("Field 'baselines' must be a list")
+
         accepted = 0
+        accepted_baselines = 0
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
@@ -220,7 +244,65 @@ class VRTimeStore:
                 )
                 accepted += 1
 
-        return {"accepted": accepted, "serverTimeMs": server_now}
+            for b in baselines:
+                if not isinstance(b, dict):
+                    continue
+                baseline_id = str(b.get("baselineId") or "").strip()
+                package_name = str(b.get("packageName") or "").strip()
+                if not baseline_id or not package_name:
+                    continue
+                duration_ms = int(b.get("durationMs") or 0)
+                deleted = 1 if b.get("deleted") else 0
+                if duration_ms <= 0 and not deleted:
+                    continue
+
+                b_platform = str(b.get("platform") or platform).strip().lower()
+                if b_platform not in {"quest", "pico", "pcvr", "android"}:
+                    b_platform = platform
+                app_name = str(b.get("appName") or package_name).strip()[:120]
+                category = str(b.get("category") or "standalone").strip().lower()
+                if category not in {"standalone", "streaming"}:
+                    category = "standalone"
+                source = str(b.get("source") or "manual").strip()[:48]
+                note = str(b.get("note") or "").strip()[:200]
+
+                conn.execute(
+                    """
+                    INSERT INTO legacy_baselines (
+                        baseline_id, platform, package_name, app_name, category,
+                        duration_ms, source, note, updated_at_ms, deleted
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(baseline_id) DO UPDATE SET
+                        platform = excluded.platform,
+                        package_name = excluded.package_name,
+                        app_name = excluded.app_name,
+                        category = excluded.category,
+                        duration_ms = excluded.duration_ms,
+                        source = excluded.source,
+                        note = excluded.note,
+                        updated_at_ms = excluded.updated_at_ms,
+                        deleted = excluded.deleted
+                    """,
+                    (
+                        baseline_id,
+                        b_platform,
+                        package_name,
+                        app_name,
+                        category,
+                        max(0, duration_ms),
+                        source,
+                        note,
+                        server_now,
+                        deleted,
+                    ),
+                )
+                accepted_baselines += 1
+
+        return {
+            "accepted": accepted,
+            "acceptedBaselines": accepted_baselines,
+            "serverTimeMs": server_now,
+        }
 
     def pull_sync(self, since_ms: int = 0, exclude_device: str = "") -> dict[str, Any]:
         server_now = now_ms()
@@ -244,6 +326,15 @@ class VRTimeStore:
                     (since_ms,),
                 ).fetchall()
 
+            baseline_rows = conn.execute(
+                """
+                SELECT * FROM legacy_baselines
+                WHERE updated_at_ms > ?
+                ORDER BY updated_at_ms ASC
+                """,
+                (since_ms,),
+            ).fetchall()
+
             dev_rows = conn.execute(
                 "SELECT * FROM devices ORDER BY last_sync_at_ms DESC"
             ).fetchall()
@@ -251,26 +342,45 @@ class VRTimeStore:
         return {
             "serverTimeMs": server_now,
             "sessions": [self._row_to_session(r) for r in rows],
+            "baselines": [self._row_to_baseline(r) for r in baseline_rows],
             "devices": [self._row_to_device(r) for r in dev_rows],
         }
+
+    def list_baselines(self, platform: str = "all", category: str = "all") -> list[dict[str, Any]]:
+        where_sql, params = self._build_filter_sql(platform, category)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM legacy_baselines
+                WHERE {where_sql}
+                ORDER BY duration_ms DESC
+                """,
+                params,
+            ).fetchall()
+        return [self._row_to_baseline(r) for r in rows]
 
     def export_sessions(self, fmt: str = "json") -> tuple[bytes, str, str]:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM play_sessions WHERE deleted = 0 ORDER BY start_time_ms ASC"
             ).fetchall()
+            base_rows = conn.execute(
+                "SELECT * FROM legacy_baselines WHERE deleted = 0 ORDER BY duration_ms DESC"
+            ).fetchall()
         sessions = [self._row_to_session(r) for r in rows]
+        baselines = [self._row_to_baseline(r) for r in base_rows]
         stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
 
         if fmt.lower() == "csv":
             buf = io.StringIO()
             writer = csv.writer(buf)
             writer.writerow(
-                ["日期", "应用名称", "包名", "类型", "设备平台", "设备名称", "开始时间", "结束时间", "时长(分钟)", "串流客户端"]
+                ["记录类型", "日期", "应用名称", "包名", "分类", "设备平台", "设备名称/来源", "开始时间", "结束时间", "时长(分钟)", "备注/串流客户端"]
             )
             for s in sessions:
                 writer.writerow(
                     [
+                        "精确会话",
                         s["localDate"],
                         s["appName"],
                         s["packageName"],
@@ -283,15 +393,33 @@ class VRTimeStore:
                         s["streamingClient"],
                     ]
                 )
+            for b in baselines:
+                writer.writerow(
+                    [
+                        "历史存量",
+                        "",
+                        b["appName"],
+                        b["packageName"],
+                        "PCVR 串流" if b["category"] == "streaming" else "一体机原生",
+                        b["platform"],
+                        b["source"],
+                        "",
+                        "",
+                        f"{b['durationMs'] / 60000.0:.1f}",
+                        b["note"],
+                    ]
+                )
             data = ("\ufeff" + buf.getvalue()).encode("utf-8")
             return data, "text/csv; charset=utf-8", f"vrtime-export-{stamp}.csv"
 
         payload = {
             "app": "VR Time",
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "exportedAtMs": now_ms(),
             "sessionCount": len(sessions),
+            "baselineCount": len(baselines),
             "sessions": sessions,
+            "baselines": baselines,
         }
         data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
         return data, "application/json; charset=utf-8", f"vrtime-export-{stamp}.json"
@@ -360,26 +488,29 @@ class VRTimeStore:
                 [*params, start_str, today_str],
             ).fetchall()
 
-            top_app_rows = conn.execute(
+            all_exact_row = conn.execute(
                 f"""
-                SELECT package_name,
-                       MAX(app_name) AS app_name,
-                       MAX(category) AS category,
-                       SUM(duration_ms) AS total_ms,
-                       COUNT(*) AS session_count,
-                       MAX(local_date) AS last_date
+                SELECT COALESCE(SUM(duration_ms), 0) AS exact_ms,
+                       COALESCE(SUM(CASE WHEN category = 'streaming' THEN duration_ms ELSE 0 END), 0) AS exact_stream_ms
                 FROM play_sessions
-                WHERE {where_sql} AND local_date >= ? AND local_date <= ?
-                GROUP BY package_name
-                ORDER BY total_ms DESC
-                LIMIT 8
+                WHERE {where_sql}
                 """,
-                [*params, start_str, today_str],
-            ).fetchall()
+                params,
+            ).fetchone()
+
+            legacy_row = conn.execute(
+                f"""
+                SELECT COALESCE(SUM(duration_ms), 0) AS legacy_ms,
+                       COALESCE(SUM(CASE WHEN category = 'streaming' THEN duration_ms ELSE 0 END), 0) AS legacy_stream_ms,
+                       COUNT(*) AS legacy_count
+                FROM legacy_baselines
+                WHERE {where_sql}
+                """,
+                params,
+            ).fetchone()
 
         day_map: dict[str, dict[str, Any]] = {}
-        total_ms = 0
-        streaming_ms = 0
+        window_ms = 0
         last7_ms = 0
         for r in daily_rows:
             d_str = r["local_date"]
@@ -394,8 +525,7 @@ class VRTimeStore:
                 "streamingMs": st_ms,
                 "sessionCount": cnt,
             }
-            total_ms += t_ms
-            streaming_ms += st_ms
+            window_ms += t_ms
             if d_str >= week_start_str:
                 last7_ms += t_ms
 
@@ -424,7 +554,15 @@ class VRTimeStore:
                     break
             current_streak = y_running
 
-        streaming_share = round((streaming_ms / total_ms) * 100) if total_ms > 0 else 0
+        exact_all_ms = int(all_exact_row["exact_ms"] or 0)
+        exact_stream_ms = int(all_exact_row["exact_stream_ms"] or 0)
+        legacy_ms = int(legacy_row["legacy_ms"] or 0)
+        legacy_stream_ms = int(legacy_row["legacy_stream_ms"] or 0)
+        lifetime_ms = exact_all_ms + legacy_ms
+        lifetime_stream_ms = exact_stream_ms + legacy_stream_ms
+        streaming_share = round((lifetime_stream_ms / lifetime_ms) * 100) if lifetime_ms > 0 else 0
+
+        top_apps = self.get_apps(platform=platform, category=category)[:8]
 
         return {
             "today": today_str,
@@ -434,26 +572,19 @@ class VRTimeStore:
                 "todayMs": today_bucket["totalMs"],
                 "todaySessions": today_bucket["sessionCount"],
                 "last7DaysMs": last7_ms,
-                "totalMs": total_ms,
-                "streamingMs": streaming_ms,
-                "standaloneMs": total_ms - streaming_ms,
+                "windowMs": window_ms,
+                "legacyMs": legacy_ms,
+                "legacyCount": int(legacy_row["legacy_count"] or 0),
+                "totalMs": lifetime_ms,
+                "streamingMs": lifetime_stream_ms,
+                "standaloneMs": lifetime_ms - lifetime_stream_ms,
                 "streamingSharePct": streaming_share,
                 "activeDays": len(day_map),
                 "currentStreak": current_streak,
                 "longestStreak": longest_streak,
             },
             "heatmap": list(day_map.values()),
-            "topApps": [
-                {
-                    "packageName": r["package_name"],
-                    "appName": r["app_name"],
-                    "category": r["category"],
-                    "totalMs": int(r["total_ms"] or 0),
-                    "sessionCount": int(r["session_count"] or 0),
-                    "lastDate": r["last_date"],
-                }
-                for r in top_app_rows
-            ],
+            "topApps": top_apps,
             "devices": self.list_devices(),
         }
 
@@ -484,12 +615,12 @@ class VRTimeStore:
     def get_apps(self, platform: str = "all", category: str = "all") -> list[dict[str, Any]]:
         where_sql, params = self._build_filter_sql(platform, category)
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
+            session_rows = conn.execute(
                 f"""
                 SELECT package_name,
                        MAX(app_name) AS app_name,
                        MAX(category) AS category,
-                       SUM(duration_ms) AS total_ms,
+                       SUM(duration_ms) AS exact_ms,
                        SUM(CASE WHEN platform = 'quest' THEN duration_ms ELSE 0 END) AS quest_ms,
                        SUM(CASE WHEN platform = 'pico' THEN duration_ms ELSE 0 END) AS pico_ms,
                        SUM(CASE WHEN platform = 'pcvr' THEN duration_ms ELSE 0 END) AS pcvr_ms,
@@ -499,25 +630,72 @@ class VRTimeStore:
                 FROM play_sessions
                 WHERE {where_sql}
                 GROUP BY package_name
-                ORDER BY total_ms DESC
                 """,
                 params,
             ).fetchall()
-        return [
-            {
-                "packageName": r["package_name"],
+
+            baseline_rows = conn.execute(
+                f"""
+                SELECT package_name,
+                       MAX(app_name) AS app_name,
+                       MAX(category) AS category,
+                       SUM(duration_ms) AS legacy_ms,
+                       SUM(CASE WHEN platform = 'quest' THEN duration_ms ELSE 0 END) AS quest_ms,
+                       SUM(CASE WHEN platform = 'pico' THEN duration_ms ELSE 0 END) AS pico_ms,
+                       SUM(CASE WHEN platform = 'pcvr' THEN duration_ms ELSE 0 END) AS pcvr_ms
+                FROM legacy_baselines
+                WHERE {where_sql}
+                GROUP BY package_name
+                """,
+                params,
+            ).fetchall()
+
+        merged: dict[str, dict[str, Any]] = {}
+        for r in session_rows:
+            pkg = r["package_name"]
+            exact_ms = int(r["exact_ms"] or 0)
+            merged[pkg] = {
+                "packageName": pkg,
                 "appName": r["app_name"],
                 "category": r["category"],
-                "totalMs": int(r["total_ms"] or 0),
+                "exactMs": exact_ms,
+                "legacyMs": 0,
+                "totalMs": exact_ms,
                 "questMs": int(r["quest_ms"] or 0),
                 "picoMs": int(r["pico_ms"] or 0),
                 "pcvrMs": int(r["pcvr_ms"] or 0),
                 "sessionCount": int(r["session_count"] or 0),
-                "firstDate": r["first_date"],
-                "lastDate": r["last_date"],
+                "firstDate": r["first_date"] or "",
+                "lastDate": r["last_date"] or "",
             }
-            for r in rows
-        ]
+
+        for r in baseline_rows:
+            pkg = r["package_name"]
+            legacy_ms = int(r["legacy_ms"] or 0)
+            if pkg in merged:
+                cur = merged[pkg]
+                cur["legacyMs"] += legacy_ms
+                cur["totalMs"] += legacy_ms
+                cur["questMs"] += int(r["quest_ms"] or 0)
+                cur["picoMs"] += int(r["pico_ms"] or 0)
+                cur["pcvrMs"] += int(r["pcvr_ms"] or 0)
+            else:
+                merged[pkg] = {
+                    "packageName": pkg,
+                    "appName": r["app_name"],
+                    "category": r["category"],
+                    "exactMs": 0,
+                    "legacyMs": legacy_ms,
+                    "totalMs": legacy_ms,
+                    "questMs": int(r["quest_ms"] or 0),
+                    "picoMs": int(r["pico_ms"] or 0),
+                    "pcvrMs": int(r["pcvr_ms"] or 0),
+                    "sessionCount": 0,
+                    "firstDate": "",
+                    "lastDate": "历史存量",
+                }
+
+        return sorted(merged.values(), key=lambda x: x["totalMs"], reverse=True)
 
     def seed_demo_data(self, days: int = 182) -> dict[str, Any]:
         rng = random.Random(20261204)
@@ -586,6 +764,29 @@ class VRTimeStore:
                 hour = (total_min // 60) % 24
                 minute = total_min % 60
 
+        demo_baselines = [
+            {
+                "baselineId": "demo:steam:546560",
+                "platform": "pcvr",
+                "packageName": "steam:546560",
+                "appName": "Half-Life: Alyx",
+                "category": "streaming",
+                "durationMs": 42 * 3600 * 1000,
+                "source": "steam_import",
+                "note": "SteamVR 历史累计时长",
+            },
+            {
+                "baselineId": "demo:pico:com.beatgames.beatsaber",
+                "platform": "pico",
+                "packageName": "com.beatgames.beatsaber",
+                "appName": "Beat Saber",
+                "category": "standalone",
+                "durationMs": 128 * 3600 * 1000,
+                "source": "headset_usage_stats",
+                "note": "PICO 历史存量基线",
+            },
+        ]
+
         r1 = self.push_sync(
             {
                 "device": {
@@ -595,6 +796,7 @@ class VRTimeStore:
                     "appVersion": APP_VERSION,
                 },
                 "sessions": quest_sessions,
+                "baselines": demo_baselines,
             }
         )
         r2 = self.push_sync(
@@ -608,13 +810,18 @@ class VRTimeStore:
                 "sessions": pico_sessions,
             }
         )
-        return {"seeded": r1["accepted"] + r2["accepted"], "serverTimeMs": r2["serverTimeMs"]}
+        return {
+            "seeded": r1["accepted"] + r2["accepted"],
+            "seededBaselines": r1["acceptedBaselines"],
+            "serverTimeMs": r2["serverTimeMs"],
+        }
 
     def clear_demo_data(self) -> dict[str, Any]:
         with self._lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM play_sessions WHERE session_id LIKE 'demo:%'")
+            bcur = conn.execute("DELETE FROM legacy_baselines WHERE baseline_id LIKE 'demo:%'")
             conn.execute("DELETE FROM devices WHERE device_id LIKE 'demo-%'")
-            return {"removed": cur.rowcount}
+            return {"removed": cur.rowcount, "removedBaselines": bcur.rowcount}
 
     @staticmethod
     def _row_to_session(r: sqlite3.Row) -> dict[str, Any]:
@@ -631,6 +838,21 @@ class VRTimeStore:
             "durationMs": r["duration_ms"],
             "localDate": r["local_date"],
             "streamingClient": r["streaming_client"],
+            "updatedAtMs": r["updated_at_ms"],
+            "deleted": bool(r["deleted"]),
+        }
+
+    @staticmethod
+    def _row_to_baseline(r: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "baselineId": r["baseline_id"],
+            "platform": r["platform"],
+            "packageName": r["package_name"],
+            "appName": r["app_name"],
+            "category": r["category"],
+            "durationMs": r["duration_ms"],
+            "source": r["source"],
+            "note": r["note"],
             "updatedAtMs": r["updated_at_ms"],
             "deleted": bool(r["deleted"]),
         }
@@ -856,6 +1078,13 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
                 since = int((qs.get("since") or ["0"])[0])
                 exclude = (qs.get("exclude_device") or [""])[0]
                 self._send_json(HTTPStatus.OK, self.server.store.pull_sync(since, exclude))
+            elif path == "/api/v1/baselines":
+                platform = (qs.get("platform") or ["all"])[0]
+                category = (qs.get("category") or ["all"])[0]
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"baselines": self.server.store.list_baselines(platform=platform, category=category)},
+                )
             elif path == "/api/v1/export":
                 fmt = (qs.get("format") or ["json"])[0]
                 data, content_type, filename = self.server.store.export_sessions(fmt)
@@ -937,6 +1166,20 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
             body = self._read_json_body()
             if path == "/api/v1/sync/push":
                 result = self.server.store.push_sync(body)
+                self._send_json(HTTPStatus.OK, result)
+            elif path == "/api/v1/import":
+                # Convenient endpoint for uploading a VR Time v2 JSON backup / PC recovery bundle
+                import_payload = {
+                    "device": body.get("device") or {
+                        "deviceId": "web-import",
+                        "deviceName": "历史导入",
+                        "platform": "pcvr",
+                        "appVersion": APP_VERSION,
+                    },
+                    "sessions": body.get("sessions") or [],
+                    "baselines": body.get("baselines") or [],
+                }
+                result = self.server.store.push_sync(import_payload)
                 self._send_json(HTTPStatus.OK, result)
             elif path == "/api/v1/demo/seed":
                 days = int(body.get("days") or 182)

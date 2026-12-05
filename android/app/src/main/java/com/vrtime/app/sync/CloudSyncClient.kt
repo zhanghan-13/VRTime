@@ -2,6 +2,8 @@ package com.vrtime.app.sync
 
 import com.vrtime.app.model.AppCategory
 import com.vrtime.app.model.DevicePlatform
+import com.vrtime.app.model.LegacyBaseline
+import com.vrtime.app.model.LegacySource
 import com.vrtime.app.model.PlaySession
 import com.vrtime.app.model.SyncConfig
 import com.vrtime.app.model.SyncResult
@@ -16,55 +18,42 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
+data class SyncPayloadBundle(
+    val result: SyncResult,
+    val pulledSessions: List<PlaySession>,
+    val pulledBaselines: List<LegacyBaseline>
+)
+
 /**
- * Lightweight HTTP/JSON client (zero external dependencies) that syncs VR sessions
- * bidirectionally with the self-hosted Aliyun VRPulse backend.
+ * Lightweight HTTP/JSON client (zero external dependencies) that syncs both
+ * exact VR sessions and multi-year historical baselines bidirectionally.
  */
 class CloudSyncClient {
 
-    suspend fun checkHealth(serverUrl: String): Result<Long> = withContext(Dispatchers.IO) {
-        runCatching {
-            val start = System.currentTimeMillis()
-            val url = "${serverUrl.trim().trimEnd('/')}/api/v1/health"
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 6_000
-                readTimeout = 6_000
-            }
-            try {
-                val code = conn.responseCode
-                if (code !in 200..299) {
-                    throw IllegalStateException("服务器返回状态码 $code")
-                }
-                System.currentTimeMillis() - start
-            } finally {
-                conn.disconnect()
-            }
-        }
-    }
-
     suspend fun syncBidirectional(
         config: SyncConfig,
-        unsyncedSessions: List<PlaySession>
-    ): Result<Pair<SyncResult, List<PlaySession>>> = withContext(Dispatchers.IO) {
+        unsyncedSessions: List<PlaySession>,
+        unsyncedBaselines: List<LegacyBaseline>
+    ): Result<SyncPayloadBundle> = withContext(Dispatchers.IO) {
         runCatching {
             val baseUrl = config.serverUrl.trim().trimEnd('/')
             require(baseUrl.startsWith("http://") || baseUrl.startsWith("https://")) {
-                "服务器地址需以 http:// 或 https:// 开头"
+                "云端同步服务配置异常"
             }
             val start = System.currentTimeMillis()
 
-            // 1. Push local sessions (filter out demo sessions so real cloud stays clean)
-            val realToPush = unsyncedSessions.filterNot { it.sessionId.startsWith("demo:") }
+            val realSessions = unsyncedSessions.filterNot { it.sessionId.startsWith("demo:") }
+            val realBaselines = unsyncedBaselines.filterNot { it.baselineId.startsWith("demo:") }
+
             val pushPayload = JSONObject().apply {
                 put("device", JSONObject().apply {
                     put("deviceId", config.deviceId)
                     put("deviceName", config.deviceName)
                     put("platform", config.platform.apiValue)
-                    put("appVersion", "1.0.0")
+                    put("appVersion", "1.1.0")
                 })
                 put("sessions", JSONArray().apply {
-                    for (s in realToPush) {
+                    for (s in realSessions) {
                         put(JSONObject().apply {
                             put("sessionId", s.sessionId)
                             put("deviceId", s.deviceId)
@@ -81,6 +70,21 @@ class CloudSyncClient {
                         })
                     }
                 })
+                put("baselines", JSONArray().apply {
+                    for (b in realBaselines) {
+                        put(JSONObject().apply {
+                            put("baselineId", b.baselineId)
+                            put("platform", b.platform.apiValue)
+                            put("packageName", b.packageName)
+                            put("appName", b.appName)
+                            put("category", b.category.apiValue)
+                            put("durationMs", b.durationMs)
+                            put("source", b.source.apiValue)
+                            put("note", b.note)
+                            put("updatedAtMs", b.updatedAtMs)
+                        })
+                    }
+                })
             }
 
             val pushResp = requestJson(
@@ -90,8 +94,8 @@ class CloudSyncClient {
                 body = pushPayload.toString()
             )
             val accepted = pushResp.optInt("accepted", 0)
+            val acceptedBaselines = pushResp.optInt("acceptedBaselines", 0)
 
-            // 2. Pull sessions from all devices updated since last cursor
             val encodedDev = URLEncoder.encode(config.deviceId, "UTF-8")
             val pullUrl = "$baseUrl/api/v1/sync/pull?since=${config.lastPullCursorMs}&exclude_device=$encodedDev"
             val pullResp = requestJson(
@@ -102,10 +106,11 @@ class CloudSyncClient {
             )
 
             val serverTimeMs = pullResp.optLong("serverTimeMs", System.currentTimeMillis())
-            val pulledArray = pullResp.optJSONArray("sessions") ?: JSONArray()
+
             val pulledSessions = mutableListOf<PlaySession>()
-            for (i in 0 until pulledArray.length()) {
-                val obj = pulledArray.getJSONObject(i)
+            val sessionsArr = pullResp.optJSONArray("sessions") ?: JSONArray()
+            for (i in 0 until sessionsArr.length()) {
+                val obj = sessionsArr.getJSONObject(i)
                 if (obj.optBoolean("deleted", false)) continue
                 pulledSessions += PlaySession(
                     sessionId = obj.getString("sessionId"),
@@ -124,15 +129,37 @@ class CloudSyncClient {
                 )
             }
 
+            val pulledBaselines = mutableListOf<LegacyBaseline>()
+            val baselinesArr = pullResp.optJSONArray("baselines") ?: JSONArray()
+            for (i in 0 until baselinesArr.length()) {
+                val obj = baselinesArr.getJSONObject(i)
+                if (obj.optBoolean("deleted", false)) continue
+                pulledBaselines += LegacyBaseline(
+                    baselineId = obj.getString("baselineId"),
+                    platform = DevicePlatform.fromApi(obj.optString("platform", "android")),
+                    packageName = obj.getString("packageName"),
+                    appName = obj.optString("appName", obj.getString("packageName")),
+                    category = AppCategory.fromApi(obj.optString("category", "standalone")),
+                    durationMs = obj.getLong("durationMs"),
+                    source = LegacySource.fromApi(obj.optString("source", "manual")),
+                    note = obj.optString("note", ""),
+                    updatedAtMs = obj.optLong("updatedAtMs", serverTimeMs),
+                    synced = true
+                )
+            }
+
             val latency = System.currentTimeMillis() - start
-            Pair(
-                SyncResult(
+            SyncPayloadBundle(
+                result = SyncResult(
                     pushed = accepted,
                     pulled = pulledSessions.size,
+                    pushedBaselines = acceptedBaselines,
+                    pulledBaselines = pulledBaselines.size,
                     serverTimeMs = serverTimeMs,
                     latencyMs = latency
                 ),
-                pulledSessions
+                pulledSessions = pulledSessions,
+                pulledBaselines = pulledBaselines
             )
         }
     }
@@ -162,11 +189,11 @@ class CloudSyncClient {
             }.orEmpty()
 
             if (code == 401) {
-                throw IllegalStateException("同步密钥 (Token) 验证失败，请检查配置")
+                throw IllegalStateException("同步口令不正确，请核对后重试")
             }
             if (code !in 200..299) {
                 val msg = runCatching { JSONObject(text).optString("error") }.getOrDefault("")
-                throw IllegalStateException(msg.ifBlank { "同步请求失败 (HTTP $code)" })
+                throw IllegalStateException(msg.ifBlank { "同步失败 (HTTP $code)" })
             }
             return JSONObject(text)
         } finally {

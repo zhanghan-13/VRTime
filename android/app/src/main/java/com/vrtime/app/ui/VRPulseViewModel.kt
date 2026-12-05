@@ -11,11 +11,14 @@ import com.vrtime.app.data.SettingsStore
 import com.vrtime.app.data.VRPulseDatabase
 import com.vrtime.app.data.toDomain
 import com.vrtime.app.data.toEntity
+import com.vrtime.app.model.AppCategory
 import com.vrtime.app.model.AppSortMode
 import com.vrtime.app.model.AppStat
 import com.vrtime.app.model.DevicePlatform
 import com.vrtime.app.model.FilterMode
 import com.vrtime.app.model.HeatmapDay
+import com.vrtime.app.model.LegacyBaseline
+import com.vrtime.app.model.LegacySource
 import com.vrtime.app.model.OverviewSummary
 import com.vrtime.app.model.PlaySession
 import com.vrtime.app.model.SyncConfig
@@ -31,6 +34,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
+import java.util.Locale
 
 enum class NavTab(val label: String) {
     OVERVIEW("总览热力图"),
@@ -51,12 +55,14 @@ data class VRPulseUiState(
     val config: SyncConfig = SyncConfig(),
     val unsyncedCount: Int = 0,
     val totalSessionCount: Int = 0,
-    val summary: OverviewSummary = OverviewSummary(0, 0, 0, 0, 0, 0, 0, 0, 0),
+    val baselines: List<LegacyBaseline> = emptyList(),
+    val summary: OverviewSummary = OverviewSummary(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
     val heatmap: Map<String, HeatmapDay> = emptyMap(),
     val selectedDaySessions: List<PlaySession> = emptyList(),
     val allApps: List<AppStat> = emptyList(),
     val isSyncing: Boolean = false,
     val isCollecting: Boolean = false,
+    val isScanningHistory: Boolean = false,
     val isExporting: Boolean = false,
     val lastExportPath: String? = null,
     val statusBanner: String? = null,
@@ -67,6 +73,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     private val appContext = application.applicationContext
     private val db = VRPulseDatabase.getInstance(application)
     private val dao = db.sessionDao()
+    private val baselineDao = db.legacyBaselineDao()
     private val settingsStore = SettingsStore(application)
     private val collector = UsageStatsCollector(application)
     private val syncClient = CloudSyncClient()
@@ -96,28 +103,52 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun observeData() {
+        val unsyncedTotalFlow = combine(
+            dao.observeUnsyncedCount(),
+            baselineDao.observeUnsyncedCount()
+        ) { sCount, bCount -> sCount + bCount }
+
+        val dataFlow = combine(
+            dao.observeAllSessions(),
+            baselineDao.observeAllBaselines(),
+            unsyncedTotalFlow
+        ) { sessions, baselines, unsynced -> Triple(sessions, baselines, unsynced) }
+
         viewModelScope.launch {
             combine(
-                dao.observeAllSessions(),
-                dao.observeUnsyncedCount(),
+                dataFlow,
                 filterFlow,
                 selectedDateFlow,
                 configFlow
-            ) { entities, unsyncedCount, filter, selDate, cfg ->
-                val rawSessions = entities.map { it.toDomain() }
+            ) { (sessionEntities, baselineEntities, unsyncedCount), filter, selDate, cfg ->
+                val rawSessions = sessionEntities.map { it.toDomain() }
+                val rawBaselines = baselineEntities.map { it.toDomain() }
+
                 val activeSessions = if (cfg.demoMode) {
                     rawSessions
                 } else {
                     rawSessions.filterNot { it.sessionId.startsWith("demo:") }
                 }
-                val filtered = SessionAggregator.filterSessions(activeSessions, filter)
+                val activeBaselines = if (cfg.demoMode) {
+                    rawBaselines
+                } else {
+                    rawBaselines.filterNot { it.baselineId.startsWith("demo:") }
+                }
+
+                val filteredSessions = SessionAggregator.filterSessions(activeSessions, filter)
+                val filteredBaselines = SessionAggregator.filterBaselines(activeBaselines, filter)
                 val today = LocalDate.now()
-                val summary = SessionAggregator.computeSummary(filtered, today = today, windowDays = 182)
-                val heatmap = SessionAggregator.computeHeatmapMap(filtered)
-                val daySessions = filtered
+                val summary = SessionAggregator.computeSummary(
+                    sessions = filteredSessions,
+                    baselines = filteredBaselines,
+                    today = today,
+                    windowDays = 182
+                )
+                val heatmap = SessionAggregator.computeHeatmapMap(filteredSessions)
+                val daySessions = filteredSessions
                     .filter { it.localDate == selDate }
                     .sortedBy { it.startTimeMs }
-                val apps = SessionAggregator.computeAppStats(filtered)
+                val apps = SessionAggregator.computeAppStats(filteredSessions, filteredBaselines)
 
                 _uiState.value.copy(
                     filterMode = filter,
@@ -125,6 +156,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                     config = cfg,
                     unsyncedCount = unsyncedCount,
                     totalSessionCount = activeSessions.size,
+                    baselines = activeBaselines,
                     summary = summary,
                     heatmap = heatmap,
                     selectedDaySessions = daySessions,
@@ -140,10 +172,15 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private suspend fun ensureDemoSeeded() = withContext(Dispatchers.IO) {
-        val existing = dao.getAllSessions()
-        if (existing.none { it.sessionId.startsWith("demo:") }) {
+        val existingSessions = dao.getAllSessions()
+        if (existingSessions.none { it.sessionId.startsWith("demo:") }) {
             val demo = DemoDataGenerator.generate().map { it.toEntity(syncedOverride = true) }
             dao.upsertAll(demo)
+        }
+        val existingBaselines = baselineDao.getAllBaselines()
+        if (existingBaselines.none { it.baselineId.startsWith("demo:") }) {
+            val demoBaselines = DemoDataGenerator.generateBaselines().map { it.toEntity(syncedOverride = true) }
+            baselineDao.upsertAll(demoBaselines)
         }
     }
 
@@ -198,9 +235,12 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             if (enabled) {
                 ensureDemoSeeded()
-                showBanner("已开启演示模式（展示 Quest 3 + PICO 4 Ultra + 串流示例数据）")
+                showBanner("已开启演示模式（含 Quest 3 + PICO 4 Ultra + 历史存量示例数据）")
             } else {
-                withContext(Dispatchers.IO) { dao.clearDemoSessions() }
+                withContext(Dispatchers.IO) {
+                    dao.clearDemoSessions()
+                    baselineDao.clearDemoBaselines()
+                }
                 if (collector.hasUsageStatsPermission()) {
                     collectUsageNow(silent = false)
                 } else {
@@ -252,7 +292,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             _uiState.update { it.copy(isCollecting = true) }
             val sessions = withContext(Dispatchers.IO) {
-                val collected = collector.collectRecentSessions(configFlow.value, lookbackDays = 7)
+                val collected = collector.collectRecentSessions(configFlow.value, lookbackDays = 10)
                 if (collected.isNotEmpty()) {
                     dao.upsertAll(collected.map { it.toEntity(syncedOverride = false) })
                 }
@@ -260,31 +300,124 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
             }
             _uiState.update { it.copy(isCollecting = false) }
             if (!silent) {
-                showBanner("采集完成，扫描到 ${sessions.size} 条近 7 天游玩会话")
+                showBanner("采集完成，扫描到 ${sessions.size} 条近 10 天精确游玩会话")
             }
         }
     }
 
-    private suspend fun getExportableSessions(): List<PlaySession> = withContext(Dispatchers.IO) {
-        val all = dao.getAllSessions().map { it.toDomain() }
-        if (configFlow.value.demoMode) all else all.filterNot { it.sessionId.startsWith("demo:") }
+    /**
+     * Full best-effort headset historical recovery:
+     * Pulls 10d fine events + retained INTERVAL_DAILY buckets + 2y INTERVAL_MONTHLY/YEARLY baselines.
+     */
+    fun scanHeadsetHistoryNow() {
+        if (!collector.hasUsageStatsPermission()) {
+            showBanner("尚未获得使用情况访问权限，请先授权后再扫描头显存量", isError = true)
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isScanningHistory = true) }
+            val scan = withContext(Dispatchers.IO) {
+                val existing = dao.getAllSessions().map { it.toDomain() }
+                val res = collector.scanHeadsetHistory(configFlow.value, existing)
+                val toSaveSessions = (res.recentSessions + res.dailyFallbackSessions)
+                if (toSaveSessions.isNotEmpty()) {
+                    dao.upsertAll(toSaveSessions.map { it.toEntity(syncedOverride = false) })
+                }
+                if (res.legacyBaselines.isNotEmpty()) {
+                    baselineDao.upsertAll(res.legacyBaselines.map { it.toEntity(syncedOverride = false) })
+                }
+                res
+            }
+            _uiState.update { it.copy(isScanningHistory = false) }
+            val totalBaselineHrs = scan.legacyBaselines.sumOf { it.durationMs } / 3_600_000.0
+            showBanner(
+                String.format(
+                    Locale.US,
+                    "存量扫描完成：近期精确 %d 条，历史日汇总 %d 条，近 2 年存量基线 %d 项 (%.1fh)",
+                    scan.recentSessions.size,
+                    scan.dailyFallbackSessions.size,
+                    scan.legacyBaselines.size,
+                    totalBaselineHrs
+                )
+            )
+        }
     }
+
+    fun addManualBaseline(
+        appName: String,
+        hoursText: String,
+        platform: DevicePlatform,
+        isStreaming: Boolean
+    ) {
+        val cleanName = appName.trim()
+        val hours = hoursText.trim().toDoubleOrNull()
+        if (cleanName.isBlank() || hours == null || hours <= 0.0) {
+            showBanner("请输入有效的应用名称与历史小时数（如 120.5）", isError = true)
+            return
+        }
+        val slug = cleanName.lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9\\u4e00-\\u9fa5]+"), "_")
+            .trim('_')
+            .ifBlank { "custom" }
+        val pkg = "manual.$slug"
+        val baseline = LegacyBaseline(
+            baselineId = "manual:${platform.apiValue}:$pkg",
+            platform = platform,
+            packageName = pkg,
+            appName = cleanName,
+            category = if (isStreaming) AppCategory.STREAMING else AppCategory.STANDALONE,
+            durationMs = (hours * 3_600_000.0).toLong(),
+            source = LegacySource.MANUAL,
+            note = "用户手动补录历史存量",
+            updatedAtMs = System.currentTimeMillis(),
+            synced = false
+        )
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                baselineDao.upsertAll(listOf(baseline.toEntity(syncedOverride = false)))
+            }
+            showBanner("已添加历史存量：$cleanName（${String.format(Locale.US, "%.1fh", hours)}）")
+        }
+    }
+
+    fun deleteBaseline(baselineId: String) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                baselineDao.deleteById(baselineId)
+            }
+            showBanner("已移除该条历史存量记录")
+        }
+    }
+
+    private suspend fun getExportableData(): Pair<List<PlaySession>, List<LegacyBaseline>> =
+        withContext(Dispatchers.IO) {
+            val allSessions = dao.getAllSessions().map { it.toDomain() }
+            val allBaselines = baselineDao.getAllBaselines().map { it.toDomain() }
+            if (configFlow.value.demoMode) {
+                allSessions to allBaselines
+            } else {
+                allSessions.filterNot { it.sessionId.startsWith("demo:") } to
+                    allBaselines.filterNot { it.baselineId.startsWith("demo:") }
+            }
+        }
 
     fun exportToDownloads(format: ExportFormat) {
         viewModelScope.launch {
             _uiState.update { it.copy(isExporting = true) }
-            val sessions = getExportableSessions()
-            if (sessions.isEmpty()) {
+            val (sessions, baselines) = getExportableData()
+            if (sessions.isEmpty() && baselines.isEmpty()) {
                 _uiState.update { it.copy(isExporting = false) }
                 showBanner("暂无可导出的游玩记录", isError = true)
                 return@launch
             }
             val result = withContext(Dispatchers.IO) {
-                DataExporter.exportToDownloads(appContext, sessions, format)
+                DataExporter.exportToDownloads(appContext, sessions, baselines, format)
             }
             result.onSuccess { outcome ->
                 _uiState.update { it.copy(lastExportPath = outcome.displayPath) }
-                showBanner("导出成功（${outcome.count} 条记录）：已保存到 ${outcome.displayPath}")
+                showBanner(
+                    "导出成功（${outcome.sessionCount} 条会话 + ${outcome.baselineCount} 条存量）：${outcome.displayPath}"
+                )
             }.onFailure { err ->
                 showBanner("导出失败：${err.message ?: "写入文件出错"}", isError = true)
             }
@@ -295,15 +428,42 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     fun exportToCustomUri(uri: Uri, format: ExportFormat) {
         viewModelScope.launch {
             _uiState.update { it.copy(isExporting = true) }
-            val sessions = getExportableSessions()
+            val (sessions, baselines) = getExportableData()
             val result = withContext(Dispatchers.IO) {
-                DataExporter.exportToUri(appContext, uri, sessions, format)
+                DataExporter.exportToUri(appContext, uri, sessions, baselines, format)
             }
             result.onSuccess { outcome ->
                 _uiState.update { it.copy(lastExportPath = outcome.displayPath) }
-                showBanner("已导出 ${outcome.count} 条记录到所选文件：${outcome.fileName}")
+                showBanner(
+                    "已导出 ${outcome.sessionCount} 条会话 + ${outcome.baselineCount} 条存量到 ${outcome.fileName}"
+                )
             }.onFailure { err ->
                 showBanner("保存失败：${err.message ?: "无法写入所选路径"}", isError = true)
+            }
+            _uiState.update { it.copy(isExporting = false) }
+        }
+    }
+
+    fun importBackupUri(uri: Uri) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isExporting = true) }
+            val result = withContext(Dispatchers.IO) {
+                DataExporter.importFromUri(appContext, uri)
+            }
+            result.onSuccess { bundle ->
+                withContext(Dispatchers.IO) {
+                    if (bundle.sessions.isNotEmpty()) {
+                        dao.upsertAll(bundle.sessions.map { it.toEntity(syncedOverride = false) })
+                    }
+                    if (bundle.baselines.isNotEmpty()) {
+                        baselineDao.upsertAll(bundle.baselines.map { it.toEntity(syncedOverride = false) })
+                    }
+                }
+                showBanner(
+                    "导入成功：${bundle.sessions.size} 条精确会话，${bundle.baselines.size} 条历史存量"
+                )
+            }.onFailure { err ->
+                showBanner("导入失败：${err.message ?: "JSON 格式不受支持"}", isError = true)
             }
             _uiState.update { it.copy(isExporting = false) }
         }
@@ -314,7 +474,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
             _uiState.update { it.copy(isSyncing = true) }
             if (collector.hasUsageStatsPermission()) {
                 withContext(Dispatchers.IO) {
-                    val fresh = collector.collectRecentSessions(configFlow.value, lookbackDays = 7)
+                    val fresh = collector.collectRecentSessions(configFlow.value, lookbackDays = 10)
                     if (fresh.isNotEmpty()) {
                         dao.upsertAll(fresh.map { it.toEntity(syncedOverride = false) })
                     }
@@ -322,32 +482,51 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
             }
 
             val cfg = configFlow.value
-            val unsynced = withContext(Dispatchers.IO) {
+            val unsyncedSessions = withContext(Dispatchers.IO) {
                 dao.getUnsyncedSessions().map { it.toDomain() }
             }
-            val result = syncClient.syncBidirectional(cfg, unsynced)
-            result.onSuccess { (syncResult, pulledSessions) ->
+            val unsyncedBaselines = withContext(Dispatchers.IO) {
+                baselineDao.getUnsyncedBaselines().map { it.toDomain() }
+            }
+
+            val result = syncClient.syncBidirectional(cfg, unsyncedSessions, unsyncedBaselines)
+            result.onSuccess { bundle ->
                 withContext(Dispatchers.IO) {
-                    val pushedIds = unsynced
+                    val pushedSessionIds = unsyncedSessions
                         .filterNot { it.sessionId.startsWith("demo:") }
                         .map { it.sessionId }
-                    if (pushedIds.isNotEmpty()) {
-                        dao.markSynced(pushedIds)
+                    if (pushedSessionIds.isNotEmpty()) {
+                        dao.markSynced(pushedSessionIds)
                     }
-                    if (pulledSessions.isNotEmpty()) {
-                        if (pulledSessions.any { it.sessionId.startsWith("demo:") }) {
+                    val pushedBaselineIds = unsyncedBaselines
+                        .filterNot { it.baselineId.startsWith("demo:") }
+                        .map { it.baselineId }
+                    if (pushedBaselineIds.isNotEmpty()) {
+                        baselineDao.markSynced(pushedBaselineIds)
+                    }
+                    if (bundle.pulledSessions.isNotEmpty()) {
+                        if (bundle.pulledSessions.any { it.sessionId.startsWith("demo:") }) {
                             dao.clearDemoSessions()
                         }
-                        dao.upsertAll(pulledSessions.map { it.toEntity(syncedOverride = true) })
+                        dao.upsertAll(bundle.pulledSessions.map { it.toEntity(syncedOverride = true) })
+                    }
+                    if (bundle.pulledBaselines.isNotEmpty()) {
+                        if (bundle.pulledBaselines.any { it.baselineId.startsWith("demo:") }) {
+                            baselineDao.clearDemoBaselines()
+                        }
+                        baselineDao.upsertAll(bundle.pulledBaselines.map { it.toEntity(syncedOverride = true) })
                     }
                 }
                 val nextCfg = cfg.copy(
                     lastSyncAtMs = System.currentTimeMillis(),
-                    lastPullCursorMs = syncResult.serverTimeMs
+                    lastPullCursorMs = bundle.result.serverTimeMs
                 )
                 settingsStore.save(nextCfg)
                 configFlow.value = nextCfg
-                showBanner("云端同步完成：上传 ${syncResult.pushed} 条，拉取 ${syncResult.pulled} 条")
+                val r = bundle.result
+                showBanner(
+                    "云端同步完成：会话 上传${r.pushed}/拉取${r.pulled}，历史存量 上传${r.pushedBaselines}/拉取${r.pulledBaselines}"
+                )
             }.onFailure { err ->
                 showBanner("同步失败：${err.message ?: "请检查网络或同步口令"}", isError = true)
             }

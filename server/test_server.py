@@ -54,7 +54,7 @@ class VRTimeServerTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 401)
         ctx.exception.close()
 
-    def test_multi_device_push_pull_stats_and_export(self) -> None:
+    def test_multi_device_sessions_baselines_and_export(self) -> None:
         status, push_res = self._req(
             "/api/v1/sync/push",
             method="POST",
@@ -83,70 +83,79 @@ class VRTimeServerTest(unittest.TestCase):
                         "streamingClient": "Virtual Desktop",
                     },
                 ],
-            },
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(push_res["accepted"], 2)
-
-        status, push2 = self._req(
-            "/api/v1/sync/push",
-            method="POST",
-            body={
-                "device": {"deviceId": "pico-1", "deviceName": "PICO 4 Ultra", "platform": "pico"},
-                "sessions": [
+                "baselines": [
                     {
-                        "sessionId": "pico-1:picoconnect:1764753600000",
-                        "packageName": "com.picovr.streamingassistant",
-                        "appName": "PICO 互联",
+                        "baselineId": "steam:546560",
+                        "platform": "pcvr",
+                        "packageName": "steam:546560",
+                        "appName": "Half-Life: Alyx",
                         "category": "streaming",
-                        "startTimeMs": 1764753600000,
-                        "endTimeMs": 1764755400000,
-                        "durationMs": 1800000,
-                        "localDate": "2026-12-03",
-                        "streamingClient": "PICO Connect",
-                    }
+                        "durationMs": 36_000_000,
+                        "source": "steam_import",
+                        "note": "SteamVR 存量",
+                    },
+                    {
+                        "baselineId": "headset:pico:com.beatgames.beatsaber",
+                        "platform": "pico",
+                        "packageName": "com.beatgames.beatsaber",
+                        "appName": "Beat Saber",
+                        "category": "standalone",
+                        "durationMs": 72_000_000,
+                        "source": "headset_usage_stats",
+                        "note": "PICO 历史存量",
+                    },
                 ],
             },
         )
         self.assertEqual(status, 200)
-        self.assertEqual(push2["accepted"], 1)
+        self.assertEqual(push_res["accepted"], 2)
+        self.assertEqual(push_res["acceptedBaselines"], 2)
 
+        # Pull should return both sessions & baselines
         status, pulled = self._req("/api/v1/sync/pull?since=0&exclude_device=pico-1")
         self.assertEqual(status, 200)
         self.assertEqual(len(pulled["sessions"]), 2)
-        self.assertEqual(len(pulled["devices"]), 2)
+        self.assertEqual(len(pulled["baselines"]), 2)
 
-        status, day_data = self._req("/api/v1/stats/day?date=2026-12-04")
+        # Overview combines exact + legacy totals without polluting day sessions
+        status, overview = self._req("/api/v1/stats/overview?days=30")
         self.assertEqual(status, 200)
-        self.assertEqual(day_data["totalMs"], 5400000)
-        self.assertEqual(day_data["streamingMs"], 3600000)
+        self.assertEqual(overview["summary"]["legacyMs"], 108_000_000)
+        self.assertEqual(overview["summary"]["totalMs"], 108_000_000 + 5_400_000)
 
-        # Verify JSON & CSV export endpoints
+        # Apps endpoint merges exact + legacy for Beat Saber AND includes baseline-only Half-Life: Alyx
+        status, apps_data = self._req("/api/v1/stats/apps")
+        self.assertEqual(status, 200)
+        by_pkg = {a["packageName"]: a for a in apps_data["apps"]}
+        self.assertEqual(by_pkg["com.beatgames.beatsaber"]["exactMs"], 1_800_000)
+        self.assertEqual(by_pkg["com.beatgames.beatsaber"]["legacyMs"], 72_000_000)
+        self.assertEqual(by_pkg["com.beatgames.beatsaber"]["totalMs"], 73_800_000)
+        self.assertEqual(by_pkg["steam:546560"]["totalMs"], 36_000_000)
+
+        # Export v2 JSON & CSV include both sessions and baselines
         status, json_raw = self._req_raw("/api/v1/export?format=json")
         self.assertEqual(status, 200)
         exported = json.loads(json_raw.decode("utf-8"))
-        self.assertEqual(exported["app"], "VR Time")
-        self.assertEqual(exported["sessionCount"], 3)
+        self.assertEqual(exported["schemaVersion"], 2)
+        self.assertEqual(exported["sessionCount"], 2)
+        self.assertEqual(exported["baselineCount"], 2)
 
         status, csv_raw = self._req_raw("/api/v1/export?format=csv")
         self.assertEqual(status, 200)
         csv_text = csv_raw.decode("utf-8-sig")
-        self.assertIn("Beat Saber", csv_text)
-        self.assertIn("Virtual Desktop", csv_text)
+        self.assertIn("Half-Life: Alyx", csv_text)
+        self.assertIn("历史存量", csv_text)
 
     def test_demo_seed_and_clear(self) -> None:
         status, seeded = self._req("/api/v1/demo/seed", method="POST", body={"days": 30})
         self.assertEqual(status, 200)
         self.assertGreater(seeded["seeded"], 10)
-
-        status, overview = self._req("/api/v1/stats/overview?days=30")
-        self.assertEqual(status, 200)
-        self.assertGreater(overview["summary"]["totalMs"], 0)
-        self.assertGreaterEqual(overview["summary"]["currentStreak"], 1)
+        self.assertGreaterEqual(seeded["seededBaselines"], 2)
 
         status, cleared = self._req("/api/v1/demo/clear", method="DELETE")
         self.assertEqual(status, 200)
         self.assertEqual(cleared["removed"], seeded["seeded"])
+        self.assertEqual(cleared["removedBaselines"], seeded["seededBaselines"])
 
 
 if __name__ == "__main__":

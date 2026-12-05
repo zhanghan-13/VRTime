@@ -5,6 +5,8 @@ import com.vrtime.app.model.AppStat
 import com.vrtime.app.model.DevicePlatform
 import com.vrtime.app.model.FilterMode
 import com.vrtime.app.model.HeatmapDay
+import com.vrtime.app.model.LegacyBaseline
+import com.vrtime.app.model.LegacySource
 import com.vrtime.app.model.OverviewSummary
 import com.vrtime.app.model.PlaySession
 import com.vrtime.app.model.StreamingCatalog
@@ -24,17 +26,27 @@ data class RawUsageEvent(
     val type: RawEventType
 )
 
+data class RawDailyBucket(
+    val packageName: String,
+    val localDate: String,
+    val bucketStartMs: Long,
+    val lastTimeUsedMs: Long,
+    val totalForegroundMs: Long
+)
+
+data class RawAggregateTotal(
+    val packageName: String,
+    val totalForegroundMs: Long
+)
+
 /**
- * Pure-Kotlin session aggregation & analytics engine.
- * - Reconstructs foreground/background intervals from Android UsageEvents.
- * - Filters out Quest/PICO system shells while preserving streaming apps (VD, Steam Link, Air Link, PICO Connect).
- * - Merges brief interruptions (< 45s) caused by Horizon universal menu / Guardian boundary popups.
- * - Splits midnight-crossing sessions cleanly across local calendar days.
+ * Pure-Kotlin session aggregation, historical recovery deduplication, and analytics engine.
  */
 object SessionAggregator {
 
     const val DEFAULT_MERGE_GAP_MS = 45_000L
     const val MIN_SESSION_DURATION_MS = 10_000L
+    const val MIN_HISTORICAL_BASELINE_MS = 60_000L
 
     private data class RawSpan(
         val packageName: String,
@@ -75,7 +87,6 @@ object SessionAggregator {
                 RawEventType.SCREEN_OFF -> closeActive(ev.timestampMs)
                 RawEventType.FOREGROUND -> {
                     if (StreamingCatalog.shouldIgnorePackage(ev.packageName, customStreamingPackages)) {
-                        // Entering system shell / overlay pauses current tracked app
                         closeActive(ev.timestampMs)
                     } else {
                         if (activePkg != ev.packageName) {
@@ -95,7 +106,6 @@ object SessionAggregator {
 
         if (spans.isEmpty()) return emptyList()
 
-        // Merge consecutive spans of the same app interrupted briefly (e.g., Horizon menu / Guardian)
         val merged = mutableListOf<RawSpan>()
         for (span in spans) {
             val prev = merged.lastOrNull()
@@ -109,7 +119,6 @@ object SessionAggregator {
             }
         }
 
-        // Filter tiny accidental launches and split sessions crossing local midnight
         val sessions = mutableListOf<PlaySession>()
         for (span in merged) {
             if (span.endMs - span.startMs < minDurationMs) continue
@@ -147,6 +156,116 @@ object SessionAggregator {
         return sessions
     }
 
+    /**
+     * Converts retained Android `INTERVAL_DAILY` buckets into daily sessions ONLY for
+     * `(packageName, localDate)` pairs that are not already covered by fine-grained events.
+     */
+    fun buildDailyFallbackSessions(
+        dailyBuckets: List<RawDailyBucket>,
+        existingDeviceSessions: List<PlaySession>,
+        deviceId: String,
+        deviceName: String,
+        platform: DevicePlatform,
+        appNameResolver: (String) -> String,
+        customStreamingPackages: Set<String> = emptySet(),
+        minDurationMs: Long = MIN_HISTORICAL_BASELINE_MS
+    ): List<PlaySession> {
+        val coveredKeys = existingDeviceSessions
+            .filter { it.deviceId == deviceId && !it.sessionId.startsWith("daily-agg:") }
+            .map { "${it.packageName}|${it.localDate}" }
+            .toSet()
+
+        val grouped = dailyBuckets
+            .filter { it.totalForegroundMs >= minDurationMs }
+            .filterNot { StreamingCatalog.shouldIgnorePackage(it.packageName, customStreamingPackages) }
+            .groupBy { "${it.packageName}|${it.localDate}" }
+
+        val recovered = mutableListOf<PlaySession>()
+        for ((key, list) in grouped) {
+            if (key in coveredKeys) continue
+            val first = list.first()
+            val totalMs = list.sumOf { it.totalForegroundMs }.coerceAtMost(24L * 3_600_000L)
+            if (totalMs < minDurationMs) continue
+
+            val endMs = list.maxOf { maxOf(it.lastTimeUsedMs, it.bucketStartMs + totalMs) }
+            val startMs = (endMs - totalMs).coerceAtLeast(first.bucketStartMs)
+            val isStreaming = StreamingCatalog.isStreamingPackage(first.packageName, customStreamingPackages)
+            val resolvedName = appNameResolver(first.packageName)
+            val displayName = if (isStreaming) {
+                StreamingCatalog.streamingLabelFor(first.packageName, resolvedName)
+            } else {
+                resolvedName.ifBlank { first.packageName }
+            }
+
+            recovered += PlaySession(
+                sessionId = "daily-agg:$deviceId:${first.packageName}:${first.localDate}",
+                deviceId = deviceId,
+                deviceName = deviceName,
+                platform = platform,
+                packageName = first.packageName,
+                appName = displayName,
+                category = if (isStreaming) AppCategory.STREAMING else AppCategory.STANDALONE,
+                startTimeMs = startMs,
+                endTimeMs = startMs + totalMs,
+                durationMs = totalMs,
+                localDate = first.localDate,
+                streamingClient = if (isStreaming) displayName else "",
+                synced = false
+            )
+        }
+        return recovered
+    }
+
+    /**
+     * Converts headset `INTERVAL_YEARLY` / `INTERVAL_MONTHLY` OS totals into historical
+     * baselines, automatically subtracting already-recorded exact PlaySessions on this
+     * device so total playtime is NEVER double-counted.
+     */
+    fun buildLegacyBaselinesFromAggregates(
+        aggregateTotals: List<RawAggregateTotal>,
+        allKnownDeviceSessions: List<PlaySession>,
+        deviceId: String,
+        platform: DevicePlatform,
+        appNameResolver: (String) -> String,
+        customStreamingPackages: Set<String> = emptySet(),
+        nowMs: Long = System.currentTimeMillis()
+    ): List<LegacyBaseline> {
+        val exactMsByPkg = allKnownDeviceSessions
+            .filter { it.deviceId == deviceId && !it.sessionId.startsWith("demo:") }
+            .groupBy { it.packageName }
+            .mapValues { (_, list) -> list.sumOf { it.durationMs } }
+
+        val baselines = mutableListOf<LegacyBaseline>()
+        for (agg in aggregateTotals) {
+            if (StreamingCatalog.shouldIgnorePackage(agg.packageName, customStreamingPackages)) continue
+            val alreadyCounted = exactMsByPkg[agg.packageName] ?: 0L
+            val remainder = agg.totalForegroundMs - alreadyCounted
+            if (remainder < MIN_HISTORICAL_BASELINE_MS) continue
+
+            val isStreaming = StreamingCatalog.isStreamingPackage(agg.packageName, customStreamingPackages)
+            val resolvedName = appNameResolver(agg.packageName)
+            val displayName = if (isStreaming) {
+                StreamingCatalog.streamingLabelFor(agg.packageName, resolvedName)
+            } else {
+                resolvedName.ifBlank { agg.packageName }
+            }
+
+            baselines += LegacyBaseline(
+                baselineId = "headset:$deviceId:${agg.packageName}",
+                platform = platform,
+                packageName = agg.packageName,
+                appName = displayName,
+                category = if (isStreaming) AppCategory.STREAMING else AppCategory.STANDALONE,
+                durationMs = remainder,
+                source = LegacySource.HEADSET_USAGE_STATS,
+                note = "头显系统历史存量（已自动扣除精确记录防重复）",
+                updatedAtMs = nowMs,
+                synced = false
+            )
+        }
+        return baselines.sortedByDescending { it.durationMs }
+    }
+
     private fun splitAcrossMidnight(
         startMs: Long,
         endMs: Long,
@@ -174,6 +293,15 @@ object SessionAggregator {
         }
     }
 
+    fun filterBaselines(baselines: List<LegacyBaseline>, filter: FilterMode): List<LegacyBaseline> {
+        return when (filter) {
+            FilterMode.ALL -> baselines
+            FilterMode.QUEST -> baselines.filter { it.platform == DevicePlatform.QUEST }
+            FilterMode.PICO -> baselines.filter { it.platform == DevicePlatform.PICO }
+            FilterMode.STREAMING -> baselines.filter { it.category == AppCategory.STREAMING }
+        }
+    }
+
     fun computeHeatmapMap(sessions: List<PlaySession>): Map<String, HeatmapDay> {
         return sessions.groupBy { it.localDate }.mapValues { (date, list) ->
             val total = list.sumOf { it.durationMs }
@@ -190,6 +318,7 @@ object SessionAggregator {
 
     fun computeSummary(
         sessions: List<PlaySession>,
+        baselines: List<LegacyBaseline> = emptyList(),
         today: LocalDate = LocalDate.now(),
         windowDays: Int = 182
     ): OverviewSummary {
@@ -205,11 +334,19 @@ object SessionAggregator {
         val last7Ms = heatmap.values
             .filter { it.date >= weekStartStr && it.date <= todayStr }
             .sumOf { it.totalMs }
-        val totalMs = inWindow.sumOf { it.durationMs }
-        val streamingMs = inWindow
+        val exactWindowMs = inWindow.sumOf { it.durationMs }
+        val allExactMs = sessions.sumOf { it.durationMs }
+        val legacyMs = baselines.sumOf { it.durationMs }
+        val lifetimeTotalMs = allExactMs + legacyMs
+
+        val exactStreamMs = sessions
             .filter { it.category == AppCategory.STREAMING }
             .sumOf { it.durationMs }
-        val streamingPct = if (totalMs > 0) ((streamingMs * 100.0) / totalMs).toInt() else 0
+        val legacyStreamMs = baselines
+            .filter { it.category == AppCategory.STREAMING }
+            .sumOf { it.durationMs }
+        val streamingMs = exactStreamMs + legacyStreamMs
+        val streamingPct = if (lifetimeTotalMs > 0) ((streamingMs * 100.0) / lifetimeTotalMs).toInt() else 0
 
         var longestStreak = 0
         var running = 0
@@ -236,7 +373,9 @@ object SessionAggregator {
             todayMs = todayBucket?.totalMs ?: 0L,
             todaySessions = todayBucket?.sessionCount ?: 0,
             last7DaysMs = last7Ms,
-            totalMs = totalMs,
+            exactWindowMs = exactWindowMs,
+            legacyMs = legacyMs,
+            totalMs = lifetimeTotalMs,
             streamingMs = streamingMs,
             streamingSharePct = streamingPct,
             activeDays = heatmap.count { it.value.totalMs > 0L },
@@ -245,20 +384,44 @@ object SessionAggregator {
         )
     }
 
-    fun computeAppStats(sessions: List<PlaySession>): List<AppStat> {
-        return sessions.groupBy { it.packageName }.map { (pkg, list) ->
-            val sortedRecent = list.sortedByDescending { it.startTimeMs }
-            val latest = sortedRecent.first()
+    fun computeAppStats(
+        sessions: List<PlaySession>,
+        baselines: List<LegacyBaseline> = emptyList()
+    ): List<AppStat> {
+        val sessionsByPkg = sessions.groupBy { it.packageName }
+        val baselinesByPkg = baselines.groupBy { it.packageName }
+        val allPackages = sessionsByPkg.keys + baselinesByPkg.keys
+
+        return allPackages.map { pkg ->
+            val sList = sessionsByPkg[pkg].orEmpty().sortedByDescending { it.startTimeMs }
+            val bList = baselinesByPkg[pkg].orEmpty().sortedByDescending { it.durationMs }
+
+            val exactMs = sList.sumOf { it.durationMs }
+            val legacyMs = bList.sumOf { it.durationMs }
+            val displayName = sList.firstOrNull()?.appName ?: bList.firstOrNull()?.appName ?: pkg
+            val category = sList.firstOrNull()?.category ?: bList.firstOrNull()?.category ?: AppCategory.STANDALONE
+
+            val questMs = sList.filter { it.platform == DevicePlatform.QUEST }.sumOf { it.durationMs } +
+                bList.filter { it.platform == DevicePlatform.QUEST }.sumOf { it.durationMs }
+            val picoMs = sList.filter { it.platform == DevicePlatform.PICO }.sumOf { it.durationMs } +
+                bList.filter { it.platform == DevicePlatform.PICO }.sumOf { it.durationMs }
+            val pcvrMs = sList.filter { it.platform == DevicePlatform.PCVR }.sumOf { it.durationMs } +
+                bList.filter { it.platform == DevicePlatform.PCVR }.sumOf { it.durationMs }
+
             AppStat(
                 packageName = pkg,
-                appName = latest.appName,
-                category = latest.category,
-                totalMs = list.sumOf { it.durationMs },
-                questMs = list.filter { it.platform == DevicePlatform.QUEST }.sumOf { it.durationMs },
-                picoMs = list.filter { it.platform == DevicePlatform.PICO }.sumOf { it.durationMs },
-                sessionCount = list.size,
-                lastDate = sortedRecent.maxOf { it.localDate },
-                recentSessions = sortedRecent.take(12)
+                appName = displayName,
+                category = category,
+                exactMs = exactMs,
+                legacyMs = legacyMs,
+                totalMs = exactMs + legacyMs,
+                questMs = questMs,
+                picoMs = picoMs,
+                pcvrMs = pcvrMs,
+                sessionCount = sList.size,
+                lastDate = sList.maxOfOrNull { it.localDate } ?: "历史存量",
+                recentSessions = sList.take(12),
+                baselines = bList
             )
         }.sortedByDescending { it.totalMs }
     }

@@ -2,6 +2,8 @@ package com.vrtime.app.data
 
 import com.vrtime.app.model.AppCategory
 import com.vrtime.app.model.DevicePlatform
+import com.vrtime.app.model.LegacyBaseline
+import com.vrtime.app.model.LegacySource
 import com.vrtime.app.model.PlaySession
 import java.time.DayOfWeek
 import java.time.LocalDate
@@ -10,7 +12,8 @@ import kotlin.random.Random
 
 /**
  * Generates deterministic multi-device VR demo data (Meta Quest 3 + PICO 4 Ultra + PCVR streaming)
- * so the Android emulator or freshly installed headset immediately shows a realistic dashboard.
+ * including historical baselines so the emulator or freshly installed headset immediately shows
+ * both the daily heatmap and multi-hundred-hour lifetime totals.
  */
 object DemoDataGenerator {
 
@@ -96,4 +99,29 @@ object DemoDataGenerator {
         }
         return result
     }
+
+    fun generateBaselines(): List<LegacyBaseline> = listOf(
+        LegacyBaseline(
+            baselineId = "demo:steam:546560",
+            platform = DevicePlatform.PCVR,
+            packageName = "steam:546560",
+            appName = "Half-Life: Alyx",
+            category = AppCategory.STREAMING,
+            durationMs = 42L * 3_600_000L,
+            source = LegacySource.STEAM_IMPORT,
+            note = "SteamVR 历史累计时长",
+            synced = true
+        ),
+        LegacyBaseline(
+            baselineId = "demo:pico:com.beatgames.beatsaber",
+            platform = DevicePlatform.PICO,
+            packageName = "com.beatgames.beatsaber",
+            appName = "Beat Saber",
+            category = AppCategory.STANDALONE,
+            durationMs = 128L * 3_600_000L,
+            source = LegacySource.HEADSET_USAGE_STATS,
+            note = "PICO 历史存量基线",
+            synced = true
+        )
+    )
 }

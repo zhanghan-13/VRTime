@@ -46,6 +46,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vrtime.app.data.DataExporter
@@ -54,6 +55,8 @@ import com.vrtime.app.data.SettingsStore
 import com.vrtime.app.model.DevicePlatform
 import com.vrtime.app.model.StreamingCatalog
 import com.vrtime.app.ui.VRPulseUiState
+import com.vrtime.app.ui.components.DeviceBadge
+import com.vrtime.app.ui.components.formatDuration
 import com.vrtime.app.ui.theme.VRColors
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -63,11 +66,15 @@ fun SyncSetupScreen(
     isWideLayout: Boolean,
     onOpenUsageSettings: () -> Unit,
     onCollectNow: () -> Unit,
+    onScanHeadsetHistory: () -> Unit,
     onToggleDemoMode: (Boolean) -> Unit,
     onSaveSyncProfile: (String, String, DevicePlatform) -> Unit,
     onSyncNow: () -> Unit,
     onExportDownloads: (ExportFormat) -> Unit,
     onExportCustomUri: (Uri, ExportFormat) -> Unit,
+    onImportBackupUri: (Uri) -> Unit,
+    onAddManualBaseline: (String, String, DevicePlatform, Boolean) -> Unit,
+    onDeleteBaseline: (String) -> Unit,
     onAddCustomStreaming: (String) -> Unit,
     onRemoveCustomStreaming: (String) -> Unit,
     onCopiedMessage: (String) -> Unit,
@@ -80,17 +87,23 @@ fun SyncSetupScreen(
     var platform by remember(state.config.platform) { mutableStateOf(state.config.platform) }
     var customPkgInput by remember { mutableStateOf("") }
 
+    // Manual historical baseline inputs
+    var manualName by remember { mutableStateOf("") }
+    var manualHours by remember { mutableStateOf("") }
+    var manualPlatform by remember { mutableStateOf(DevicePlatform.PICO) }
+    var manualStreaming by remember { mutableStateOf(false) }
+
     val saveJsonLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
-    ) { uri ->
-        if (uri != null) onExportCustomUri(uri, ExportFormat.JSON)
-    }
+    ) { uri -> if (uri != null) onExportCustomUri(uri, ExportFormat.JSON) }
 
     val saveCsvLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/csv")
-    ) { uri ->
-        if (uri != null) onExportCustomUri(uri, ExportFormat.CSV)
-    }
+    ) { uri -> if (uri != null) onExportCustomUri(uri, ExportFormat.CSV) }
+
+    val importJsonLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri -> if (uri != null) onImportBackupUri(uri) }
 
     val textColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = VRColors.Emerald,
@@ -103,12 +116,12 @@ fun SyncSetupScreen(
 
     val btnPad = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
 
-    val cloudAndExportCard: @Composable (Modifier) -> Unit = { mod ->
+    val leftColumn: @Composable (Modifier) -> Unit = { mod ->
         Column(
             modifier = mod,
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Card A: User-friendly Cloud Sync (no server URL / infrastructure exposed)
+            // Card 1: Multi-device Cloud Sync
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
@@ -139,7 +152,7 @@ fun SyncSetupScreen(
                     }
 
                     Text(
-                        text = "在你的 Meta Quest 与 PICO 上填入同一个同步口令，即可自动合并两台头显的游玩时长与热力图。",
+                        text = "在你的 Meta Quest 与 PICO 上填入同一个同步口令，即可自动合并两台头显的游玩时长、历史存量与热力图。",
                         fontSize = 12.sp,
                         color = VRColors.TextSecondary,
                         lineHeight = 18.sp
@@ -161,8 +174,7 @@ fun SyncSetupScreen(
                             )
                             OutlinedButton(
                                 onClick = {
-                                    val generated = SettingsStore.generateFriendlySyncKey()
-                                    syncToken = generated
+                                    syncToken = SettingsStore.generateFriendlySyncKey()
                                     onCopiedMessage("已生成新同步口令，点击保存同步生效")
                                 },
                                 contentPadding = btnPad,
@@ -262,7 +274,7 @@ fun SyncSetupScreen(
                 }
             }
 
-            // Card B: One-click Local Data Export
+            // Card 2: Export & Backup Import
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
@@ -279,13 +291,13 @@ fun SyncSetupScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "一键导出我的数据",
+                            text = "一键导出与备份导入",
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = VRColors.TextPrimary
                         )
                         Text(
-                            text = "共 ${state.totalSessionCount} 条会话",
+                            text = "${state.totalSessionCount} 会话 · ${state.baselines.size} 存量",
                             fontSize = 12.sp,
                             color = VRColors.TextSecondary,
                             style = TextStyle(fontFeatureSettings = "tnum")
@@ -293,7 +305,7 @@ fun SyncSetupScreen(
                     }
 
                     Text(
-                        text = "默认直接保存到头显的 Download/VRTime/ 文件夹（可在头显文件管理器或连接电脑时直接拷贝），也可点击「另存为」自选路径。",
+                        text = "默认保存到头显 Download/VRTime/ 文件夹；也支持导入 VR Time 备份或 PC 端抢救工具生成的 JSON（含 SteamVR / VRChat / SRUM / 苹果健康历史）。",
                         fontSize = 12.sp,
                         color = VRColors.TextSecondary,
                         lineHeight = 18.sp
@@ -310,13 +322,7 @@ fun SyncSetupScreen(
                             colors = ButtonDefaults.buttonColors(containerColor = VRColors.EmeraldAction),
                             modifier = Modifier.heightIn(min = 42.dp)
                         ) {
-                            Text(
-                                text = if (state.isExporting) "导出中..." else "一键导出 JSON",
-                                fontSize = 12.sp,
-                                color = Color.White,
-                                maxLines = 1,
-                                softWrap = false
-                            )
+                            Text("一键导出 JSON", fontSize = 12.sp, color = Color.White, maxLines = 1, softWrap = false)
                         }
                         OutlinedButton(
                             onClick = { onExportDownloads(ExportFormat.CSV) },
@@ -330,10 +336,23 @@ fun SyncSetupScreen(
                         OutlinedButton(
                             onClick = {
                                 runCatching {
-                                    saveJsonLauncher.launch(DataExporter.defaultFileName(ExportFormat.JSON))
+                                    importJsonLauncher.launch(arrayOf("application/json", "*/*"))
                                 }.onFailure {
-                                    onExportDownloads(ExportFormat.JSON)
+                                    onCopiedMessage("当前设备不支持文件选择器，可通过 Web 看板导入 JSON 后自动云同步")
                                 }
+                            },
+                            enabled = !state.isExporting,
+                            contentPadding = btnPad,
+                            border = BorderStroke(1.dp, VRColors.EmeraldDimBorder),
+                            modifier = Modifier.heightIn(min = 42.dp)
+                        ) {
+                            Text("导入 JSON 备份", fontSize = 12.sp, color = VRColors.Emerald, maxLines = 1, softWrap = false)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    saveJsonLauncher.launch(DataExporter.defaultFileName(ExportFormat.JSON))
+                                }.onFailure { onExportDownloads(ExportFormat.JSON) }
                             },
                             enabled = !state.isExporting,
                             contentPadding = btnPad,
@@ -346,9 +365,7 @@ fun SyncSetupScreen(
                             onClick = {
                                 runCatching {
                                     saveCsvLauncher.launch(DataExporter.defaultFileName(ExportFormat.CSV))
-                                }.onFailure {
-                                    onExportDownloads(ExportFormat.CSV)
-                                }
+                                }.onFailure { onExportDownloads(ExportFormat.CSV) }
                             },
                             enabled = !state.isExporting,
                             contentPadding = btnPad,
@@ -381,194 +398,369 @@ fun SyncSetupScreen(
         }
     }
 
-    val permissionCard: @Composable (Modifier) -> Unit = { mod ->
-        Surface(
+    val rightColumn: @Composable (Modifier) -> Unit = { mod ->
+        Column(
             modifier = mod,
-            shape = RoundedCornerShape(12.dp),
-            color = VRColors.Surface,
-            border = BorderStroke(1.dp, VRColors.Border)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+            // Card 3: Historical Legacy Data Recovery & Manual Baseline
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = VRColors.Surface,
+                border = BorderStroke(1.dp, VRColors.Border)
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(11.dp)
                 ) {
                     Text(
-                        text = "系统时长采集权限（Quest / PICO）",
+                        text = "历史存量数据抢救与补录",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = VRColors.TextPrimary
                     )
+                    Text(
+                        text = "一键扫描头显系统缓存：抢救近 10 天逐日明细 + 最多 2 年应用累计存量（自动扣除已有精确记录防重复），不污染每日热力图。",
+                        fontSize = 12.sp,
+                        color = VRColors.TextSecondary,
+                        lineHeight = 18.sp
+                    )
+
+                    Button(
+                        onClick = onScanHeadsetHistory,
+                        enabled = !state.isScanningHistory,
+                        colors = ButtonDefaults.buttonColors(containerColor = VRColors.SurfaceElevated),
+                        border = BorderStroke(1.dp, VRColors.EmeraldDimBorder),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp)
+                    ) {
+                        Text(
+                            text = if (state.isScanningHistory) "正在扫描头显历史存量..." else "一键扫描头显历史存量（近 2 年）",
+                            fontSize = 12.sp,
+                            color = VRColors.Emerald
+                        )
+                    }
+
+                    HorizontalDivider(color = VRColors.Border)
+
+                    Text("手动补录历史存量（旧设备 / 串流老账）", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = VRColors.TextPrimary)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = manualName,
+                            onValueChange = { manualName = it },
+                            singleLine = true,
+                            placeholder = { Text("游戏名或“PICO历史总计”", fontSize = 11.sp, color = VRColors.TextMuted) },
+                            colors = textColors,
+                            modifier = Modifier.weight(1.4f)
+                        )
+                        OutlinedTextField(
+                            value = manualHours,
+                            onValueChange = { manualHours = it },
+                            singleLine = true,
+                            placeholder = { Text("小时(如180)", fontSize = 11.sp, color = VRColors.TextMuted) },
+                            colors = textColors,
+                            modifier = Modifier.weight(0.9f)
+                        )
+                    }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically
+                    ) {
+                        listOf(
+                            DevicePlatform.PICO to "PICO",
+                            DevicePlatform.QUEST to "Quest",
+                            DevicePlatform.PCVR to "PCVR"
+                        ).forEach { (p, label) ->
+                            val sel = manualPlatform == p
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(if (sel) VRColors.SurfaceElevated else VRColors.SurfaceAlt)
+                                    .border(1.dp, if (sel) VRColors.Emerald else VRColors.Border, RoundedCornerShape(7.dp))
+                                    .clickable {
+                                        manualPlatform = p
+                                        if (p == DevicePlatform.PCVR) manualStreaming = true
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text(label, fontSize = 11.sp, color = if (sel) VRColors.TextPrimary else VRColors.TextSecondary)
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(if (manualStreaming) VRColors.StreamBg else VRColors.SurfaceAlt)
+                                .border(1.dp, if (manualStreaming) VRColors.StreamBorder else VRColors.Border, RoundedCornerShape(7.dp))
+                                .clickable { manualStreaming = !manualStreaming }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = if (manualStreaming) "串流 ✓" else "标记为串流",
+                                fontSize = 11.sp,
+                                color = if (manualStreaming) VRColors.StreamPurple else VRColors.TextSecondary
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onAddManualBaseline(manualName, manualHours, manualPlatform, manualStreaming)
+                                if (manualName.isNotBlank() && (manualHours.toDoubleOrNull() ?: 0.0) > 0.0) {
+                                    manualName = ""
+                                    manualHours = ""
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            border = BorderStroke(1.dp, VRColors.EmeraldDimBorder),
+                            modifier = Modifier.heightIn(min = 36.dp)
+                        ) {
+                            Text("添加存量", fontSize = 11.sp, color = VRColors.Emerald)
+                        }
+                    }
+
+                    if (state.baselines.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            state.baselines.take(6).forEach { b ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(VRColors.SurfaceAlt)
+                                        .border(1.dp, VRColors.BorderSubtle, RoundedCornerShape(8.dp))
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        modifier = Modifier.weight(1f),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        DeviceBadge(platform = b.platform, label = b.platform.displayName)
+                                        Text(
+                                            text = b.appName,
+                                            fontSize = 12.sp,
+                                            color = VRColors.TextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = formatDuration(b.durationMs),
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = VRColors.TextPrimary,
+                                            style = TextStyle(fontFeatureSettings = "tnum")
+                                        )
+                                        if (!b.baselineId.startsWith("demo:")) {
+                                            Text(
+                                                text = "×",
+                                                fontSize = 14.sp,
+                                                color = VRColors.TextMuted,
+                                                modifier = Modifier
+                                                    .clickable { onDeleteBaseline(b.baselineId) }
+                                                    .padding(horizontal = 4.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Card 4: System Permission & Streaming Whitelist
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = VRColors.Surface,
+                border = BorderStroke(1.dp, VRColors.Border)
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "系统时长采集权限（Quest / PICO）",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = VRColors.TextPrimary
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (state.hasUsagePermission) VRColors.EmeraldDimBg else Color(0xFF332011))
+                                .border(
+                                    1.dp,
+                                    if (state.hasUsagePermission) VRColors.EmeraldDimBorder else Color(0xFF5C3814),
+                                    RoundedCornerShape(6.dp)
+                                )
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = if (state.hasUsagePermission) "已授权" else "未授权",
+                                fontSize = 11.sp,
+                                color = if (state.hasUsagePermission) VRColors.Emerald else VRColors.WarningAmber
+                            )
+                        }
+                    }
+
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (state.hasUsagePermission) VRColors.EmeraldDimBg else Color(0xFF332011))
-                            .border(
-                                1.dp,
-                                if (state.hasUsagePermission) VRColors.EmeraldDimBorder else Color(0xFF5C3814),
-                                RoundedCornerShape(6.dp)
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(VRColors.Background)
+                            .border(1.dp, VRColors.Border, RoundedCornerShape(8.dp))
+                            .padding(12.dp)
+                    ) {
+                        Text(
+                            text = state.adbCommand,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = VRColors.QuestBlue
+                        )
+                    }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("adb", state.adbCommand))
+                                onCopiedMessage("已复制 ADB 授权命令到剪贴板")
+                            },
+                            contentPadding = btnPad,
+                            border = BorderStroke(1.dp, VRColors.Border),
+                            modifier = Modifier.heightIn(min = 42.dp)
+                        ) {
+                            Text("复制 ADB 命令", fontSize = 12.sp, color = VRColors.TextPrimary, maxLines = 1, softWrap = false)
+                        }
+                        OutlinedButton(
+                            onClick = onOpenUsageSettings,
+                            contentPadding = btnPad,
+                            border = BorderStroke(1.dp, VRColors.Border),
+                            modifier = Modifier.heightIn(min = 42.dp)
+                        ) {
+                            Text("打开系统授权页", fontSize = 12.sp, color = VRColors.TextSecondary, maxLines = 1, softWrap = false)
+                        }
+                        OutlinedButton(
+                            onClick = onCollectNow,
+                            enabled = !state.isCollecting,
+                            contentPadding = btnPad,
+                            border = BorderStroke(1.dp, VRColors.Border),
+                            modifier = Modifier.heightIn(min = 42.dp)
+                        ) {
+                            Text(
+                                if (state.isCollecting) "采集中..." else "立即采集",
+                                fontSize = 12.sp,
+                                color = VRColors.Emerald,
+                                maxLines = 1,
+                                softWrap = false
                             )
-                            .padding(horizontal = 8.dp, vertical = 3.dp)
-                    ) {
-                        Text(
-                            text = if (state.hasUsagePermission) "已授权" else "未授权",
-                            fontSize = 11.sp,
-                            color = if (state.hasUsagePermission) VRColors.Emerald else VRColors.WarningAmber
-                        )
-                    }
-                }
-
-                Text(
-                    text = "通过 Android UsageStatsManager 读取应用前后台事件。若头显隐藏了系统授权页，首次连接电脑执行一次下方 ADB 命令即可：",
-                    fontSize = 12.sp,
-                    color = VRColors.TextSecondary,
-                    lineHeight = 18.sp
-                )
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(VRColors.Background)
-                        .border(1.dp, VRColors.Border, RoundedCornerShape(8.dp))
-                        .padding(12.dp)
-                ) {
-                    Text(
-                        text = state.adbCommand,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = VRColors.QuestBlue
-                    )
-                }
-
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("adb", state.adbCommand))
-                            onCopiedMessage("已复制 ADB 授权命令到剪贴板")
-                        },
-                        contentPadding = btnPad,
-                        border = BorderStroke(1.dp, VRColors.Border),
-                        modifier = Modifier.heightIn(min = 42.dp)
-                    ) {
-                        Text("复制 ADB 命令", fontSize = 12.sp, color = VRColors.TextPrimary, maxLines = 1, softWrap = false)
-                    }
-                    OutlinedButton(
-                        onClick = onOpenUsageSettings,
-                        contentPadding = btnPad,
-                        border = BorderStroke(1.dp, VRColors.Border),
-                        modifier = Modifier.heightIn(min = 42.dp)
-                    ) {
-                        Text("打开系统授权页", fontSize = 12.sp, color = VRColors.TextSecondary, maxLines = 1, softWrap = false)
-                    }
-                    OutlinedButton(
-                        onClick = onCollectNow,
-                        enabled = !state.isCollecting,
-                        contentPadding = btnPad,
-                        border = BorderStroke(1.dp, VRColors.Border),
-                        modifier = Modifier.heightIn(min = 42.dp)
-                    ) {
-                        Text(
-                            if (state.isCollecting) "采集中..." else "立即采集",
-                            fontSize = 12.sp,
-                            color = VRColors.Emerald,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                }
-
-                HorizontalDivider(color = VRColors.Border)
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("演示模式（示例数据）", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = VRColors.TextPrimary)
-                        Text(
-                            "刚安装还没积累记录时可开启查看完整热力图，示例数据不会污染真实云端记录",
-                            fontSize = 11.sp,
-                            color = VRColors.TextMuted
-                        )
-                    }
-                    Switch(
-                        checked = state.config.demoMode,
-                        onCheckedChange = onToggleDemoMode,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.White,
-                            checkedTrackColor = VRColors.EmeraldAction
-                        )
-                    )
-                }
-
-                HorizontalDivider(color = VRColors.Border)
-
-                Text("已识别的 PCVR 串流白名单", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = VRColors.TextPrimary)
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    val builtInLabels = StreamingCatalog.builtInStreamingPackages.values.distinct()
-                    builtInLabels.forEach { label ->
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(VRColors.StreamBg)
-                                .border(1.dp, VRColors.StreamBorder, RoundedCornerShape(6.dp))
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        ) {
-                            Text(label, fontSize = 11.sp, color = VRColors.StreamPurple)
                         }
                     }
-                    state.config.customStreamingPackages.forEach { pkg ->
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(VRColors.SurfaceElevated)
-                                .border(1.dp, VRColors.StreamBorder, RoundedCornerShape(6.dp))
-                                .clickable { onRemoveCustomStreaming(pkg) }
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        ) {
-                            Text("$pkg ×", fontSize = 11.sp, color = VRColors.StreamPurple, fontFamily = FontFamily.Monospace)
-                        }
-                    }
-                }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedTextField(
-                        value = customPkgInput,
-                        onValueChange = { customPkgInput = it },
-                        singleLine = true,
-                        placeholder = { Text("自定义串流包名（如 com.example.stream）", fontSize = 11.sp, color = VRColors.TextMuted) },
-                        colors = textColors,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedButton(
-                        onClick = {
-                            if (customPkgInput.isNotBlank()) {
-                                onAddCustomStreaming(customPkgInput)
-                                customPkgInput = ""
+                    HorizontalDivider(color = VRColors.Border)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("演示模式（示例数据）", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = VRColors.TextPrimary)
+                            Text(
+                                "展示示例热力图与历史存量，关闭后只显示真实采集记录",
+                                fontSize = 11.sp,
+                                color = VRColors.TextMuted
+                            )
+                        }
+                        Switch(
+                            checked = state.config.demoMode,
+                            onCheckedChange = onToggleDemoMode,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = VRColors.EmeraldAction
+                            )
+                        )
+                    }
+
+                    HorizontalDivider(color = VRColors.Border)
+
+                    Text("已识别的 PCVR 串流白名单", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = VRColors.TextPrimary)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        StreamingCatalog.builtInStreamingPackages.values.distinct().forEach { label ->
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(VRColors.StreamBg)
+                                    .border(1.dp, VRColors.StreamBorder, RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(label, fontSize = 11.sp, color = VRColors.StreamPurple)
                             }
-                        },
-                        contentPadding = btnPad,
-                        border = BorderStroke(1.dp, VRColors.Border),
-                        modifier = Modifier.heightIn(min = 48.dp)
+                        }
+                        state.config.customStreamingPackages.forEach { pkg ->
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(VRColors.SurfaceElevated)
+                                    .border(1.dp, VRColors.StreamBorder, RoundedCornerShape(6.dp))
+                                    .clickable { onRemoveCustomStreaming(pkg) }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text("$pkg ×", fontSize = 11.sp, color = VRColors.StreamPurple, fontFamily = FontFamily.Monospace)
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("添加", fontSize = 12.sp, color = VRColors.TextPrimary)
+                        OutlinedTextField(
+                            value = customPkgInput,
+                            onValueChange = { customPkgInput = it },
+                            singleLine = true,
+                            placeholder = { Text("自定义串流包名", fontSize = 11.sp, color = VRColors.TextMuted) },
+                            colors = textColors,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                if (customPkgInput.isNotBlank()) {
+                                    onAddCustomStreaming(customPkgInput)
+                                    customPkgInput = ""
+                                }
+                            },
+                            contentPadding = btnPad,
+                            border = BorderStroke(1.dp, VRColors.Border),
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Text("添加", fontSize = 12.sp, color = VRColors.TextPrimary)
+                        }
                     }
                 }
             }
@@ -587,12 +779,12 @@ fun SyncSetupScreen(
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalAlignment = Alignment.Top
             ) {
-                cloudAndExportCard(Modifier.weight(1.05f))
-                permissionCard(Modifier.weight(0.95f))
+                leftColumn(Modifier.weight(1f))
+                rightColumn(Modifier.weight(1f))
             }
         } else {
-            cloudAndExportCard(Modifier.fillMaxWidth())
-            permissionCard(Modifier.fillMaxWidth())
+            leftColumn(Modifier.fillMaxWidth())
+            rightColumn(Modifier.fillMaxWidth())
         }
     }
 }

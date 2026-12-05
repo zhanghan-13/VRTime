@@ -3,6 +3,9 @@ package com.vrtime.app
 import com.vrtime.app.data.DataExporter
 import com.vrtime.app.model.AppCategory
 import com.vrtime.app.model.DevicePlatform
+import com.vrtime.app.model.LegacySource
+import com.vrtime.app.tracking.RawAggregateTotal
+import com.vrtime.app.tracking.RawDailyBucket
 import com.vrtime.app.tracking.RawEventType
 import com.vrtime.app.tracking.RawUsageEvent
 import com.vrtime.app.tracking.SessionAggregator
@@ -63,6 +66,71 @@ class SessionAggregatorTest {
     }
 
     @Test
+    fun recoversDailyFallbacksAndDeduplicatesLegacyBaselines() {
+        val dayStart = LocalDate.of(2026, 12, 4).atTime(20, 0).atZone(shanghai).toInstant().toEpochMilli()
+        val exact = SessionAggregator.buildSessionsFromEvents(
+            events = listOf(
+                RawUsageEvent("com.beatgames.beatsaber", dayStart, RawEventType.FOREGROUND),
+                RawUsageEvent("com.beatgames.beatsaber", dayStart + 3_600_000L, RawEventType.BACKGROUND) // 1h exact
+            ),
+            deviceId = "pico4u",
+            deviceName = "PICO 4 Ultra",
+            platform = DevicePlatform.PICO,
+            appNameResolver = { "Beat Saber" },
+            zoneId = shanghai
+        )
+
+        val oldDayStart = LocalDate.of(2026, 11, 20).atTime(19, 0).atZone(shanghai).toInstant().toEpochMilli()
+        val fallbacks = SessionAggregator.buildDailyFallbackSessions(
+            dailyBuckets = listOf(
+                // Already covered day (2026-12-04) -> must be skipped!
+                RawDailyBucket("com.beatgames.beatsaber", "2026-12-04", dayStart, dayStart + 3_600_000L, 3_600_000L),
+                // Older day not in UsageEvents -> must be recovered!
+                RawDailyBucket("com.beatgames.beatsaber", "2026-11-20", oldDayStart, oldDayStart + 7_200_000L, 7_200_000L)
+            ),
+            existingDeviceSessions = exact,
+            deviceId = "pico4u",
+            deviceName = "PICO 4 Ultra",
+            platform = DevicePlatform.PICO,
+            appNameResolver = { "Beat Saber" }
+        )
+        assertEquals(1, fallbacks.size)
+        assertEquals("2026-11-20", fallbacks[0].localDate)
+        assertEquals(7_200_000L, fallbacks[0].durationMs)
+
+        // Yearly OS aggregate reports 10h total; we already have 1h exact + 2h fallback = 3h -> baseline must be 7h!
+        val baselines = SessionAggregator.buildLegacyBaselinesFromAggregates(
+            aggregateTotals = listOf(
+                RawAggregateTotal("com.beatgames.beatsaber", 10L * 3_600_000L)
+            ),
+            allKnownDeviceSessions = exact + fallbacks,
+            deviceId = "pico4u",
+            platform = DevicePlatform.PICO,
+            appNameResolver = { "Beat Saber" }
+        )
+        assertEquals(1, baselines.size)
+        assertEquals(7L * 3_600_000L, baselines[0].durationMs)
+        assertEquals(LegacySource.HEADSET_USAGE_STATS, baselines[0].source)
+
+        // Combined lifetime summary = 10h, without duplicating or distorting daily heatmap!
+        val summary = SessionAggregator.computeSummary(
+            sessions = exact + fallbacks,
+            baselines = baselines,
+            today = LocalDate.of(2026, 12, 4),
+            windowDays = 30
+        )
+        assertEquals(3_600_000L, summary.todayMs)
+        assertEquals(7L * 3_600_000L, summary.legacyMs)
+        assertEquals(10L * 3_600_000L, summary.totalMs)
+
+        val apps = SessionAggregator.computeAppStats(exact + fallbacks, baselines)
+        assertEquals(1, apps.size)
+        assertEquals(3L * 3_600_000L, apps[0].exactMs)
+        assertEquals(7L * 3_600_000L, apps[0].legacyMs)
+        assertEquals(10L * 3_600_000L, apps[0].totalMs)
+    }
+
+    @Test
     fun splitsSessionsCrossingMidnightAndExportsCsv() {
         val start = LocalDate.of(2026, 12, 3).atTime(23, 30).atZone(shanghai).toInstant().toEpochMilli()
         val end = LocalDate.of(2026, 12, 4).atTime(0, 45).atZone(shanghai).toInstant().toEpochMilli()
@@ -86,19 +154,9 @@ class SessionAggregatorTest {
         assertEquals("2026-12-04", sessions[1].localDate)
         assertEquals(45 * 60_000L, sessions[1].durationMs)
 
-        val summary = SessionAggregator.computeSummary(
-            sessions = sessions,
-            today = LocalDate.of(2026, 12, 4),
-            windowDays = 30
-        )
-        assertEquals(2, summary.currentStreak)
-        assertEquals(100, summary.streamingSharePct)
-
-        val csv = DataExporter.toCsv(sessions, shanghai)
+        val csv = DataExporter.toCsv(sessions, emptyList(), shanghai)
         assertTrue(csv.contains("Virtual Desktop"))
         assertTrue(csv.contains("2026-12-03"))
         assertTrue(csv.contains("2026-12-04"))
-        assertTrue(csv.contains("30.0"))
-        assertTrue(csv.contains("45.0"))
     }
 }

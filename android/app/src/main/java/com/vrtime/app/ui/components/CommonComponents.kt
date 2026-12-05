@@ -134,11 +134,15 @@ fun TelemetryStrip(
             )
             VerticalHairline()
             TelemetryCell(
-                label = "近半年总计",
+                label = "生涯累计总计",
                 value = formatHoursDecimal(summary.totalMs),
-                sub = "活跃 ${summary.activeDays} 天",
+                sub = if (summary.legacyMs > 0L) {
+                    "活跃 ${summary.activeDays} 天 · 含存量 ${formatHoursDecimal(summary.legacyMs)}"
+                } else {
+                    "活跃 ${summary.activeDays} 天"
+                },
                 valueColor = VRColors.TextPrimary,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1.15f)
             )
             VerticalHairline()
             TelemetryCell(

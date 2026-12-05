@@ -224,6 +224,16 @@ private fun AppsListPane(
                                 if (app.category == AppCategory.STREAMING) {
                                     StreamingBadge()
                                 }
+                                if (app.legacyMs > 0L) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(VRColors.SurfaceElevated)
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("含存量", fontSize = 10.sp, color = VRColors.TextSecondary)
+                                    }
+                                }
                             }
                             Text(
                                 text = app.packageName,
@@ -319,21 +329,66 @@ private fun AppDetailPane(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     MiniMetric(
-                        label = "累计时长",
+                        label = "总时长",
                         value = formatDuration(app.totalMs),
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(0.9f)
                     )
                     MiniMetric(
-                        label = "平均单次",
-                        value = formatDuration(app.totalMs / app.sessionCount.coerceAtLeast(1)),
-                        modifier = Modifier.weight(1f)
-                    )
-                    MiniMetric(
-                        label = "双端分布",
-                        value = "Quest ${formatDuration(app.questMs)}\nPICO ${formatDuration(app.picoMs)}",
+                        label = if (app.legacyMs > 0L) "精确 / 存量" else "平均单次",
+                        value = if (app.legacyMs > 0L) {
+                            "精确 ${formatDuration(app.exactMs)}\n存量 ${formatDuration(app.legacyMs)}"
+                        } else {
+                            formatDuration(app.totalMs / app.sessionCount.coerceAtLeast(1))
+                        },
                         maxLines = 2,
-                        modifier = Modifier.weight(1.3f)
+                        modifier = Modifier.weight(1.25f)
                     )
+                    MiniMetric(
+                        label = "多端分布",
+                        value = buildString {
+                            append("Q ${formatDuration(app.questMs)}\nP ${formatDuration(app.picoMs)}")
+                            if (app.pcvrMs > 0L) append(" · PC ${formatDuration(app.pcvrMs)}")
+                        },
+                        maxLines = 2,
+                        modifier = Modifier.weight(1.25f)
+                    )
+                }
+
+                if (app.baselines.isNotEmpty()) {
+                    Text(
+                        text = "历史存量来源",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = VRColors.TextSecondary
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        app.baselines.forEach { b ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(VRColors.Surface)
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    DeviceBadge(platform = b.platform, label = b.platform.displayName)
+                                    Text(b.source.label, fontSize = 11.sp, color = VRColors.TextSecondary)
+                                }
+                                Text(
+                                    text = formatDuration(b.durationMs),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = VRColors.TextPrimary,
+                                    style = TextStyle(fontFeatureSettings = "tnum")
+                                )
+                            }
+                        }
+                    }
                 }
 
                 Text(
