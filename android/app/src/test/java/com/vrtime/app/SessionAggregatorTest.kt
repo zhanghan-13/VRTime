@@ -74,6 +74,63 @@ class SessionAggregatorTest {
     }
 
     @Test
+    fun filtersQuest3HorizonOsPanelsAndTracksRemoteDesktopStreaming() {
+        // Real Meta Quest 3 Horizon OS fires concurrent vrshell/systemux/panelapp/Home World widgets
+        // alongside real VR apps and Meta Remote Desktop.
+        val base = LocalDate.of(2026, 12, 5).atTime(22, 0).atZone(shanghai).toInstant().toEpochMilli()
+        val events = listOf(
+            RawUsageEvent("com.oculus.vrshell", base, RawEventType.FOREGROUND),
+            RawUsageEvent("com.oculus.systemux", base, RawEventType.FOREGROUND),
+            RawUsageEvent("com.oculus.panelapp.library", base, RawEventType.FOREGROUND),
+            RawUsageEvent("com.oculus.igvr", base, RawEventType.FOREGROUND),
+            RawUsageEvent("com.oculus.remotedesktop", base + 60_000L, RawEventType.FOREGROUND),
+            RawUsageEvent("com.oculus.vrshell", base + 120_000L, RawEventType.FOREGROUND),
+            RawUsageEvent("android", base + 31 * 60_000L, RawEventType.SCREEN_OFF)
+        )
+
+        val sessions = SessionAggregator.buildSessionsFromEvents(
+            events = events,
+            deviceId = "q3",
+            deviceName = "Meta Quest 3",
+            platform = DevicePlatform.QUEST,
+            appNameResolver = { it },
+            zoneId = shanghai
+        )
+
+        assertEquals(1, sessions.size)
+        assertEquals(30 * 60_000L, sessions[0].durationMs)
+        assertEquals(AppCategory.STREAMING, sessions[0].category)
+        assertEquals("Meta Remote Desktop", sessions[0].appName)
+    }
+
+    @Test
+    fun doesNotMergeBriefFlashesAcrossScreenOffOrBelowMinActiveTime() {
+        // Real Meta Quest 3 trace: pinned Browser flashes 3s -> SCREEN_OFF -> 1s -> 29s pause -> 4s
+        // Total actual foreground time is only 8s across a sleep boundary, so must NOT emit a session.
+        val base = LocalDate.of(2026, 12, 5).atTime(22, 28, 38).atZone(shanghai).toInstant().toEpochMilli()
+        val events = listOf(
+            RawUsageEvent("com.oculus.browser", base, RawEventType.FOREGROUND),
+            RawUsageEvent("com.oculus.browser", base + 3_000L, RawEventType.BACKGROUND),
+            RawUsageEvent("android", base + 17_000L, RawEventType.SCREEN_OFF),
+            RawUsageEvent("com.oculus.browser", base + 47_000L, RawEventType.FOREGROUND),
+            RawUsageEvent("com.oculus.browser", base + 48_000L, RawEventType.BACKGROUND),
+            RawUsageEvent("com.oculus.browser", base + 77_000L, RawEventType.FOREGROUND),
+            RawUsageEvent("com.oculus.browser", base + 81_000L, RawEventType.BACKGROUND)
+        )
+
+        val sessions = SessionAggregator.buildSessionsFromEvents(
+            events = events,
+            deviceId = "q3",
+            deviceName = "Meta Quest 3",
+            platform = DevicePlatform.QUEST,
+            appNameResolver = { "Browser" },
+            zoneId = shanghai
+        )
+
+        assertEquals(0, sessions.size)
+    }
+
+    @Test
     fun tracksWhitelistedSystemStreamingApps() {
         val base = LocalDate.of(2026, 12, 4).atTime(21, 0).atZone(shanghai).toInstant().toEpochMilli()
         val events = listOf(

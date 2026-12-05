@@ -18,9 +18,10 @@ object StreamingCatalog {
         // Valve Steam Link
         "com.valvesoftware.steamlinkvr" to "Steam Link",
         "com.valvesoftware.steamlink" to "Steam Link",
-        // Meta Quest Link / Air Link (system component — must be whitelisted!)
+        // Meta Quest Link / Air Link / Remote Desktop (system components — must be whitelisted!)
         "com.oculus.xrstreamingclient" to "Meta Quest Link / Air Link",
         "com.oculus.link" to "Meta Quest Link",
+        "com.oculus.remotedesktop" to "Meta Remote Desktop",
         // PICO Connect / PICO 互联 (verified real package name on PICO 4 Ultra!)
         "com.picovr.picostreamassistant" to "PICO 互联",
         "com.picovr.streamingassistant" to "PICO 互联",
@@ -47,18 +48,35 @@ object StreamingCatalog {
         "com.android.vending",
         "com.android.permissioncontroller",
         "com.android.packageinstaller",
+        "com.android.intentresolver",
         "com.smartisanos.appstore",
-        // Meta Quest Horizon OS shells & overlays
+        // Meta Quest Horizon OS shells, panels & Home World widgets (verified on Meta Quest 3 / Android 14)
         "com.oculus.vrshell",
+        "com.oculus.vrshell.desktop",
         "com.oculus.shellenv",
         "com.oculus.systemux",
         "com.oculus.systemdriver",
+        "com.oculus.systemutilities",
         "com.oculus.guardian",
         "com.oculus.ocms",
         "com.oculus.updater",
         "com.oculus.horizon",
+        "com.oculus.store",
+        "com.oculus.socialplatform",
+        "com.oculus.avatareditor",
+        "com.oculus.firsttimenux",
+        "com.oculus.vralertservice",
+        "com.oculus.hzosgallery",
+        "com.oculus.horizonmediaplayer",
+        "com.oculus.integrity",
+        "com.oculus.accountscenter",
+        "com.oculus.igvr",
+        "com.oculus.thvr",
+        "com.oculus.tv",
         "com.oculus.os.settings",
         "com.meta.horizon.systemux",
+        "com.meta.handseducationmodule",
+        "com.meta.rl.trust.service",
         // PICO OS shells, overlays & utilities (verified on PICO 4 Ultra / A9210)
         "com.pvr.launcher",
         "com.pvr.home",
@@ -117,8 +135,19 @@ object StreamingCatalog {
         "com.android.providers.",
         "com.android.internal.",
         "com.oculus.os.",
+        "com.oculus.panelapp.",
         "com.picovr.wing.",
         "com.pvr.service."
+    )
+
+    private val knownAppAliases: Map<String, String> = mapOf(
+        // Meta Quest Store apps whose APK android:label is an internal dev codename
+        "com.camouflaj.manta" to "Batman: Arkham Shadow",
+        "com.Sanzaru.Wrath2" to "Asgard's Wrath 2",
+        "com.Ubisoft.ACNexusVR" to "Assassin's Creed Nexus VR",
+        "com.odders.shapeit" to "Les Mills Bodycombat",
+        "com.oculus.browser" to "Meta Quest Browser",
+        "com.google.android.apps.youtube.vr.oculus" to "YouTube VR"
     )
 
     private val friendlyModelMap: Map<String, String> = mapOf(
@@ -146,6 +175,11 @@ object StreamingCatalog {
 
     fun streamingLabelFor(packageName: String, fallbackName: String): String {
         builtInStreamingPackages[packageName]?.let { return it }
+        return fallbackName.ifBlank { packageName }
+    }
+
+    fun friendlyAppNameFor(packageName: String, fallbackName: String): String {
+        knownAppAliases[packageName]?.let { return it }
         return fallbackName.ifBlank { packageName }
     }
 

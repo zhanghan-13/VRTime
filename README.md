@@ -75,7 +75,7 @@ python3 vrtime_recover.py --steam-local --vrchat-logs --push-url http://127.0.0.
 
 ## 二、安装到 Meta Quest / PICO 真机并授权
 
-> 已在 **PICO 4 Ultra（A9210 / Android 14 / PICO OS 空间多任务）** 真机完成全流程实测验证：自动识别型号为 `PICO 4 Ultra`、自动识别 `PICO 互联`（`com.picovr.picostreamassistant`）串流时长、支持空间多窗口并发采集与近 2 年历史存量自动抢救。
+> 已在 **Meta Quest 3（Horizon OS / Android 14）** 与 **PICO 4 Ultra（PICO OS / Android 14）** 双真机完成全流程实测验证：自动识别设备型号与平台、精准过滤 Horizon OS / PICO OS 空间多窗口系统组件、自动识别 `PICO 互联` / `Meta Remote Desktop` 等串流时长并自动抢救近 2 年历史存量。
 
 1. 头显开启开发者模式与 USB / 无线调试后，执行安装并**一次性授予使用情况访问权限**（PICO 4 Ultra 也可直接在 App 内点击「打开系统授权页」授权）：
    ```bash

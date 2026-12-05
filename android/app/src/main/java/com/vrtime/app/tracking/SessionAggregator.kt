@@ -51,7 +51,9 @@ object SessionAggregator {
     private data class RawSpan(
         val packageName: String,
         val startMs: Long,
-        val endMs: Long
+        val endMs: Long,
+        val activeDurationMs: Long = endMs - startMs,
+        val wakeEpoch: Int = 0
     )
 
     fun buildSessionsFromEvents(
@@ -73,12 +75,14 @@ object SessionAggregator {
         // Track active packages in a map so Spatial OS multi-display environments
         // (e.g. PICO 4 Ultra / Horizon OS where Home & VrShell remain resumed on
         // separate virtual displays concurrently) never truncate real VR app sessions.
+        // Also increment wakeEpoch on SCREEN_OFF so spans before/after headset sleep never merge.
         val activeStarts = linkedMapOf<String, Long>()
+        var wakeEpoch = 0
 
         fun closePackage(pkg: String, endMs: Long) {
             val startMs = activeStarts.remove(pkg) ?: return
             if (endMs > startMs) {
-                spans += RawSpan(pkg, startMs, endMs)
+                spans += RawSpan(pkg, startMs, endMs, endMs - startMs, wakeEpoch)
             }
         }
 
@@ -86,7 +90,7 @@ object SessionAggregator {
             if (activeStarts.isEmpty()) return
             for ((pkg, startMs) in activeStarts.entries) {
                 if (endMs > startMs) {
-                    spans += RawSpan(pkg, startMs, endMs)
+                    spans += RawSpan(pkg, startMs, endMs, endMs - startMs, wakeEpoch)
                 }
             }
             activeStarts.clear()
@@ -94,7 +98,10 @@ object SessionAggregator {
 
         for (ev in sorted) {
             when (ev.type) {
-                RawEventType.SCREEN_OFF -> closeAll(ev.timestampMs)
+                RawEventType.SCREEN_OFF -> {
+                    closeAll(ev.timestampMs)
+                    wakeEpoch++
+                }
                 RawEventType.FOREGROUND -> {
                     if (StreamingCatalog.shouldIgnorePackage(ev.packageName, customStreamingPackages)) {
                         continue
@@ -112,16 +119,21 @@ object SessionAggregator {
 
         if (spans.isEmpty()) return emptyList()
 
-        // Merge brief Guardian / system menu gaps per package so concurrent 2D panels
-        // on separate spatial displays never interfere with each other's merge window.
+        // Merge brief Guardian / system menu gaps per package within the SAME wakeEpoch only.
         val merged = mutableListOf<RawSpan>()
         for ((_, pkgSpans) in spans.groupBy { it.packageName }) {
             val sortedPkgSpans = pkgSpans.sortedBy { it.startMs }
             val pkgMerged = mutableListOf<RawSpan>()
             for (span in sortedPkgSpans) {
                 val prev = pkgMerged.lastOrNull()
-                if (prev != null && span.startMs - prev.endMs <= mergeGapMs) {
-                    pkgMerged[pkgMerged.lastIndex] = prev.copy(endMs = maxOf(prev.endMs, span.endMs))
+                if (prev != null &&
+                    prev.wakeEpoch == span.wakeEpoch &&
+                    span.startMs - prev.endMs <= mergeGapMs
+                ) {
+                    pkgMerged[pkgMerged.lastIndex] = prev.copy(
+                        endMs = maxOf(prev.endMs, span.endMs),
+                        activeDurationMs = prev.activeDurationMs + span.activeDurationMs
+                    )
                 } else {
                     pkgMerged += span
                 }
@@ -132,13 +144,15 @@ object SessionAggregator {
 
         val sessions = mutableListOf<PlaySession>()
         for (span in merged) {
-            if (span.endMs - span.startMs < minDurationMs) continue
+            // Require true foreground active time >= minDurationMs so 1-4s pinned Home panel
+            // flashes separated by short pauses never synthesize phantom sessions.
+            if (span.activeDurationMs < minDurationMs || span.endMs - span.startMs < minDurationMs) continue
             val isStreaming = StreamingCatalog.isStreamingPackage(span.packageName, customStreamingPackages)
             val resolvedName = appNameResolver(span.packageName)
             val displayName = if (isStreaming) {
                 StreamingCatalog.streamingLabelFor(span.packageName, resolvedName)
             } else {
-                resolvedName.ifBlank { span.packageName }
+                StreamingCatalog.friendlyAppNameFor(span.packageName, resolvedName)
             }
             val category = if (isStreaming) AppCategory.STREAMING else AppCategory.STANDALONE
             val streamClient = if (isStreaming) displayName else ""
@@ -205,7 +219,7 @@ object SessionAggregator {
             val displayName = if (isStreaming) {
                 StreamingCatalog.streamingLabelFor(first.packageName, resolvedName)
             } else {
-                resolvedName.ifBlank { first.packageName }
+                StreamingCatalog.friendlyAppNameFor(first.packageName, resolvedName)
             }
 
             recovered += PlaySession(
@@ -258,7 +272,7 @@ object SessionAggregator {
             val displayName = if (isStreaming) {
                 StreamingCatalog.streamingLabelFor(agg.packageName, resolvedName)
             } else {
-                resolvedName.ifBlank { agg.packageName }
+                StreamingCatalog.friendlyAppNameFor(agg.packageName, resolvedName)
             }
 
             baselines += LegacyBaseline(
