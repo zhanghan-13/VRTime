@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-VR Time Sync Server
+VRTime Sync Server
 Zero-dependency Python 3 + SQLite (WAL) backend for syncing VR playtime across
 Meta Quest, PICO, and optional PCVR streaming companions.
 Supports both exact daily sessions (play_sessions) and multi-year historical
@@ -413,7 +413,7 @@ class VRTimeStore:
             return data, "text/csv; charset=utf-8", f"vrtime-export-{stamp}.csv"
 
         payload = {
-            "app": "VR Time",
+            "app": "VRTime",
             "schemaVersion": 2,
             "exportedAtMs": now_ms(),
             "sessionCount": len(sessions),
@@ -975,7 +975,7 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         if os.environ.get("VRTIME_QUIET_LOGS") == "1":
             return
-        sys.stderr.write(f"[VR Time] {self.address_string()} - {format % args}\n")
+        sys.stderr.write(f"[VRTime] {self.address_string()} - {format % args}\n")
 
     def _send_cors_headers(self) -> None:
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -1069,7 +1069,7 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/v1/health":
             self._send_json(
                 HTTPStatus.OK,
-                {"status": "ok", "app": "VR Time", "version": APP_VERSION, "serverTimeMs": now_ms()},
+                {"status": "ok", "app": "VRTime", "version": APP_VERSION, "serverTimeMs": now_ms()},
             )
             return
 
@@ -1176,7 +1176,7 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
                 result = self.server.store.push_sync(body)
                 self._send_json(HTTPStatus.OK, result)
             elif path == "/api/v1/import":
-                # Convenient endpoint for uploading a VR Time v2 JSON backup / PC recovery bundle
+                # Convenient endpoint for uploading a VRTime v2 JSON backup / PC recovery bundle
                 import_payload = {
                     "device": body.get("device") or {
                         "deviceId": "web-import",
@@ -1232,14 +1232,14 @@ def main() -> None:
     enable_emu = os.environ.get("VRTIME_ENABLE_EMULATOR", "0") == "1"
     emulator = EmulatorBridge(enabled=enable_emu)
     httpd = VRTimeHTTPServer((host, port), store=store, sync_token=sync_token, emulator=emulator)
-    print(f"[VR Time] Server v{APP_VERSION} listening on http://{host}:{port}")
+    print(f"[VRTime] Server v{APP_VERSION} listening on http://{host}:{port}")
     if enable_emu:
-        print(f"[VR Time] Live Android Emulator view enabled at http://127.0.0.1:{port}/emulator")
-    print(f"[VR Time] SQLite database: {db_path}")
+        print(f"[VRTime] Live Android Emulator view enabled at http://127.0.0.1:{port}/emulator")
+    print(f"[VRTime] SQLite database: {db_path}")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        print("\n[VR Time] Shutting down cleanly...")
+        print("\n[VRTime] Shutting down cleanly...")
     finally:
         httpd.server_close()
 

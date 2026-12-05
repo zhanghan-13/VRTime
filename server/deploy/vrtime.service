@@ -1,5 +1,5 @@
 [Unit]
-Description=VR Time Sync Server
+Description=VRTime Sync Server
 After=network.target
 
 [Service]

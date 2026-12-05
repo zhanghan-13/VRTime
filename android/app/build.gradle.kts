@@ -32,13 +32,13 @@ android {
         debug {
             val debugUrl = configuredCloudUrl ?: "http://10.0.2.2:8787"
             buildConfigField("String", "CLOUD_API_BASE_URL", "\"$debugUrl\"")
-            resValue("string", "app_name", "VR Time")
+            resValue("string", "app_name", "VRTime")
         }
         release {
             val releaseUrl = configuredCloudUrl ?: "https://api.vrtime.app"
             buildConfigField("String", "CLOUD_API_BASE_URL", "\"$releaseUrl\"")
             isMinifyEnabled = false
-            resValue("string", "app_name", "VR Time")
+            resValue("string", "app_name", "VRTime")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

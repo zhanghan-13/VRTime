@@ -93,7 +93,7 @@ fun AboutScreen(
                     ) {
                         Icon(
                             imageVector = VRIcons.Headset,
-                            contentDescription = "VR Time",
+                            contentDescription = "VRTime",
                             tint = VRColors.Emerald,
                             modifier = Modifier.size(28.dp)
                         )
@@ -104,7 +104,7 @@ fun AboutScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "VR Time",
+                                text = "VRTime",
                                 fontSize = 20.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = VRColors.TextPrimary

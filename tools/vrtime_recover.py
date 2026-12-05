@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-VR Time · 历史存量与逐天记录抢救工具 (Zero-dependency Python 3)
+VRTime · 历史存量与逐天记录抢救工具 (Zero-dependency Python 3)
 
-尽最大努力从多渠道抢救历史 VR 游玩记录并导出为 VR Time v2 JSON（或直接推送到云端）：
+尽最大努力从多渠道抢救历史 VR 游玩记录并导出为 VRTime v2 JSON（或直接推送到云端）：
 1. Steam 本地 localconfig.vdf / Steam Web API -> SteamVR 终身累计存量基线
 2. VRChat 本地日志 (output_log_*.txt)        -> 历史逐天精确游玩会话（可点亮热力图）
 3. Virtual Desktop / PICO Connect PC 端日志   -> 历史串流逐天会话
@@ -559,7 +559,7 @@ def push_bundle(push_url: str, sync_key: str, bundle: dict[str, Any]) -> dict[st
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="VR Time 历史存量与逐天游玩记录抢救工具 (输出标准 VR Time v2 JSON)"
+        description="VRTime 历史存量与逐天游玩记录抢救工具 (输出标准 VRTime v2 JSON)"
     )
     parser.add_argument("--steam-local", nargs="?", const="AUTO", help="扫描本机 Steam localconfig.vdf（可选指定目录或文件）")
     parser.add_argument("--steam-id", help="SteamID64（配合 --steam-api-key 从 Steam Web API 拉取）")
@@ -570,8 +570,8 @@ def main() -> None:
     parser.add_argument("--apple-health", help="解析 iOS 苹果健康 export.xml（含 PICO 运动中心历史）")
     parser.add_argument("--meta-archive", help="解析 Meta Download Your Information 导出的 ZIP 或目录")
     parser.add_argument("--srum-csv", help="解析 SrumECmd 导出的 AppResourceUseInfo CSV（抢救近 60 天 PCVR 串流）")
-    parser.add_argument("-o", "--output", default="vrtime-recovery.json", help="输出 VR Time v2 JSON 路径")
-    parser.add_argument("--push-url", help="直接推送到 VR Time 服务端地址（例如 http://127.0.0.1:8787）")
+    parser.add_argument("-o", "--output", default="vrtime-recovery.json", help="输出 VRTime v2 JSON 路径")
+    parser.add_argument("--push-url", help="直接推送到 VRTime 服务端地址（例如 http://127.0.0.1:8787）")
     parser.add_argument("--sync-key", default="vrtime-demo-key", help="同步口令（配合 --push-url）")
 
     args = parser.parse_args()
@@ -613,7 +613,7 @@ def main() -> None:
         sessions.extend(found)
 
     bundle = {
-        "app": "VR Time",
+        "app": "VRTime",
         "schemaVersion": 2,
         "exportedAtMs": int(time.time() * 1000),
         "sessionCount": len(sessions),

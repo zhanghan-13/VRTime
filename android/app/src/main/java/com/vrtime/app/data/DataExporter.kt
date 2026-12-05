@@ -67,7 +67,7 @@ object DataExporter {
         baselines: List<LegacyBaseline> = emptyList()
     ): String {
         val root = JSONObject().apply {
-            put("app", "VR Time")
+            put("app", "VRTime")
             put("schemaVersion", 2)
             put("exportedAtMs", System.currentTimeMillis())
             put("sessionCount", sessions.size)

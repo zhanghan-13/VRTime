@@ -305,7 +305,7 @@ fun SyncSetupScreen(
                     }
 
                     Text(
-                        text = "默认保存到头显 Download/VRTime/ 文件夹；也支持导入 VR Time 备份或 PC 端抢救工具生成的 JSON（含 SteamVR / VRChat / SRUM / 苹果健康历史）。",
+                        text = "默认保存到头显 Download/VRTime/ 文件夹；也支持导入 VRTime 备份或 PC 端抢救工具生成的 JSON（含 SteamVR / VRChat / SRUM / 苹果健康历史）。",
                         fontSize = 12.sp,
                         color = VRColors.TextSecondary,
                         lineHeight = 18.sp

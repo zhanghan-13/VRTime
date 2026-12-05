@@ -1,4 +1,4 @@
-# VR Time
+# VRTime
 
 开源、跨平台的 VR 游玩时长记录与云端同步工具，同时支持 **Meta Quest（Horizon OS）** 与 **PICO（PICO OS）**。
 
@@ -14,7 +14,7 @@
   - **精确会话层（`play_sessions`）**：驱动每日统计与热力图。除近 10 天 `UsageEvents` 精确事件外，支持自动补捞 Android `INTERVAL_DAILY` 残留日汇总，并配套 PC 端抢救工具从 **VRChat 本地日志、Windows `SRUDB.dat`（近 60 天逐小时 PCVR）、iOS 苹果健康（PICO 运动中心同步）、Meta 官方归档**中尽最大努力抢救逐天记录。
   - **历史存量基线层（`legacy_baselines`）**：支持一键扫描头显 `INTERVAL_MONTHLY / INTERVAL_YEARLY`（近 2 年累计存量，自动扣除已有精确记录防重复）、导入 **SteamVR 终身累计总时长** 以及手动补录老账；完整计入生涯总时长与单应用排行，绝不污染热力图。
 - **多头显云端同步**：在 Quest 与 PICO 上填入同一个同步口令即可双向合并精确会话与历史存量，用户无需感知底层服务器地址。
-- **一键本地数据导出与导入恢复**：支持一键导出为 **VR Time v2 JSON（含全部会话与存量基线）** 或 **CSV（Excel 表格）** 到 `Download/VRTime/`，并支持在 App 或 Web 看板中一键导入恢复。
+- **一键本地数据导出与导入恢复**：支持一键导出为 **VRTime v2 JSON（含全部会话与存量基线）** 或 **CSV（Excel 表格）** 到 `Download/VRTime/`，并支持在 App 或 Web 看板中一键导入恢复。
 
 ---
 
@@ -67,7 +67,7 @@ cd android
 ```bash
 cd tools
 python3 vrtime_recover.py --steam-local --vrchat-logs -o vrtime-recovery.json
-# 或直接推送到你的 VR Time 服务端：
+# 或直接推送到你的 VRTime 服务端：
 python3 vrtime_recover.py --steam-local --vrchat-logs --push-url http://127.0.0.1:8787 --sync-key vrtime-demo-key
 ```
 
@@ -84,7 +84,7 @@ python3 vrtime_recover.py --steam-local --vrchat-logs --push-url http://127.0.0.
    # 若用 USB 联调本地 PC 服务端（http://127.0.0.1:8787），额外执行端口映射：
    adb reverse tcp:8787 tcp:8787
    ```
-2. 打开头显内的 **VR Time** → 进入 **「数据与同步」**：
+2. 打开头显内的 **VRTime** → 进入 **「数据与同步」**：
    - 点击 **「一键扫描头显历史存量（近 2 年）」**，立即抢救头显里保留的历史记录；
    - 在你的 Quest 和 PICO 上填写相同的「同步口令」并点击 **「立即云端同步」** 合并双端数据；
    - 随时可点击 **「一键导出 JSON」** / **「一键导出 CSV」** 备份到 `Download/VRTime/`，或点击 **「导入 JSON 备份」** 恢复数据。

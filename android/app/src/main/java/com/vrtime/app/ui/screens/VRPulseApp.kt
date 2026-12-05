@@ -124,14 +124,14 @@ private fun LeftNavRail(
                 ) {
                     Icon(
                         imageVector = VRIcons.Headset,
-                        contentDescription = "VR Time",
+                        contentDescription = "VRTime",
                         tint = VRColors.Emerald,
                         modifier = Modifier.size(20.dp)
                     )
                 }
                 Column {
                     Text(
-                        text = "VR Time",
+                        text = "VRTime",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = VRColors.TextPrimary
@@ -318,7 +318,7 @@ private fun MainWorkspace(
                 NavTab.OVERVIEW -> "游玩总览"
                 NavTab.APPS -> "应用时长排行"
                 NavTab.SYNC -> "数据与同步"
-                NavTab.ABOUT -> "关于 VR Time"
+                NavTab.ABOUT -> "关于 VRTime"
             }
             Text(
                 text = heading,

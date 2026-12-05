@@ -1,6 +1,6 @@
-# VR Time 历史存量与逐天数据抢救工具
+# VRTime 历史存量与逐天数据抢救工具
 
-`vrtime_recover.py` 是零第三方依赖的 Python 3 命令行工具，用于尽最大努力从 PC / 第三方归档中抢救你安装 VR Time 之前的历史数据，生成标准 **VR Time v2 JSON** 文件（可直接导入 App / Web 看板，或一键推送到云端）。
+`vrtime_recover.py` 是零第三方依赖的 Python 3 命令行工具，用于尽最大努力从 PC / 第三方归档中抢救你安装 VRTime 之前的历史数据，生成标准 **VRTime v2 JSON** 文件（可直接导入 App / Web 看板，或一键推送到云端）。
 
 ## 支持的抢救渠道
 
@@ -40,7 +40,7 @@ python vrtime_recover.py --apple-health export.xml -o vrtime-pico-health.json
 python vrtime_recover.py --meta-archive meta-export.zip -o vrtime-quest-archive.json
 ```
 
-### 一键组合扫描并直接推送到 VR Time 云端
+### 一键组合扫描并直接推送到 VRTime 云端
 ```bash
 python vrtime_recover.py --steam-local --vrchat-logs --push-url http://127.0.0.1:8787 --sync-key vrtime-demo-key
 ```

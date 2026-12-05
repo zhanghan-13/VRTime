@@ -47,7 +47,7 @@ class VRTimeServerTest(unittest.TestCase):
         status, data = self._req("/api/v1/health", auth=False)
         self.assertEqual(status, 200)
         self.assertEqual(data["status"], "ok")
-        self.assertEqual(data["app"], "VR Time")
+        self.assertEqual(data["app"], "VRTime")
 
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             self._req("/api/v1/devices", auth=False)
