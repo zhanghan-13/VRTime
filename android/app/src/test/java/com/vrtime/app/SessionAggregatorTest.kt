@@ -24,6 +24,7 @@ class SessionAggregatorTest {
         val base = LocalDate.of(2026, 12, 4).atTime(20, 0).atZone(shanghai).toInstant().toEpochMilli()
         val events = listOf(
             RawUsageEvent("com.beatgames.beatsaber", base, RawEventType.FOREGROUND),
+            RawUsageEvent("com.beatgames.beatsaber", base + 10 * 60_000L, RawEventType.BACKGROUND),
             RawUsageEvent("com.oculus.vrshell", base + 10 * 60_000L, RawEventType.FOREGROUND),
             RawUsageEvent("com.beatgames.beatsaber", base + 10 * 60_000L + 18_000L, RawEventType.FOREGROUND),
             RawUsageEvent("com.beatgames.beatsaber", base + 25 * 60_000L, RawEventType.BACKGROUND)
@@ -41,6 +42,35 @@ class SessionAggregatorTest {
         assertEquals(1, sessions.size)
         assertEquals(25 * 60_000L, sessions[0].durationMs)
         assertEquals(AppCategory.STANDALONE, sessions[0].category)
+    }
+
+    @Test
+    fun handlesPicoSpatialMultiDisplayConcurrentShellEvents() {
+        // Real PICO 4 Ultra Spatial OS fires ACTIVITY_RESUMED for com.pvr.home & com.pvr.vrshell
+        // concurrently on separate virtual displays while a VR/streaming app stays active.
+        val base = LocalDate.of(2026, 12, 5).atTime(19, 0).atZone(shanghai).toInstant().toEpochMilli()
+        val events = listOf(
+            RawUsageEvent("com.picovr.picostreamassistant", base, RawEventType.FOREGROUND),
+            RawUsageEvent("com.pvr.home", base, RawEventType.FOREGROUND),
+            RawUsageEvent("com.pvr.vrshell", base, RawEventType.FOREGROUND),
+            RawUsageEvent("com.pvr.shortcut", base + 5 * 60_000L, RawEventType.FOREGROUND),
+            RawUsageEvent("com.pvr.home", base + 45 * 60_000L, RawEventType.BACKGROUND),
+            RawUsageEvent("android", base + 45 * 60_000L, RawEventType.SCREEN_OFF)
+        )
+
+        val sessions = SessionAggregator.buildSessionsFromEvents(
+            events = events,
+            deviceId = "pico4u",
+            deviceName = "PICO 4 Ultra",
+            platform = DevicePlatform.PICO,
+            appNameResolver = { it },
+            zoneId = shanghai
+        )
+
+        assertEquals(1, sessions.size)
+        assertEquals(45 * 60_000L, sessions[0].durationMs)
+        assertEquals(AppCategory.STREAMING, sessions[0].category)
+        assertEquals("PICO 互联", sessions[0].appName)
     }
 
     @Test

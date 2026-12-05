@@ -36,6 +36,7 @@ import com.vrtime.app.ui.components.StreamingBadge
 import com.vrtime.app.ui.components.TelemetryStrip
 import com.vrtime.app.ui.components.formatClockRange
 import com.vrtime.app.ui.components.formatDuration
+import com.vrtime.app.ui.components.formatHoursDecimal
 import com.vrtime.app.ui.theme.VRColors
 
 @Composable
@@ -70,6 +71,9 @@ fun OverviewScreen(
                 SelectedDayPanel(
                     selectedDate = state.selectedDate,
                     sessions = state.selectedDaySessions,
+                    totalSessionCount = state.totalSessionCount,
+                    baselineCount = state.baselines.size,
+                    legacyMs = state.summary.legacyMs,
                     modifier = Modifier.weight(7f)
                 )
                 TopAppsPanel(
@@ -83,6 +87,9 @@ fun OverviewScreen(
             SelectedDayPanel(
                 selectedDate = state.selectedDate,
                 sessions = state.selectedDaySessions,
+                totalSessionCount = state.totalSessionCount,
+                baselineCount = state.baselines.size,
+                legacyMs = state.summary.legacyMs,
                 modifier = Modifier.fillMaxWidth()
             )
             TopAppsPanel(
@@ -99,6 +106,9 @@ fun OverviewScreen(
 private fun SelectedDayPanel(
     selectedDate: String,
     sessions: List<PlaySession>,
+    totalSessionCount: Int,
+    baselineCount: Int,
+    legacyMs: Long,
     modifier: Modifier = Modifier
 ) {
     val totalMs = sessions.sumOf { it.durationMs }
@@ -149,7 +159,11 @@ private fun SelectedDayPanel(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "当天未记录到 VR 会话，点击上方热力图绿色格子可切换日期",
+                        text = if (totalSessionCount == 0 && baselineCount > 0 && legacyMs > 0L) {
+                            "已自动找回 $baselineCount 项头显历史存量（共 ${formatHoursDecimal(legacyMs)}），此后每次游玩将自动点亮每日热力图"
+                        } else {
+                            "当天未记录到 VR 会话，点击上方热力图绿色格子可切换日期"
+                        },
                         fontSize = 12.sp,
                         color = VRColors.TextMuted
                     )

@@ -97,7 +97,14 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
             if (configFlow.value.demoMode) {
                 ensureDemoSeeded()
             } else if (collector.hasUsageStatsPermission()) {
-                collectUsageNow(silent = true)
+                val hasBaselines = withContext(Dispatchers.IO) {
+                    baselineDao.getAllBaselines().any { !it.baselineId.startsWith("demo:") }
+                }
+                if (!hasBaselines) {
+                    scanHeadsetHistoryNow()
+                } else {
+                    collectUsageNow(silent = true)
+                }
             }
         }
     }
@@ -188,7 +195,20 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         val granted = collector.hasUsageStatsPermission()
         _uiState.update { it.copy(hasUsagePermission = granted) }
         if (granted) {
-            collectUsageNow(silent = true)
+            if (!configFlow.value.demoMode) {
+                viewModelScope.launch {
+                    val hasBaselines = withContext(Dispatchers.IO) {
+                        baselineDao.getAllBaselines().any { !it.baselineId.startsWith("demo:") }
+                    }
+                    if (!hasBaselines) {
+                        scanHeadsetHistoryNow()
+                    } else {
+                        collectUsageNow(silent = true)
+                    }
+                }
+            } else {
+                collectUsageNow(silent = true)
+            }
         }
     }
 

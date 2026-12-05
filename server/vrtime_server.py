@@ -875,6 +875,7 @@ class EmulatorBridge:
     def __init__(self, enabled: bool) -> None:
         self.enabled = enabled
         self.adb = self._find_adb()
+        self.serial = os.environ.get("VRTIME_EMULATOR_SERIAL", "").strip()
         self._frame_lock = threading.Lock()
         self._last_frame: bytes = b""
         self._last_frame_ts: float = 0.0
@@ -890,9 +891,15 @@ class EmulatorBridge:
             return str(win_default)
         return "adb"
 
-    def _run_adb(self, args: list[str], timeout: float = 6.0) -> subprocess.CompletedProcess[bytes]:
+    def _run_adb(self, args: list[str], timeout: float = 6.0, target_emulator: bool = True) -> subprocess.CompletedProcess[bytes]:
+        prefix = [self.adb]
+        if target_emulator:
+            if self.serial:
+                prefix.extend(["-s", self.serial])
+            else:
+                prefix.append("-e")
         return subprocess.run(
-            [self.adb, *args],
+            [*prefix, *args],
             capture_output=True,
             timeout=timeout,
             check=False,
@@ -902,10 +909,11 @@ class EmulatorBridge:
         if not self.enabled:
             return {"enabled": False, "online": False}
         try:
-            proc = self._run_adb(["devices"], timeout=3.0)
+            proc = self._run_adb(["devices"], timeout=3.0, target_emulator=False)
             lines = proc.stdout.decode("utf-8", errors="ignore").splitlines()[1:]
             devices = [ln.split()[0] for ln in lines if "\tdevice" in ln]
-            return {"enabled": True, "online": len(devices) > 0, "devices": devices}
+            emus = [d for d in devices if d.startswith("emulator-")]
+            return {"enabled": True, "online": len(emus) > 0, "devices": devices}
         except Exception as exc:
             return {"enabled": True, "online": False, "error": str(exc)}
 

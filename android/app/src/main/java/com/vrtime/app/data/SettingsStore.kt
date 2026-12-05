@@ -18,14 +18,20 @@ class SettingsStore(context: Context) {
         val detected = StreamingCatalog.detectCurrentPlatform()
         val platformApi = prefs.getString(KEY_PLATFORM, detected.apiValue)
         val defaultName = StreamingCatalog.defaultDeviceName()
+        val defaultDemo = detected == DevicePlatform.ANDROID
+        val syncToken = prefs.getString(KEY_SYNC_TOKEN, null) ?: run {
+            val initial = if (defaultDemo || BuildConfig.DEBUG) "vrtime-demo-key" else generateFriendlySyncKey()
+            prefs.edit().putString(KEY_SYNC_TOKEN, initial).apply()
+            initial
+        }
 
         return SyncConfig(
             serverUrl = BuildConfig.CLOUD_API_BASE_URL,
-            syncToken = prefs.getString(KEY_SYNC_TOKEN, "vrtime-demo-key") ?: "vrtime-demo-key",
+            syncToken = syncToken,
             deviceId = deviceId,
             deviceName = prefs.getString(KEY_DEVICE_NAME, defaultName) ?: defaultName,
             platform = DevicePlatform.fromApi(platformApi),
-            demoMode = prefs.getBoolean(KEY_DEMO_MODE, true),
+            demoMode = prefs.getBoolean(KEY_DEMO_MODE, defaultDemo),
             lastSyncAtMs = prefs.getLong(KEY_LAST_SYNC_AT, 0L),
             lastPullCursorMs = prefs.getLong(KEY_PULL_CURSOR, 0L),
             customStreamingPackages = prefs.getStringSet(KEY_CUSTOM_STREAMING, emptySet())?.toSet() ?: emptySet()

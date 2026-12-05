@@ -258,7 +258,11 @@ private fun AppsListPane(
                                 style = TextStyle(fontFeatureSettings = "tnum")
                             )
                             Text(
-                                text = "${app.sessionCount} 次 · ${app.lastDate}",
+                                text = if (app.sessionCount == 0 && app.legacyMs > 0L) {
+                                    "历史存量基线"
+                                } else {
+                                    "${app.sessionCount} 次 · ${app.lastDate}"
+                                },
                                 fontSize = 11.sp,
                                 color = VRColors.TextSecondary,
                                 style = TextStyle(fontFeatureSettings = "tnum")
@@ -398,34 +402,42 @@ private fun AppDetailPane(
                     color = VRColors.TextSecondary
                 )
 
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    app.recentSessions.take(8).forEach { s ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 4.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                if (app.recentSessions.isEmpty()) {
+                    Text(
+                        text = "暂无近 10 天逐次精确会话（此后启动将自动记录）",
+                        fontSize = 12.sp,
+                        color = VRColors.TextMuted
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        app.recentSessions.take(8).forEach { s ->
                             Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "${s.localDate} ${formatClockRange(s.startTimeMs, s.endTimeMs)}",
+                                        fontSize = 12.sp,
+                                        color = VRColors.TextSecondary,
+                                        style = TextStyle(fontFeatureSettings = "tnum")
+                                    )
+                                    DeviceBadge(platform = s.platform, label = s.deviceName)
+                                }
                                 Text(
-                                    text = "${s.localDate} ${formatClockRange(s.startTimeMs, s.endTimeMs)}",
+                                    text = formatDuration(s.durationMs),
                                     fontSize = 12.sp,
-                                    color = VRColors.TextSecondary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = VRColors.TextPrimary,
                                     style = TextStyle(fontFeatureSettings = "tnum")
                                 )
-                                DeviceBadge(platform = s.platform, label = s.deviceName)
                             }
-                            Text(
-                                text = formatDuration(s.durationMs),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = VRColors.TextPrimary,
-                                style = TextStyle(fontFeatureSettings = "tnum")
-                            )
                         }
                     }
                 }

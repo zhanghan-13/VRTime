@@ -70,54 +70,65 @@ object SessionAggregator {
         val sorted = events.sortedBy { it.timestampMs }
         val spans = mutableListOf<RawSpan>()
 
-        var activePkg: String? = null
-        var activeStartMs = 0L
+        // Track active packages in a map so Spatial OS multi-display environments
+        // (e.g. PICO 4 Ultra / Horizon OS where Home & VrShell remain resumed on
+        // separate virtual displays concurrently) never truncate real VR app sessions.
+        val activeStarts = linkedMapOf<String, Long>()
 
-        fun closeActive(endMs: Long) {
-            val pkg = activePkg ?: return
-            if (endMs > activeStartMs) {
-                spans += RawSpan(pkg, activeStartMs, endMs)
+        fun closePackage(pkg: String, endMs: Long) {
+            val startMs = activeStarts.remove(pkg) ?: return
+            if (endMs > startMs) {
+                spans += RawSpan(pkg, startMs, endMs)
             }
-            activePkg = null
-            activeStartMs = 0L
+        }
+
+        fun closeAll(endMs: Long) {
+            if (activeStarts.isEmpty()) return
+            for ((pkg, startMs) in activeStarts.entries) {
+                if (endMs > startMs) {
+                    spans += RawSpan(pkg, startMs, endMs)
+                }
+            }
+            activeStarts.clear()
         }
 
         for (ev in sorted) {
             when (ev.type) {
-                RawEventType.SCREEN_OFF -> closeActive(ev.timestampMs)
+                RawEventType.SCREEN_OFF -> closeAll(ev.timestampMs)
                 RawEventType.FOREGROUND -> {
                     if (StreamingCatalog.shouldIgnorePackage(ev.packageName, customStreamingPackages)) {
-                        closeActive(ev.timestampMs)
-                    } else {
-                        if (activePkg != ev.packageName) {
-                            closeActive(ev.timestampMs)
-                            activePkg = ev.packageName
-                            activeStartMs = ev.timestampMs
-                        }
+                        continue
                     }
+                    activeStarts.putIfAbsent(ev.packageName, ev.timestampMs)
                 }
                 RawEventType.BACKGROUND -> {
-                    if (activePkg == ev.packageName) {
-                        closeActive(ev.timestampMs)
+                    if (StreamingCatalog.shouldIgnorePackage(ev.packageName, customStreamingPackages)) {
+                        continue
                     }
+                    closePackage(ev.packageName, ev.timestampMs)
                 }
             }
         }
 
         if (spans.isEmpty()) return emptyList()
 
+        // Merge brief Guardian / system menu gaps per package so concurrent 2D panels
+        // on separate spatial displays never interfere with each other's merge window.
         val merged = mutableListOf<RawSpan>()
-        for (span in spans) {
-            val prev = merged.lastOrNull()
-            if (prev != null &&
-                prev.packageName == span.packageName &&
-                span.startMs - prev.endMs <= mergeGapMs
-            ) {
-                merged[merged.lastIndex] = prev.copy(endMs = maxOf(prev.endMs, span.endMs))
-            } else {
-                merged += span
+        for ((_, pkgSpans) in spans.groupBy { it.packageName }) {
+            val sortedPkgSpans = pkgSpans.sortedBy { it.startMs }
+            val pkgMerged = mutableListOf<RawSpan>()
+            for (span in sortedPkgSpans) {
+                val prev = pkgMerged.lastOrNull()
+                if (prev != null && span.startMs - prev.endMs <= mergeGapMs) {
+                    pkgMerged[pkgMerged.lastIndex] = prev.copy(endMs = maxOf(prev.endMs, span.endMs))
+                } else {
+                    pkgMerged += span
+                }
             }
+            merged += pkgMerged
         }
+        merged.sortBy { it.startMs }
 
         val sessions = mutableListOf<PlaySession>()
         for (span in merged) {

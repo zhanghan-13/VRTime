@@ -173,14 +173,16 @@ class UsageStatsCollector(private val context: Context) {
         )
 
         // 2. INTERVAL_MONTHLY (1y) + INTERVAL_YEARLY (2y) aggregate sweep -> LegacyBaselines
+        // Extend endTime slightly into the future so headsets with past clock skew still return yearly buckets.
+        val futureEnd = now + 365L * 24L * 3_600_000L
         val monthlyTotals = usageStatsManager
-            .queryUsageStats(UsageStatsManager.INTERVAL_MONTHLY, now - 365L * 24L * 3_600_000L, now)
+            .queryUsageStats(UsageStatsManager.INTERVAL_MONTHLY, now - 365L * 24L * 3_600_000L, futureEnd)
             .orEmpty()
             .groupBy { it.packageName.orEmpty() }
             .mapValues { (_, list) -> list.sumOf { it.totalTimeInForeground } }
 
         val yearlyTotals = usageStatsManager
-            .queryUsageStats(UsageStatsManager.INTERVAL_YEARLY, now - 730L * 24L * 3_600_000L, now)
+            .queryUsageStats(UsageStatsManager.INTERVAL_YEARLY, now - 730L * 24L * 3_600_000L, futureEnd)
             .orEmpty()
             .groupBy { it.packageName.orEmpty() }
             .mapValues { (_, list) -> list.sumOf { it.totalTimeInForeground } }

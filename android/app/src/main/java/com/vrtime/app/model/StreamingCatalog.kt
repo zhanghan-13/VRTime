@@ -3,9 +3,10 @@ package com.vrtime.app.model
 import android.os.Build
 
 /**
- * Curated package catalog for Meta Quest (Horizon OS) and PICO (PICO OS).
- * - Explicitly whitelists PCVR streaming apps (including system-level Quest Link / PICO Connect).
- * - Excludes noisy OS launchers, overlays, guardian shells, and settings menus.
+ * Curated package catalog verified on real Meta Quest (Horizon OS) and PICO 4 Ultra (PICO OS).
+ * - Explicitly whitelists PCVR streaming apps (including PICO 互联 `com.picovr.picostreamassistant`
+ *   and Meta Quest Link `com.oculus.xrstreamingclient`).
+ * - Excludes noisy OS launchers, shells, overlays, settings, stores, and scene backgrounds.
  */
 object StreamingCatalog {
 
@@ -20,7 +21,8 @@ object StreamingCatalog {
         // Meta Quest Link / Air Link (system component — must be whitelisted!)
         "com.oculus.xrstreamingclient" to "Meta Quest Link / Air Link",
         "com.oculus.link" to "Meta Quest Link",
-        // PICO Connect / PICO 互联 / Streaming Assistant
+        // PICO Connect / PICO 互联 (verified real package name on PICO 4 Ultra!)
+        "com.picovr.picostreamassistant" to "PICO 互联",
         "com.picovr.streamingassistant" to "PICO 互联",
         "com.pvr.streamingassistant" to "PICO 互联",
         "com.pico.connect" to "PICO Connect",
@@ -29,7 +31,7 @@ object StreamingCatalog {
         "alvr.client" to "ALVR",
         "alvr.client.stable" to "ALVR",
         "alvr.client.nightly" to "ALVR Nightly",
-        // Immersed / Moonlight / Parsec VR streaming
+        // Immersed / Moonlight
         "com.immersed.Immersed" to "Immersed",
         "com.limelight" to "Moonlight"
     )
@@ -45,6 +47,7 @@ object StreamingCatalog {
         "com.android.vending",
         "com.android.permissioncontroller",
         "com.android.packageinstaller",
+        "com.smartisanos.appstore",
         // Meta Quest Horizon OS shells & overlays
         "com.oculus.vrshell",
         "com.oculus.shellenv",
@@ -56,16 +59,58 @@ object StreamingCatalog {
         "com.oculus.horizon",
         "com.oculus.os.settings",
         "com.meta.horizon.systemux",
-        // PICO OS shells & overlays
+        // PICO OS shells, overlays & utilities (verified on PICO 4 Ultra / A9210)
         "com.pvr.launcher",
+        "com.pvr.home",
+        "com.pvr.tobhome",
+        "com.pvr.vrshell",
+        "com.pvr.swift",
+        "com.pvr.shortcut",
+        "com.pvr.appmanager",
+        "com.pvr.filemanager",
+        "com.pvr.scenemanager",
+        "com.pvr.roomcapture",
+        "com.pvr.seethrough.setting",
+        "com.pvr.avatareditor",
+        "com.pvr.picocast",
+        "com.pvr.camera",
+        "com.pvr.boundary",
+        "com.pvr.settings",
+        "com.pvr.tobactivate",
+        "com.pvr.tobservice",
+        "com.pvr.verify",
+        "com.pvr.configuration",
+        "com.picoxr.xrshell",
+        "com.picoxr.mirrorcast",
+        "com.picopui.im",
         "com.picovr.launcher",
         "com.picovr.home",
         "com.picovr.settings",
         "com.picovr.systemui",
+        "com.picovr.systemext",
         "com.picovr.boundary",
-        "com.pvr.boundary",
-        "com.pvr.settings",
-        "com.bytedance.pico.launcher"
+        "com.picovr.store",
+        "com.picovr.updatesystem",
+        "com.picovr.firmwareupdate",
+        "com.picovr.preview",
+        "com.picovr.provision",
+        "com.picovr.vrusercenter",
+        "com.picovr.tobvrusercenter",
+        "com.picovr.gallery_local",
+        "com.picovr.guide",
+        "com.picovr.share",
+        "com.picovr.mdm",
+        "com.picovr.keyguard",
+        "com.pico.gallery",
+        "com.pico.mrservice",
+        "com.pico.syshub",
+        "com.pico.developerhubservice",
+        "com.pico.performancetool",
+        "com.bytedance.pico.launcher",
+        "com.bytedance.pico.matrix",
+        "com.bytedance.pico.screencapture",
+        "com.bytedance.pico.inputmethod",
+        "com.bytedance.os.feedback"
     )
 
     private val ignoredPrefixes: List<String> = listOf(
@@ -76,6 +121,17 @@ object StreamingCatalog {
         "com.pvr.service."
     )
 
+    private val friendlyModelMap: Map<String, String> = mapOf(
+        "a9210" to "PICO 4 Ultra",
+        "a8110" to "PICO 4",
+        "a8150" to "PICO 4 Pro",
+        "a7h10" to "PICO Neo 3",
+        "eureka" to "Meta Quest 3",
+        "panther" to "Meta Quest 3S",
+        "hollywood" to "Meta Quest 2",
+        "seacliff" to "Meta Quest Pro"
+    )
+
     fun isStreamingPackage(packageName: String, customPackages: Set<String> = emptySet()): Boolean {
         if (builtInStreamingPackages.containsKey(packageName)) return true
         if (customPackages.any { it.equals(packageName, ignoreCase = true) }) return true
@@ -83,6 +139,7 @@ object StreamingCatalog {
         return lower.contains("virtualdesktop") ||
             lower.contains("steamlink") ||
             lower.contains("streamingassistant") ||
+            lower.contains("picostreamassistant") ||
             lower.contains("xrstreamingclient") ||
             lower.startsWith("alvr.client")
     }
@@ -97,6 +154,7 @@ object StreamingCatalog {
         // Streaming packages are ALWAYS tracked even if they live under com.oculus.* or com.picovr.*
         if (isStreamingPackage(packageName, customStreamingPackages)) return false
         if (ignoredExactPackages.contains(packageName)) return true
+        if (packageName.endsWith(".scene")) return true
         return ignoredPrefixes.any { packageName.startsWith(it) }
     }
 
@@ -113,6 +171,9 @@ object StreamingCatalog {
 
     fun defaultDeviceName(): String {
         val model = Build.MODEL.orEmpty().trim()
+        val product = Build.PRODUCT.orEmpty().trim()
+        friendlyModelMap[model.lowercase()]?.let { return it }
+        friendlyModelMap[product.lowercase()]?.let { return it }
         val platform = detectCurrentPlatform()
         return when {
             model.isNotBlank() && platform == DevicePlatform.QUEST -> "Meta $model".replace("Meta Meta", "Meta")

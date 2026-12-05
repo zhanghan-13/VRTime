@@ -75,10 +75,14 @@ python3 vrtime_recover.py --steam-local --vrchat-logs --push-url http://127.0.0.
 
 ## 二、安装到 Meta Quest / PICO 真机并授权
 
-1. 头显开启开发者模式与 USB / 无线调试后，执行安装并**一次性授予使用情况访问权限**：
+> 已在 **PICO 4 Ultra（A9210 / Android 14 / PICO OS 空间多任务）** 真机完成全流程实测验证：自动识别型号为 `PICO 4 Ultra`、自动识别 `PICO 互联`（`com.picovr.picostreamassistant`）串流时长、支持空间多窗口并发采集与近 2 年历史存量自动抢救。
+
+1. 头显开启开发者模式与 USB / 无线调试后，执行安装并**一次性授予使用情况访问权限**（PICO 4 Ultra 也可直接在 App 内点击「打开系统授权页」授权）：
    ```bash
    adb install -r android/app/build/outputs/apk/debug/app-debug.apk
    adb shell cmd appops set com.vrtime.app GET_USAGE_STATS allow
+   # 若用 USB 联调本地 PC 服务端（http://127.0.0.1:8787），额外执行端口映射：
+   adb reverse tcp:8787 tcp:8787
    ```
 2. 打开头显内的 **VR Time** → 进入 **「数据与同步」**：
    - 点击 **「一键扫描头显历史存量（近 2 年）」**，立即抢救头显里保留的历史记录；
