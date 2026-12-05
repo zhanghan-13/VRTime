@@ -2,7 +2,7 @@
 
 开源、跨平台的 VR 游玩时长记录与云端同步工具，同时支持 **Meta Quest（Horizon OS）** 与 **PICO（PICO OS）**。
 
-- **GitHub 仓库**：https://github.com/zhanghan-13/vr-time
+- **GitHub 仓库**：https://github.com/zhanghan-13/VRTime
 - **开源协议**：MIT License
 
 ## 核心功能
@@ -21,7 +21,7 @@
 ## 目录结构
 
 ```text
-vr-time/
+VRTime/
 ├── android/                  # Kotlin + Jetpack Compose VR 2D 面板客户端
 │   └── app/src/main/java/com/vrtime/app/
 │       ├── model/            # 数据模型（PlaySession / LegacyBaseline）& 串流白名单
@@ -95,9 +95,9 @@ python3 vrtime_recover.py --steam-local --vrchat-logs --push-url http://127.0.0.
 
 ### 方式 A：直接 Python 3 + systemd（最轻量，无需安装 Docker）
 ```bash
-sudo mkdir -p /opt/vr-time/data
-# 上传 server/ 到 /opt/vr-time/server，并修改 deploy/vrtime.service 中的 VRTIME_SYNC_TOKEN
-sudo cp /opt/vr-time/server/deploy/vrtime.service /etc/systemd/system/vrtime.service
+sudo mkdir -p /opt/vrtime/data
+# 上传 server/ 到 /opt/vrtime/server，并修改 deploy/vrtime.service 中的 VRTIME_SYNC_TOKEN
+sudo cp /opt/vrtime/server/deploy/vrtime.service /etc/systemd/system/vrtime.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now vrtime
 ```

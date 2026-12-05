@@ -24,7 +24,7 @@ android {
         buildConfigField(
             "String",
             "GITHUB_REPO_URL",
-            "\"https://github.com/zhanghan-13/vr-time\""
+            "\"https://github.com/zhanghan-13/VRTime\""
         )
     }
 

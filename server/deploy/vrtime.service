@@ -4,13 +4,13 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/vr-time/server
+WorkingDirectory=/opt/vrtime/server
 Environment=VRTIME_HOST=127.0.0.1
 Environment=VRTIME_PORT=8787
-Environment=VRTIME_DB_PATH=/opt/vr-time/data/vrtime.db
+Environment=VRTIME_DB_PATH=/opt/vrtime/data/vrtime.db
 Environment=VRTIME_SYNC_TOKEN=replace-with-your-strong-secret-key
 Environment=VRTIME_TZ_OFFSET_MINUTES=480
-ExecStart=/usr/bin/python3 /opt/vr-time/server/vrtime_server.py
+ExecStart=/usr/bin/python3 /opt/vrtime/server/vrtime_server.py
 Restart=always
 RestartSec=3
 
