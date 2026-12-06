@@ -503,9 +503,14 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             _uiState.update { it.copy(isCollecting = true) }
             val sessions = withContext(Dispatchers.IO) {
+                val existing = dao.getAllSessions().map { it.toDomain() }
                 val collected = collector.collectRecentSessions(configFlow.value, lookbackDays = 10)
-                if (collected.isNotEmpty()) {
-                    dao.upsertAll(collected.map { it.toEntity(syncedOverride = false) })
+                val (toUpsert, toDelete) = SessionAggregator.reconcileWithExisting(existing, collected)
+                if (toDelete.isNotEmpty()) {
+                    dao.deleteByIds(toDelete)
+                }
+                if (toUpsert.isNotEmpty()) {
+                    dao.upsertAll(toUpsert.map { it.toEntity(syncedOverride = false) })
                 }
                 collected
             }
@@ -526,9 +531,13 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
             val scan = withContext(Dispatchers.IO) {
                 val existing = dao.getAllSessions().map { it.toDomain() }
                 val res = collector.scanHeadsetHistory(configFlow.value, existing)
-                val toSaveSessions = (res.recentSessions + res.dailyFallbackSessions)
-                if (toSaveSessions.isNotEmpty()) {
-                    dao.upsertAll(toSaveSessions.map { it.toEntity(syncedOverride = false) })
+                val incoming = res.recentSessions + res.dailyFallbackSessions
+                val (toUpsert, toDelete) = SessionAggregator.reconcileWithExisting(existing, incoming)
+                if (toDelete.isNotEmpty()) {
+                    dao.deleteByIds(toDelete)
+                }
+                if (toUpsert.isNotEmpty()) {
+                    dao.upsertAll(toUpsert.map { it.toEntity(syncedOverride = false) })
                 }
                 if (res.legacyBaselines.isNotEmpty()) {
                     baselineDao.upsertAll(res.legacyBaselines.map { it.toEntity(syncedOverride = false) })
@@ -687,9 +696,14 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
             _uiState.update { it.copy(isSyncing = true) }
             if (collector.hasUsageStatsPermission()) {
                 withContext(Dispatchers.IO) {
+                    val existing = dao.getAllSessions().map { it.toDomain() }
                     val fresh = collector.collectRecentSessions(configFlow.value, lookbackDays = 10)
-                    if (fresh.isNotEmpty()) {
-                        dao.upsertAll(fresh.map { it.toEntity(syncedOverride = false) })
+                    val (toUpsert, toDelete) = SessionAggregator.reconcileWithExisting(existing, fresh)
+                    if (toDelete.isNotEmpty()) {
+                        dao.deleteByIds(toDelete)
+                    }
+                    if (toUpsert.isNotEmpty()) {
+                        dao.upsertAll(toUpsert.map { it.toEntity(syncedOverride = false) })
                     }
                 }
             }

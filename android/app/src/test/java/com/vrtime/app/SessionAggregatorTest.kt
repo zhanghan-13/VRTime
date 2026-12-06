@@ -325,4 +325,43 @@ class SessionAggregatorTest {
         assertEquals(2, indie.platformCount)
         assertTrue(indie.isCustomMerged)
     }
+
+    @Test
+    fun reconcilesNtpClockDriftDuplicatesWithoutDoubleCounting() {
+        // Real Meta Quest 3 trace: NTP clock drift shifted UsageEvents by -2237ms between runs
+        val orig = PlaySession(
+            sessionId = "q3:com.Sanzaru.Wrath2:1796488093661",
+            deviceId = "q3",
+            deviceName = "Meta Quest 3",
+            platform = DevicePlatform.QUEST,
+            packageName = "com.Sanzaru.Wrath2",
+            appName = "Asgard's Wrath 2",
+            category = AppCategory.STANDALONE,
+            startTimeMs = 1796488093661L,
+            endTimeMs = 1796488093661L + 1115457L,
+            durationMs = 1115457L,
+            localDate = "2026-12-06",
+            synced = false
+        )
+        val drifted = orig.copy(
+            sessionId = "q3:com.Sanzaru.Wrath2:1796488091424",
+            startTimeMs = 1796488091424L,
+            endTimeMs = 1796488091424L + 1115457L
+        )
+        val distinct = orig.copy(
+            sessionId = "q3:com.Sanzaru.Wrath2:1796527738163",
+            startTimeMs = 1796527738163L,
+            endTimeMs = 1796527738163L + 2448543L,
+            durationMs = 2448543L
+        )
+
+        // Existing DB already polluted with both orig + drifted; incoming has drifted + distinct
+        val (toUpsert, toDelete) = SessionAggregator.reconcileWithExisting(
+            existing = listOf(orig, drifted),
+            incoming = listOf(drifted, distinct)
+        )
+        assertEquals(1, toDelete.size)
+        assertEquals(1, toUpsert.size)
+        assertEquals(distinct.sessionId, toUpsert[0].sessionId)
+    }
 }

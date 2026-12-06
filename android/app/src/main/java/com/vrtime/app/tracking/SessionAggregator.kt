@@ -184,6 +184,74 @@ object SessionAggregator {
     }
 
     /**
+     * Deduplicates overlapping or NTP-clock-drifted duplicate sessions for the same
+     * `(deviceId, packageName)`. Meta Quest / PICO headsets occasionally shift stored
+     * UsageEvents wall-clock timestamps by 1~10 seconds after NTP sync or reboot,
+     * which would otherwise create a second sessionId for the exact same play span.
+     *
+     * Returns Pair(sessionsToUpsert, obsoleteSessionIdsToDelete).
+     */
+    fun reconcileWithExisting(
+        existing: List<PlaySession>,
+        incoming: List<PlaySession>,
+        driftToleranceMs: Long = 15_000L
+    ): Pair<List<PlaySession>, List<String>> {
+        val toDelete = mutableSetOf<String>()
+        val keptByGroup = mutableMapOf<String, MutableList<PlaySession>>()
+
+        // 1. Self-heal any already-stored drifted duplicates in existing DB rows
+        for (s in existing.sortedWith(compareByDescending<PlaySession> { it.synced }.thenByDescending { it.durationMs }.thenBy { it.startTimeMs })) {
+            if (s.sessionId.startsWith("demo:")) continue
+            val groupKey = "${s.deviceId}|${s.packageName}"
+            val group = keptByGroup.getOrPut(groupKey) { mutableListOf() }
+            val dup = group.firstOrNull { isSamePhysicalSession(it, s, driftToleranceMs) }
+            if (dup != null) {
+                toDelete += s.sessionId
+            } else {
+                group += s
+            }
+        }
+
+        // 2. Match incoming sessions against kept sessions so drifted timestamps reuse the existing sessionId
+        val toUpsert = mutableListOf<PlaySession>()
+        for (inc in incoming) {
+            val groupKey = "${inc.deviceId}|${inc.packageName}"
+            val group = keptByGroup.getOrPut(groupKey) { mutableListOf() }
+            val matchIdx = group.indexOfFirst { isSamePhysicalSession(it, inc, driftToleranceMs) }
+            if (matchIdx >= 0) {
+                val cur = group[matchIdx]
+                // Only update if duration grew meaningfully; preserve original sessionId to prevent duplicates
+                if (inc.durationMs > cur.durationMs + 1_000L) {
+                    val updated = cur.copy(
+                        endTimeMs = maxOf(cur.endTimeMs, inc.endTimeMs),
+                        durationMs = inc.durationMs,
+                        appName = inc.appName,
+                        synced = false
+                    )
+                    group[matchIdx] = updated
+                    toUpsert += updated
+                }
+            } else {
+                group += inc
+                toUpsert += inc
+            }
+        }
+
+        return toUpsert to toDelete.toList()
+    }
+
+    private fun isSamePhysicalSession(a: PlaySession, b: PlaySession, driftToleranceMs: Long): Boolean {
+        if (a.sessionId == b.sessionId) return true
+        if (a.deviceId != b.deviceId || a.packageName != b.packageName) return false
+        val startDiff = kotlin.math.abs(a.startTimeMs - b.startTimeMs)
+        val durDiff = kotlin.math.abs(a.durationMs - b.durationMs)
+        if (startDiff <= driftToleranceMs && durDiff <= driftToleranceMs) return true
+        val overlap = minOf(a.endTimeMs, b.endTimeMs) - maxOf(a.startTimeMs, b.startTimeMs)
+        val minDur = minOf(a.durationMs, b.durationMs).coerceAtLeast(1L)
+        return overlap > 0L && overlap.toDouble() / minDur.toDouble() >= 0.65
+    }
+
+    /**
      * Converts retained Android `INTERVAL_DAILY` buckets into daily sessions ONLY for
      * `(packageName, localDate)` pairs that are not already covered by fine-grained events.
      */
