@@ -220,8 +220,16 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                     rawBaselines.filterNot { it.baselineId.startsWith("demo:") }
                 }
 
-                val filteredSessions = SessionAggregator.filterSessions(activeSessions, filter)
-                val filteredBaselines = SessionAggregator.filterBaselines(activeBaselines, filter)
+                // Deduplicate / suppress streaming-transport connectors (e.g. PICO 互联) against
+                // the FULL account dataset FIRST before applying platform filters (`PICO`/`Quest`/etc.)
+                // so switching to the `PICO` tab never resurrects superseded streaming-connector time.
+                val effectiveAllSessions = SessionAggregator.effectiveSessionsForTotals(activeSessions)
+                val effectiveAllBaselines = SessionAggregator.effectiveBaselinesForTotals(
+                    sessions = effectiveAllSessions,
+                    baselines = activeBaselines
+                )
+                val filteredSessions = SessionAggregator.filterSessions(effectiveAllSessions, filter)
+                val filteredBaselines = SessionAggregator.filterBaselines(effectiveAllBaselines, filter)
                 val today = LocalDate.now()
                 val summary = SessionAggregator.computeSummary(
                     sessions = filteredSessions,
@@ -230,15 +238,15 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                     windowDays = 182
                 )
                 val heatmap = SessionAggregator.computeHeatmapMap(filteredSessions)
-                val daySessions = SessionAggregator.effectiveSessionsForTotals(
-                    filteredSessions.filter { it.localDate == selDate }
-                ).sortedBy { it.startTimeMs }
+                val daySessions = filteredSessions
+                    .filter { it.localDate == selDate }
+                    .sortedBy { it.startTimeMs }
                 val dayApps = SessionAggregator.groupDaySessions(
                     sessions = daySessions,
                     customAliases = cfg.customGameAliases
                 )
                 val apps = SessionAggregator.computeAppStats(
-                    sessions = SessionAggregator.effectiveSessionsForTotals(filteredSessions),
+                    sessions = filteredSessions,
                     baselines = filteredBaselines,
                     customAliases = cfg.customGameAliases
                 )
@@ -248,8 +256,8 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                     selectedDate = selDate,
                     config = cfg,
                     unsyncedCount = unsyncedCount,
-                    totalSessionCount = activeSessions.size,
-                    baselines = activeBaselines,
+                    totalSessionCount = effectiveAllSessions.size,
+                    baselines = effectiveAllBaselines,
                     summary = summary,
                     heatmap = heatmap,
                     selectedDaySessions = daySessions,

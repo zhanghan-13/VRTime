@@ -390,33 +390,67 @@ class VRTimeServerTest(unittest.TestCase):
         tok = reg["token"]
 
         base = 1796545800000  # 2026-12-06 16:30 UTC+8
-        # Push overlapping PICO 互联 (2h) + Arizona Sunshine 2 (PCVR, 2h) + baselines
+        # Push overlapping PICO 互联 (2h), non-overlapping lobby PICO 互联 (11m), native PICO 视频 (10m) + baselines
         self._req(
             "/api/v1/sync/push",
             method="POST",
             token=tok,
             body={
                 "device": {"deviceId": "pico4u", "deviceName": "PICO 4 Ultra", "platform": "pico"},
-                "sessions": [{
-                    "sessionId": "pico:stream:1",
-                    "packageName": "com.picovr.picostreamassistant",
-                    "appName": "PICO 互联",
-                    "category": "streaming",
-                    "startTimeMs": base,
-                    "endTimeMs": base + 7_200_000,
-                    "durationMs": 7_200_000,
-                    "localDate": "2026-12-06",
-                    "streamingClient": "PICO 互联",
-                }],
-                "baselines": [{
-                    "baselineId": "headset:pico4u:stream",
-                    "platform": "pico",
-                    "packageName": "com.picovr.picostreamassistant",
-                    "appName": "PICO 互联",
-                    "category": "streaming",
-                    "durationMs": 10 * 3_600_000,
-                    "source": "headset_usage_stats",
-                }],
+                "sessions": [
+                    {
+                        "sessionId": "pico:stream:1",
+                        "packageName": "com.picovr.picostreamassistant",
+                        "appName": "PICO 互联",
+                        "category": "streaming",
+                        "startTimeMs": base,
+                        "endTimeMs": base + 7_200_000,
+                        "durationMs": 7_200_000,
+                        "localDate": "2026-12-06",
+                        "streamingClient": "PICO 互联",
+                    },
+                    {
+                        "sessionId": "pico:stream:2",
+                        "packageName": "com.picovr.picostreamassistant",
+                        "appName": "PICO 互联",
+                        "category": "streaming",
+                        "startTimeMs": base + 18_000_000,
+                        "endTimeMs": base + 18_660_000,
+                        "durationMs": 660_000,
+                        "localDate": "2026-12-06",
+                        "streamingClient": "PICO 互联",
+                    },
+                    {
+                        "sessionId": "pico:video:1",
+                        "packageName": "com.ss.android.ttvr",
+                        "appName": "PICO 视频",
+                        "category": "standalone",
+                        "startTimeMs": base + 19_000_000,
+                        "endTimeMs": base + 19_600_000,
+                        "durationMs": 600_000,
+                        "localDate": "2026-12-06",
+                    },
+                ],
+                "baselines": [
+                    {
+                        "baselineId": "headset:pico4u:stream",
+                        "platform": "pico",
+                        "packageName": "com.picovr.picostreamassistant",
+                        "appName": "PICO 互联",
+                        "category": "streaming",
+                        "durationMs": 22 * 3_600_000,
+                        "source": "headset_usage_stats",
+                    },
+                    {
+                        "baselineId": "headset:pico4u:fn2",
+                        "platform": "pico",
+                        "packageName": "com.halfbrick.fruitninjavr2",
+                        "appName": "水果忍者2",
+                        "category": "standalone",
+                        "durationMs": 3_600_000,
+                        "source": "headset_usage_stats",
+                    },
+                ],
             },
         )
         self._req(
@@ -450,18 +484,32 @@ class VRTimeServerTest(unittest.TestCase):
 
         st_ov, ov = self._req("/api/v1/stats/overview?days=30", token=tok)
         self.assertEqual(st_ov, 200)
-        # Lifetime total must be 2h exact + 12h Alyx = 14h (NOT 4h + 22h!)
-        self.assertEqual(ov["summary"]["totalMs"], 14 * 3_600_000)
+        # Lifetime = 2h AS2 + 10m PICO 视频 + 12h Alyx + 1h Fruit Ninja 2 (ALL PICO 互联 dropped!)
+        self.assertEqual(ov["summary"]["totalMs"], 15 * 3_600_000 + 600_000)
         st_day, day = self._req("/api/v1/stats/day?date=2026-12-06", token=tok)
         self.assertEqual(st_day, 200)
-        self.assertEqual(day["totalMs"], 7_200_000)
-        self.assertEqual(len(day["sessions"]), 1)
-        self.assertEqual(day["sessions"][0]["appName"], "Arizona Sunshine 2")
+        self.assertEqual(day["totalMs"], 7_800_000)
+        self.assertEqual([a["appName"] for a in day["apps"]], ["Arizona Sunshine 2", "PICO 视频"])
 
-        # Top apps list must ALSO hide the superseded PICO 互联 10h streaming-transport baseline
+        # Top apps list excludes PICO 互联 completely
         st_apps, apps_res = self._req("/api/v1/stats/apps", token=tok)
         self.assertEqual(st_apps, 200)
-        self.assertEqual([a["appName"] for a in apps_res["apps"]], ["Half-Life: Alyx", "Arizona Sunshine 2"])
+        self.assertEqual(
+            [a["appName"] for a in apps_res["apps"]],
+            ["Half-Life: Alyx", "Arizona Sunshine 2", "Fruit Ninja VR 2", "PICO 视频"],
+        )
+
+        # Switching to the `PICO` filter tab must ALSO exclude PICO 互联 (both 22h baseline & sessions!)
+        st_pico_ov, pico_ov = self._req("/api/v1/stats/overview?days=30&platform=pico", token=tok)
+        self.assertEqual(st_pico_ov, 200)
+        self.assertEqual(pico_ov["summary"]["totalMs"], 3_600_000 + 600_000)
+        st_pico_day, pico_day = self._req("/api/v1/stats/day?date=2026-12-06&platform=pico", token=tok)
+        self.assertEqual(st_pico_day, 200)
+        self.assertEqual(pico_day["totalMs"], 600_000)
+        self.assertEqual([a["appName"] for a in pico_day["apps"]], ["PICO 视频"])
+        st_pico_apps, pico_apps = self._req("/api/v1/stats/apps?platform=pico", token=tok)
+        self.assertEqual(st_pico_apps, 200)
+        self.assertEqual([a["appName"] for a in pico_apps["apps"]], ["Fruit Ninja VR 2", "PICO 视频"])
 
     def test_day_stats_grouped_and_ranked_by_app(self) -> None:
         _, reg = self._req(

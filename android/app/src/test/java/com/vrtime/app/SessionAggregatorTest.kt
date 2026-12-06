@@ -509,7 +509,7 @@ class SessionAggregatorTest {
     @Test
     fun avoidsDoubleCountingStreamingTransportAndConcretePcvrGameSessions() {
         val base = LocalDate.of(2026, 12, 6).atTime(16, 30, 0).atZone(shanghai).toInstant().toEpochMilli()
-        val picoTransport = PlaySession(
+        val picoTransportOverlap = PlaySession(
             sessionId = "pico:stream:1",
             deviceId = "pico4u",
             deviceName = "PICO 4 Ultra",
@@ -522,6 +522,34 @@ class SessionAggregatorTest {
             durationMs = 120 * 60_000L,
             localDate = "2026-12-06",
             streamingClient = "PICO 互联"
+        )
+        // Non-overlapping 11m PICO 互联 lobby/desktop session later that evening
+        val picoTransportLobby = PlaySession(
+            sessionId = "pico:stream:2",
+            deviceId = "pico4u",
+            deviceName = "PICO 4 Ultra",
+            platform = DevicePlatform.PICO,
+            packageName = "com.picovr.picostreamassistant",
+            appName = "PICO 互联",
+            category = AppCategory.STREAMING,
+            startTimeMs = base + 300 * 60_000L,
+            endTimeMs = base + 311 * 60_000L,
+            durationMs = 11 * 60_000L,
+            localDate = "2026-12-06",
+            streamingClient = "PICO 互联"
+        )
+        val picoNative = PlaySession(
+            sessionId = "pico:video:1",
+            deviceId = "pico4u",
+            deviceName = "PICO 4 Ultra",
+            platform = DevicePlatform.PICO,
+            packageName = "com.ss.android.ttvr",
+            appName = "PICO 视频",
+            category = AppCategory.STANDALONE,
+            startTimeMs = base + 320 * 60_000L,
+            endTimeMs = base + 330 * 60_000L,
+            durationMs = 10 * 60_000L,
+            localDate = "2026-12-06"
         )
         val pcvrGame = PlaySession(
             sessionId = "steamvr:steam:1540210:$base",
@@ -543,7 +571,15 @@ class SessionAggregatorTest {
             packageName = "com.picovr.picostreamassistant",
             appName = "PICO 互联",
             category = AppCategory.STREAMING,
-            durationMs = 10L * 3_600_000L
+            durationMs = 22L * 3_600_000L
+        )
+        val picoNativeBaseline = LegacyBaseline(
+            baselineId = "headset:pico4u:com.halfbrick.fruitninjavr2",
+            platform = DevicePlatform.PICO,
+            packageName = "com.halfbrick.fruitninjavr2",
+            appName = "水果忍者2",
+            category = AppCategory.STANDALONE,
+            durationMs = 3_600_000L
         )
         val pcvrLegacyGame = LegacyBaseline(
             baselineId = "steam_import:pcvr:steam:546560",
@@ -554,23 +590,39 @@ class SessionAggregatorTest {
             durationMs = 12L * 3_600_000L
         )
 
+        val allSessions = listOf(picoTransportOverlap, picoTransportLobby, picoNative, pcvrGame)
+        val allBaselines = listOf(picoTransportBaseline, picoNativeBaseline, pcvrLegacyGame)
+
         val summary = SessionAggregator.computeSummary(
-            sessions = listOf(picoTransport, pcvrGame),
-            baselines = listOf(picoTransportBaseline, pcvrLegacyGame),
+            sessions = allSessions,
+            baselines = allBaselines,
             today = LocalDate.of(2026, 12, 6),
             windowDays = 30
         )
-        // Today should be 2h (not 4h!), lifetime should be 14h (2h exact + 12h Alyx, transport 10h superseded)
-        assertEquals(120 * 60_000L, summary.todayMs)
-        assertEquals(14L * 3_600_000L, summary.totalMs)
-        assertEquals(100, summary.streamingSharePct)
+        // Today = 2h Arizona Sunshine 2 + 10m PICO 视频 (BOTH overlapping and lobby PICO 互联 dropped!)
+        assertEquals(130 * 60_000L, summary.todayMs)
+        // Lifetime = 130m exact + 12h Alyx + 1h Fruit Ninja 2 (22h PICO 互联 completely dropped!)
+        assertEquals(130 * 60_000L + 13L * 3_600_000L, summary.totalMs)
 
-        // Top apps ranking must ALSO suppress the superseded PICO 互联 10h transport baseline!
-        val apps = SessionAggregator.computeAppStats(
-            sessions = listOf(picoTransport, pcvrGame),
-            baselines = listOf(picoTransportBaseline, pcvrLegacyGame)
+        // All-devices top apps exclude PICO 互联 completely
+        val apps = SessionAggregator.computeAppStats(sessions = allSessions, baselines = allBaselines)
+        assertEquals(
+            listOf("Half-Life: Alyx", "Arizona Sunshine 2", "Fruit Ninja VR 2", "PICO 视频"),
+            apps.map { it.appName }
         )
-        assertEquals(listOf("Half-Life: Alyx", "Arizona Sunshine 2"), apps.map { it.appName })
+
+        // Filtering to PICO tab AFTER global dedup shows ONLY true native PICO apps (no PICO 互联!)
+        val effSessions = SessionAggregator.effectiveSessionsForTotals(allSessions)
+        val effBaselines = SessionAggregator.effectiveBaselinesForTotals(effSessions, allBaselines)
+        val picoSessions = SessionAggregator.filterSessions(effSessions, com.vrtime.app.model.FilterMode.PICO)
+        val picoBaselines = SessionAggregator.filterBaselines(effBaselines, com.vrtime.app.model.FilterMode.PICO)
+        val picoApps = SessionAggregator.computeAppStats(picoSessions, picoBaselines)
+        assertEquals(listOf("Fruit Ninja VR 2", "PICO 视频"), picoApps.map { it.appName })
+        assertEquals(10 * 60_000L, picoSessions.sumOf { it.durationMs })
+
+        // Pure headset-only user (NO PCVR sessions) STILL retains PICO 互联 tracking
+        val headsetOnly = SessionAggregator.effectiveSessionsForTotals(listOf(picoTransportOverlap, picoNative))
+        assertEquals(2, headsetOnly.size)
     }
 
     @Test

@@ -494,71 +494,46 @@ object SessionAggregator {
         baseline.category == AppCategory.STREAMING && baseline.platform != DevicePlatform.PCVR
 
     /**
-     * When BOTH headset streaming-transport sessions (e.g. PICO 互联) AND concrete PCVR game sessions
-     * (e.g. Arizona Sunshine 2, Red Matter 2 from SteamVR) exist for overlapping time ranges,
-     * subtracts the overlapping intervals from the transport session so total VR duration is NEVER
-     * double-counted, while preserving any uncovered streaming time (e.g. desktop / non-Steam apps).
+     * When concrete PCVR game sessions (`platform == PCVR`, e.g. from SteamVR auto-sync) exist
+     * for the account, headset-side streaming transport connectors (PICO 互联, Virtual Desktop,
+     * Steam Link, Air Link, ALVR) are pure transport pipes that duplicate SteamVR playtime —
+     * excluding them completely prevents both double-counting and residual desktop/lobby noise
+     * across ALL platform tabs (`ALL`, `PICO`, `QUEST`, `STREAMING`).
+     *
+     * Pure headset-only users (and demo mode without PCVR sessions) keep tracking streaming
+     * clients normally so they still see their PCVR streaming duration.
      */
-    fun effectiveSessionsForTotals(sessions: List<PlaySession>): List<PlaySession> {
-        val pcvrIntervals = sessions
-            .filter { it.platform == DevicePlatform.PCVR && it.endTimeMs > it.startTimeMs }
-            .map { it.startTimeMs to it.endTimeMs }
-            .sortedBy { it.first }
-        if (pcvrIntervals.isEmpty()) return sessions
-
-        val mergedPcvr = mutableListOf<Pair<Long, Long>>()
-        for (iv in pcvrIntervals) {
-            val prev = mergedPcvr.lastOrNull()
-            if (prev != null && iv.first <= prev.second) {
-                mergedPcvr[mergedPcvr.lastIndex] = prev.first to maxOf(prev.second, iv.second)
-            } else {
-                mergedPcvr += iv
-            }
-        }
-
-        val out = mutableListOf<PlaySession>()
-        for (s in sessions) {
-            if (!isStreamingTransport(s)) {
-                out += s
-                continue
-            }
-            val spanMs = (s.endTimeMs - s.startTimeMs).coerceAtLeast(1L)
-            var overlapMs = 0L
-            for ((pStart, pEnd) in mergedPcvr) {
-                if (pEnd <= s.startTimeMs) continue
-                if (pStart >= s.endTimeMs) break
-                overlapMs += (minOf(s.endTimeMs, pEnd) - maxOf(s.startTimeMs, pStart)).coerceAtLeast(0L)
-            }
-            if (overlapMs <= 0L) {
-                out += s
-            } else {
-                val uncoveredRatio = (1.0 - overlapMs.toDouble() / spanMs.toDouble()).coerceIn(0.0, 1.0)
-                val remainingMs = (s.durationMs * uncoveredRatio).toLong()
-                // Only keep residual streaming tunnel time if meaningful (>= 60s and >= 25% uncovered)
-                if (remainingMs >= 60_000L && uncoveredRatio >= 0.25) {
-                    out += s.copy(durationMs = remainingMs)
-                }
-            }
-        }
-        return out
+    fun effectiveSessionsForTotals(
+        sessions: List<PlaySession>,
+        suppressStreamingTransport: Boolean = false
+    ): List<PlaySession> {
+        val hasPcvrSessions = suppressStreamingTransport ||
+            sessions.any { it.platform == DevicePlatform.PCVR }
+        if (!hasPcvrSessions) return sessions
+        return sessions.filterNot { isStreamingTransport(it) }
     }
 
     /**
-     * Deducts concrete PCVR game totals (exact + baseline) from headset streaming-transport
-     * historical baselines (e.g. PICO 互联 22h) so the streaming transport pipe is never
-     * double-counted or shown above the real SteamVR games played through it.
+     * Excludes headset streaming-transport historical baselines (e.g. PICO 互联 22h) whenever
+     * concrete PCVR game tracking is active; when only PCVR baselines exist (without PCVR
+     * sessions yet), deducts covered hours so transport baselines never double-count.
      */
     fun effectiveBaselinesForTotals(
         sessions: List<PlaySession>,
-        baselines: List<LegacyBaseline>
+        baselines: List<LegacyBaseline>,
+        suppressStreamingTransport: Boolean = false
     ): List<LegacyBaseline> {
-        val pcvrGameTotalMs = sessions
+        val hasPcvrSessions = suppressStreamingTransport ||
+            sessions.any { it.platform == DevicePlatform.PCVR }
+        if (hasPcvrSessions) {
+            return baselines.filterNot { isStreamingTransportBaseline(it) }
+        }
+        val pcvrBaselineTotalMs = baselines
             .filter { it.platform == DevicePlatform.PCVR }
-            .sumOf { it.durationMs } +
-            baselines.filter { it.platform == DevicePlatform.PCVR }.sumOf { it.durationMs }
-        if (pcvrGameTotalMs <= 0L) return baselines
+            .sumOf { it.durationMs }
+        if (pcvrBaselineTotalMs <= 0L) return baselines
 
-        var remainingCreditMs = pcvrGameTotalMs
+        var remainingCreditMs = pcvrBaselineTotalMs
         val out = mutableListOf<LegacyBaseline>()
         for (b in baselines.sortedByDescending { it.durationMs }) {
             if (!isStreamingTransportBaseline(b)) {
@@ -620,6 +595,7 @@ object SessionAggregator {
         val weekStartStr = today.minusDays(6).toString()
 
         val effectiveSessions = effectiveSessionsForTotals(sessions)
+        val effectiveBaselines = effectiveBaselinesForTotals(effectiveSessions, baselines)
         val inWindow = effectiveSessions.filter { it.localDate >= startStr && it.localDate <= todayStr }
         val heatmap = computeHeatmapMap(inWindow)
 
@@ -630,29 +606,16 @@ object SessionAggregator {
         val exactWindowMs = inWindow.sumOf { it.durationMs }
         val allExactMs = effectiveSessions.sumOf { it.durationMs }
 
-        // Avoid double-counting headset streaming-transport historical baselines (e.g. PICO 互联 22h)
-        // on top of concrete PCVR game totals (SteamVR games played through that streaming client).
-        val pcvrGameTotalMs = effectiveSessions
-            .filter { it.platform == DevicePlatform.PCVR }
-            .sumOf { it.durationMs } +
-            baselines.filter { it.platform == DevicePlatform.PCVR }.sumOf { it.durationMs }
-        val transportBaselineMs = baselines
-            .filter { isStreamingTransportBaseline(it) }
-            .sumOf { it.durationMs }
-        val nonTransportBaselineMs = baselines
-            .filterNot { isStreamingTransportBaseline(it) }
-            .sumOf { it.durationMs }
-        val effectiveTransportBaselineMs = (transportBaselineMs - pcvrGameTotalMs).coerceAtLeast(0L)
-        val legacyMs = nonTransportBaselineMs + effectiveTransportBaselineMs
+        val legacyMs = effectiveBaselines.sumOf { it.durationMs }
         val lifetimeTotalMs = allExactMs + legacyMs
 
         val exactStreamMs = effectiveSessions
             .filter { it.category == AppCategory.STREAMING }
             .sumOf { it.durationMs }
-        val nonTransportLegacyStreamMs = baselines
-            .filter { !isStreamingTransportBaseline(it) && it.category == AppCategory.STREAMING }
+        val legacyStreamMs = effectiveBaselines
+            .filter { it.category == AppCategory.STREAMING }
             .sumOf { it.durationMs }
-        val streamingMs = exactStreamMs + nonTransportLegacyStreamMs + effectiveTransportBaselineMs
+        val streamingMs = exactStreamMs + legacyStreamMs
         val streamingPct = if (lifetimeTotalMs > 0) ((streamingMs * 100.0) / lifetimeTotalMs).toInt() else 0
 
         var longestStreak = 0
