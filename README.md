@@ -52,7 +52,7 @@ VRTime/
 cd server
 python3 vrtime_server.py
 ```
-浏览器打开 `http://127.0.0.1:8787` 即可查看 Web 看板（本地默认口令 `vrtime-demo-key`）。
+浏览器打开 `http://127.0.0.1:8787` 注册并登录账号，即可查看 Web 看板并与头显自动同步。
 
 ### 2. 编译 Android 客户端（Kotlin + Jetpack Compose）
 在 `android/` 目录下执行（构建正式版时可通过 `-PvrtimeCloudUrl` 注入你的线上服务端域名）：
@@ -69,7 +69,7 @@ cd android
 cd tools
 python3 vrtime_recover.py --steam-local --vrchat-logs -o vrtime-recovery.json
 # 或直接推送到你的 VRTime 服务端：
-python3 vrtime_recover.py --steam-local --vrchat-logs --push-url http://127.0.0.1:8787 --sync-key vrtime-demo-key
+python3 vrtime_recover.py --steam-local --vrchat-logs --push-url http://127.0.0.1:8787 --account 你的用户名 --password 你的密码
 ```
 
 ---

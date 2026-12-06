@@ -20,17 +20,9 @@ class SettingsStore(context: Context) {
         val detected = StreamingCatalog.detectCurrentPlatform()
         val platformApi = prefs.getString(KEY_PLATFORM, detected.apiValue)
         val defaultName = StreamingCatalog.defaultDeviceName()
-        val defaultDemo = detected == DevicePlatform.ANDROID
-        val savedDemo = prefs.getBoolean(KEY_DEMO_MODE, defaultDemo)
-        val defaultToken = if (savedDemo) "vrtime-demo-key" else ""
         val savedUserId = prefs.getString(KEY_ACCOUNT_USER_ID, "") ?: ""
-        val rawToken = prefs.getString(KEY_SYNC_TOKEN, defaultToken) ?: defaultToken
-        // Never allow real headsets outside demo mode to accidentally sync against the demo token
-        val effectiveToken = if (!savedDemo && savedUserId.isBlank() && rawToken == "vrtime-demo-key") {
-            ""
-        } else {
-            rawToken
-        }
+        val rawToken = prefs.getString(KEY_SYNC_TOKEN, "") ?: ""
+        val effectiveToken = if (rawToken == "vrtime-demo-key") "" else rawToken
 
         val rawSavedName = prefs.getString(KEY_DEVICE_NAME, defaultName) ?: defaultName
         val normalizedDeviceName = if (
@@ -53,7 +45,6 @@ class SettingsStore(context: Context) {
             deviceId = deviceId,
             deviceName = normalizedDeviceName,
             platform = DevicePlatform.fromApi(platformApi),
-            demoMode = savedDemo,
             lastSyncAtMs = prefs.getLong(KEY_LAST_SYNC_AT, 0L),
             lastPullCursorMs = prefs.getLong(KEY_PULL_CURSOR, 0L),
             customStreamingPackages = prefs.getStringSet(KEY_CUSTOM_STREAMING, emptySet())?.toSet() ?: emptySet(),
@@ -72,7 +63,6 @@ class SettingsStore(context: Context) {
             .putString(KEY_DEVICE_ID, config.deviceId)
             .putString(KEY_DEVICE_NAME, config.deviceName.trim().ifBlank { StreamingCatalog.defaultDeviceName() })
             .putString(KEY_PLATFORM, config.platform.apiValue)
-            .putBoolean(KEY_DEMO_MODE, config.demoMode)
             .putLong(KEY_LAST_SYNC_AT, config.lastSyncAtMs)
             .putLong(KEY_PULL_CURSOR, config.lastPullCursorMs)
             .putStringSet(KEY_CUSTOM_STREAMING, config.customStreamingPackages)
@@ -120,7 +110,6 @@ class SettingsStore(context: Context) {
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_PLATFORM = "platform"
-        private const val KEY_DEMO_MODE = "demo_mode"
         private const val KEY_LAST_SYNC_AT = "last_sync_at"
         private const val KEY_PULL_CURSOR = "pull_cursor"
         private const val KEY_CUSTOM_STREAMING = "custom_streaming_pkgs"

@@ -6,7 +6,6 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.vrtime.app.BuildConfig
 import com.vrtime.app.data.DataExporter
-import com.vrtime.app.data.DemoDataGenerator
 import com.vrtime.app.data.ExportFormat
 import com.vrtime.app.data.SettingsStore
 import com.vrtime.app.data.VRPulseDatabase
@@ -111,34 +110,29 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         updateBackgroundSyncSchedule(configFlow.value)
         startForegroundAutoSyncLoop()
         viewModelScope.launch {
-            if (configFlow.value.demoMode) {
-                ensureDemoSeeded()
-            } else {
-                withContext(Dispatchers.IO) {
-                    dao.clearDemoSessions()
-                    baselineDao.clearDemoBaselines()
+            // One-time cleanup of any legacy demo rows from older builds
+            withContext(Dispatchers.IO) {
+                dao.clearDemoSessions()
+                baselineDao.clearDemoBaselines()
+            }
+            if (collector.hasUsageStatsPermission()) {
+                val hasBaselines = withContext(Dispatchers.IO) {
+                    baselineDao.getAllBaselines().isNotEmpty()
                 }
-                if (collector.hasUsageStatsPermission()) {
-                    val hasBaselines = withContext(Dispatchers.IO) {
-                        baselineDao.getAllBaselines().any { !it.baselineId.startsWith("demo:") }
-                    }
-                    if (!hasBaselines) {
-                        scanHeadsetHistoryNow()
-                    } else {
-                        collectUsageNow(silent = true)
-                    }
-                    maybeAutoSyncInBackground(force = true)
+                if (!hasBaselines) {
+                    scanHeadsetHistoryNow()
                 } else {
-                    maybeAutoSyncInBackground(force = true)
+                    collectUsageNow(silent = true)
                 }
             }
+            maybeAutoSyncInBackground(force = true)
         }
     }
 
     private fun updateBackgroundSyncSchedule(cfg: SyncConfig) {
         AutoSyncScheduler.updateSchedule(
             context = appContext,
-            enabled = cfg.autoSyncEnabled && cfg.isAccountLoggedIn && !cfg.demoMode
+            enabled = cfg.autoSyncEnabled && cfg.isAccountLoggedIn
         )
     }
 
@@ -148,7 +142,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
             while (isActive) {
                 delay(60_000L)
                 val cfg = configFlow.value
-                if (!cfg.demoMode && cfg.autoSyncEnabled && cfg.isAccountLoggedIn) {
+                if (cfg.autoSyncEnabled && cfg.isAccountLoggedIn) {
                     maybeAutoSyncInBackground(force = false)
                 }
             }
@@ -165,7 +159,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
 
     private fun maybeAutoSyncInBackground(force: Boolean = false) {
         val cfg = configFlow.value
-        if (!cfg.autoSyncEnabled || !cfg.isAccountLoggedIn || cfg.demoMode) return
+        if (!cfg.autoSyncEnabled || !cfg.isAccountLoggedIn) return
         if (_uiState.value.isSyncing) return
         val now = System.currentTimeMillis()
         if (!force && now - lastAutoSyncAtMs < 45_000L) return
@@ -206,19 +200,8 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                 selectedDateFlow,
                 configFlow
             ) { (sessionEntities, baselineEntities, unsyncedCount), filter, selDate, cfg ->
-                val rawSessions = sessionEntities.map { it.toDomain() }
-                val rawBaselines = baselineEntities.map { it.toDomain() }
-
-                val activeSessions = if (cfg.demoMode) {
-                    rawSessions
-                } else {
-                    rawSessions.filterNot { it.sessionId.startsWith("demo:") }
-                }
-                val activeBaselines = if (cfg.demoMode) {
-                    rawBaselines
-                } else {
-                    rawBaselines.filterNot { it.baselineId.startsWith("demo:") }
-                }
+                val activeSessions = sessionEntities.map { it.toDomain() }
+                val activeBaselines = baselineEntities.map { it.toDomain() }
 
                 // Deduplicate / suppress streaming-transport connectors (e.g. PICO 互联) against
                 // the FULL account dataset FIRST before applying platform filters (`PICO`/`Quest`/etc.)
@@ -273,19 +256,6 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private suspend fun ensureDemoSeeded() = withContext(Dispatchers.IO) {
-        val existingSessions = dao.getAllSessions()
-        if (existingSessions.none { it.sessionId.startsWith("demo:") }) {
-            val demo = DemoDataGenerator.generate().map { it.toEntity(syncedOverride = true) }
-            dao.upsertAll(demo)
-        }
-        val existingBaselines = baselineDao.getAllBaselines()
-        if (existingBaselines.none { it.baselineId.startsWith("demo:") }) {
-            val demoBaselines = DemoDataGenerator.generateBaselines().map { it.toEntity(syncedOverride = true) }
-            baselineDao.upsertAll(demoBaselines)
-        }
-    }
-
     private fun syncTodayDateIfRolledOver() {
         val today = LocalDate.now().toString()
         if (today != lastObservedDate) {
@@ -301,20 +271,16 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         val granted = collector.hasUsageStatsPermission()
         _uiState.update { it.copy(hasUsagePermission = granted) }
         if (granted) {
-            if (!configFlow.value.demoMode) {
-                viewModelScope.launch {
-                    val hasBaselines = withContext(Dispatchers.IO) {
-                        baselineDao.getAllBaselines().any { !it.baselineId.startsWith("demo:") }
-                    }
-                    if (!hasBaselines) {
-                        scanHeadsetHistoryNow()
-                    } else {
-                        collectUsageNow(silent = true)
-                    }
-                    maybeAutoSyncInBackground(force = false)
+            viewModelScope.launch {
+                val hasBaselines = withContext(Dispatchers.IO) {
+                    baselineDao.getAllBaselines().isNotEmpty()
                 }
-            } else {
-                collectUsageNow(silent = true)
+                if (!hasBaselines) {
+                    scanHeadsetHistoryNow()
+                } else {
+                    collectUsageNow(silent = true)
+                }
+                maybeAutoSyncInBackground(force = false)
             }
         } else {
             maybeAutoSyncInBackground(force = false)
@@ -328,7 +294,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
             _uiState.update { it.copy(hasUsagePermission = granted) }
         }
         val now = System.currentTimeMillis()
-        if (granted && !configFlow.value.demoMode && !_uiState.value.isCollecting && now - lastCollectAtMs >= 5_000L) {
+        if (granted && !_uiState.value.isCollecting && now - lastCollectAtMs >= 5_000L) {
             collectUsageNow(silent = true)
         }
         maybeAutoSyncInBackground(force = false)
@@ -340,7 +306,6 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         val now = System.currentTimeMillis()
         if ((tab == NavTab.OVERVIEW || tab == NavTab.APPS) &&
             collector.hasUsageStatsPermission() &&
-            !configFlow.value.demoMode &&
             !_uiState.value.isCollecting &&
             now - lastCollectAtMs >= 15_000L
         ) {
@@ -380,28 +345,6 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         val opened = collector.openUsageAccessSettings()
         if (!opened) {
             showBanner("当前头显隐藏了系统授权页，请复制下方 ADB 命令授权", isError = true)
-        }
-    }
-
-    fun toggleDemoMode(enabled: Boolean) {
-        val updated = configFlow.value.copy(demoMode = enabled)
-        settingsStore.save(updated)
-        configFlow.value = updated
-        viewModelScope.launch {
-            if (enabled) {
-                ensureDemoSeeded()
-                showBanner("已开启演示模式（含跨三端 VRChat、Quest 3 + PICO 4 Ultra 示例数据）")
-            } else {
-                withContext(Dispatchers.IO) {
-                    dao.clearDemoSessions()
-                    baselineDao.clearDemoBaselines()
-                }
-                if (collector.hasUsageStatsPermission()) {
-                    collectUsageNow(silent = false)
-                } else {
-                    showBanner("已关闭演示模式，请授予使用情况访问权限开始真实采集")
-                }
-            }
         }
     }
 
@@ -476,8 +419,8 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         withContext(Dispatchers.IO) {
             dao.clearDemoSessions()
             baselineDao.clearDemoBaselines()
-            dao.markAllRealUnsynced()
-            baselineDao.markAllRealUnsynced()
+            dao.markAllUnsynced()
+            baselineDao.markAllUnsynced()
         }
         val nextCfg = configFlow.value.copy(
             syncToken = token,
@@ -501,9 +444,8 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
             if (oldToken.startsWith("vrt_")) {
                 syncClient.logout(serverUrl, oldToken, cachedLan)
             }
-            val fallbackToken = if (configFlow.value.demoMode) "vrtime-demo-key" else ""
             val cleared = configFlow.value.copy(
-                syncToken = fallbackToken,
+                syncToken = "",
                 accountUserId = "",
                 accountUsername = "",
                 accountDisplayName = "",
@@ -683,12 +625,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         withContext(Dispatchers.IO) {
             val allSessions = dao.getAllSessions().map { it.toDomain() }
             val allBaselines = baselineDao.getAllBaselines().map { it.toDomain() }
-            if (configFlow.value.demoMode) {
-                allSessions to allBaselines
-            } else {
-                allSessions.filterNot { it.sessionId.startsWith("demo:") } to
-                    allBaselines.filterNot { it.baselineId.startsWith("demo:") }
-            }
+            allSessions to allBaselines
         }
 
     fun exportToDownloads(format: ExportFormat) {
@@ -807,28 +744,18 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
             )
             result.onSuccess { bundle ->
                 withContext(Dispatchers.IO) {
-                    val pushedSessionIds = unsyncedSessions
-                        .filterNot { it.sessionId.startsWith("demo:") }
-                        .map { it.sessionId }
+                    val pushedSessionIds = unsyncedSessions.map { it.sessionId }
                     if (pushedSessionIds.isNotEmpty()) {
                         dao.markSynced(pushedSessionIds)
                     }
-                    val pushedBaselineIds = unsyncedBaselines
-                        .filterNot { it.baselineId.startsWith("demo:") }
-                        .map { it.baselineId }
+                    val pushedBaselineIds = unsyncedBaselines.map { it.baselineId }
                     if (pushedBaselineIds.isNotEmpty()) {
                         baselineDao.markSynced(pushedBaselineIds)
                     }
                     if (bundle.pulledSessions.isNotEmpty()) {
-                        if (bundle.pulledSessions.any { it.sessionId.startsWith("demo:") }) {
-                            dao.clearDemoSessions()
-                        }
                         dao.upsertAll(bundle.pulledSessions.map { it.toEntity(syncedOverride = true) })
                     }
                     if (bundle.pulledBaselines.isNotEmpty()) {
-                        if (bundle.pulledBaselines.any { it.baselineId.startsWith("demo:") }) {
-                            baselineDao.clearDemoBaselines()
-                        }
                         baselineDao.upsertAll(bundle.pulledBaselines.map { it.toEntity(syncedOverride = true) })
                     }
                 }

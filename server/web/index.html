@@ -287,7 +287,6 @@
         <button class="btn" id="btn-pcvr-watch" style="display:none;"></button>
         <button class="btn btn-pair" id="btn-scan-pcvr" style="display:none;">扫描本机 SteamVR 游戏</button>
         <button class="btn btn-primary" id="btn-open-auth">登录 / 注册账号</button>
-        <button class="btn" id="btn-seed">注入示例数据</button>
         <button class="btn" id="btn-logout" style="display:none;">退出登录</button>
       </div>
     </div>
@@ -404,8 +403,7 @@
         </div>
       </div>
       <div class="err-text" id="auth-err"></div>
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-        <button class="btn" onclick="useDemoSpace()">使用本地演示空间</button>
+      <div style="display:flex;justify-content:flex-end;align-items:center;gap:8px;">
         <button class="btn btn-primary" id="btn-auth-submit" onclick="submitAuth()">登录</button>
       </div>
     </div>
@@ -428,7 +426,11 @@
     let authTab = "login";
     let currentUser = null;
     let allAppsCache = [];
-    let token = localStorage.getItem("vrtime_token") || "vrtime-demo-key";
+    let token = localStorage.getItem("vrtime_token") || "";
+    if (token === "vrtime-demo-key") {
+      token = "";
+      localStorage.removeItem("vrtime_token");
+    }
 
     function esc(str) {
       return String(str ?? "")
@@ -498,20 +500,49 @@
         btnAuth.textContent = "切换账号";
         btnAuth.className = "btn";
       } else {
-        dot.textContent = "演";
-        label.textContent = "本地演示空间（未登录正式账号）";
+        dot.textContent = "V";
+        label.textContent = "未登录账号";
         btnLogout.style.display = "none";
         btnAuth.textContent = "登录 / 注册账号";
         btnAuth.className = "btn btn-primary";
       }
     }
 
+    function resetDashboardForLoggedOut() {
+      allAppsCache = [];
+      dayGroupsCache = [];
+      document.getElementById("devices-line").textContent = "Meta Quest · PICO · PCVR 跨平台多端同步";
+      document.getElementById("s-today").textContent = "--";
+      document.getElementById("s-today-sub").textContent = "0 次会话";
+      document.getElementById("s-7d").textContent = "--";
+      document.getElementById("s-7d-sub").textContent = "日均 --";
+      document.getElementById("s-total").textContent = "--";
+      document.getElementById("s-total-sub").textContent = "活跃 0 天";
+      document.getElementById("s-streak").textContent = "0 天";
+      document.getElementById("s-streak-sub").textContent = "最长 0 天";
+      document.getElementById("s-stream").textContent = "0%";
+      document.getElementById("s-stream-sub").textContent = "0m";
+      document.getElementById("hm-grid").innerHTML = "";
+      document.getElementById("hm-months").innerHTML = "";
+      document.getElementById("day-heading").textContent = "当日游玩记录";
+      document.getElementById("day-meta").textContent = "";
+      document.getElementById("day-list").innerHTML = `<div class="empty">请先登录或注册账号查看游玩记录</div>`;
+      document.getElementById("apps-list").innerHTML = `<div class="empty">请先登录或注册账号，并在头显 VRTime 内登录同一账号同步数据</div>`;
+    }
+
     async function checkSession() {
+      if (!token) {
+        currentUser = null;
+        updateAccountUI();
+        return;
+      }
       try {
         const me = await api("/api/v1/auth/me");
         currentUser = me.user;
       } catch (_) {
         currentUser = null;
+        token = "";
+        localStorage.removeItem("vrtime_token");
       }
       updateAccountUI();
     }
@@ -562,18 +593,10 @@
         closeModal("auth-modal");
         setStatus(`欢迎回来，${currentUser.displayName || currentUser.username}`);
         await loadOverview();
+        await refreshWatcherBadge();
       } catch (e) {
         errEl.textContent = e.message;
       }
-    }
-
-    async function useDemoSpace() {
-      token = "vrtime-demo-key";
-      localStorage.setItem("vrtime_token", token);
-      selectedDate = "";
-      closeModal("auth-modal");
-      await checkSession();
-      await loadOverview();
     }
 
     async function downloadExport(fmt) {
@@ -758,6 +781,12 @@
     }
 
     async function loadOverview() {
+      if (!token) {
+        resetDashboardForLoggedOut();
+        setStatus("请先登录或注册账号");
+        openModal("auth-modal");
+        return;
+      }
       try {
         const [data, appsRes] = await Promise.all([
           api(`/api/v1/stats/overview?days=182&${queryParams()}`),
@@ -844,7 +873,7 @@
     function renderApps(apps) {
       const el = document.getElementById("apps-list");
       if (!apps.length) {
-        el.innerHTML = `<div class="empty">暂无游戏数据，请先绑定头显同步或点击“注入示例数据”体验</div>`;
+        el.innerHTML = `<div class="empty">暂无游戏数据，在头显 VRTime 内登录同一账号或点击上方「扫描本机 SteamVR 游戏」即可同步</div>`;
         return;
       }
       const maxMs = apps[0].totalMs || 1;
@@ -986,11 +1015,12 @@
     document.getElementById("btn-open-auth").onclick = () => { switchAuthTab("login"); openModal("auth-modal"); };
     document.getElementById("btn-logout").onclick = async () => {
       try { await api("/api/v1/auth/logout", { method: "POST" }); } catch (_) {}
-      token = "vrtime-demo-key";
-      localStorage.setItem("vrtime_token", token);
+      token = "";
+      currentUser = null;
+      localStorage.removeItem("vrtime_token");
       selectedDate = "";
-      await checkSession();
-      await loadOverview();
+      updateAccountUI();
+      resetDashboardForLoggedOut();
       setStatus("已退出账号");
     };
     document.getElementById("btn-refresh").onclick = () => loadOverview();
@@ -1009,15 +1039,6 @@
         setStatus(`导入失败：${err.message}`, true);
       } finally {
         e.target.value = "";
-      }
-    };
-    document.getElementById("btn-seed").onclick = async () => {
-      try {
-        const res = await api("/api/v1/demo/seed", { method: "POST", body: JSON.stringify({ days: 182 }) });
-        setStatus(`已注入 ${res.seeded} 条示例会话（含跨三端 VRChat）`);
-        await loadOverview();
-      } catch (e) {
-        setStatus(e.message, true);
       }
     };
 

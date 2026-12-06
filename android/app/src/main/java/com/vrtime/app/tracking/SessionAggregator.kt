@@ -275,7 +275,6 @@ object SessionAggregator {
 
         // 1. Self-heal any already-stored drifted duplicates in existing DB rows
         for (s in existing.sortedWith(compareByDescending<PlaySession> { it.synced }.thenByDescending { it.durationMs }.thenBy { it.startTimeMs })) {
-            if (s.sessionId.startsWith("demo:")) continue
             val groupKey = "${s.deviceId}|${s.packageName}"
             val group = keptByGroup.getOrPut(groupKey) { mutableListOf() }
             val dup = group.firstOrNull { isSamePhysicalSession(it, s, driftToleranceMs) }
@@ -415,7 +414,7 @@ object SessionAggregator {
         nowMs: Long = System.currentTimeMillis()
     ): List<LegacyBaseline> {
         val exactMsByPkg = allKnownDeviceSessions
-            .filter { it.deviceId == deviceId && !it.sessionId.startsWith("demo:") }
+            .filter { it.deviceId == deviceId }
             .groupBy { it.packageName }
             .mapValues { (_, list) -> list.sumOf { it.durationMs } }
 
@@ -500,7 +499,7 @@ object SessionAggregator {
      * excluding them completely prevents both double-counting and residual desktop/lobby noise
      * across ALL platform tabs (`ALL`, `PICO`, `QUEST`, `STREAMING`).
      *
-     * Pure headset-only users (and demo mode without PCVR sessions) keep tracking streaming
+     * Pure headset-only users (without PCVR sessions) keep tracking streaming
      * clients normally so they still see their PCVR streaming duration.
      */
     fun effectiveSessionsForTotals(

@@ -68,7 +68,6 @@ fun SyncSetupScreen(
     onOpenUsageSettings: () -> Unit,
     onCollectNow: () -> Unit,
     onScanHeadsetHistory: () -> Unit,
-    onToggleDemoMode: (Boolean) -> Unit,
     onLogin: (String, String) -> Unit,
     onRegister: (String, String, String, String) -> Unit,
     onLogout: () -> Unit,
@@ -710,16 +709,14 @@ fun SyncSetupScreen(
                                             color = VRColors.TextPrimary,
                                             style = TextStyle(fontFeatureSettings = "tnum")
                                         )
-                                        if (!b.baselineId.startsWith("demo:")) {
-                                            Text(
-                                                text = "×",
-                                                fontSize = 14.sp,
-                                                color = VRColors.TextMuted,
-                                                modifier = Modifier
-                                                    .clickable { onDeleteBaseline(b.baselineId) }
-                                                    .padding(horizontal = 4.dp)
-                                            )
-                                        }
+                                        Text(
+                                            text = "×",
+                                            fontSize = 14.sp,
+                                            color = VRColors.TextMuted,
+                                            modifier = Modifier
+                                                .clickable { onDeleteBaseline(b.baselineId) }
+                                                .padding(horizontal = 4.dp)
+                                        )
                                     }
                                 }
                             }
@@ -824,31 +821,6 @@ fun SyncSetupScreen(
                                 softWrap = false
                             )
                         }
-                    }
-
-                    HorizontalDivider(color = VRColors.Border)
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("演示模式（示例数据）", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = VRColors.TextPrimary)
-                            Text(
-                                "展示示例热力图与历史存量，关闭后只显示真实采集记录",
-                                fontSize = 11.sp,
-                                color = VRColors.TextMuted
-                            )
-                        }
-                        Switch(
-                            checked = state.config.demoMode,
-                            onCheckedChange = onToggleDemoMode,
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = Color.White,
-                                checkedTrackColor = VRColors.EmeraldAction
-                            )
-                        )
                     }
 
                     HorizontalDivider(color = VRColors.Border)

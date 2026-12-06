@@ -24,8 +24,8 @@ interface LegacyBaselineDao {
     @Query("UPDATE legacy_baselines SET synced = 1 WHERE baselineId IN (:ids)")
     suspend fun markSynced(ids: List<String>)
 
-    @Query("UPDATE legacy_baselines SET synced = 0 WHERE baselineId NOT LIKE 'demo:%'")
-    suspend fun markAllRealUnsynced()
+    @Query("UPDATE legacy_baselines SET synced = 0")
+    suspend fun markAllUnsynced()
 
     @Query("DELETE FROM legacy_baselines WHERE baselineId = :id")
     suspend fun deleteById(id: String)

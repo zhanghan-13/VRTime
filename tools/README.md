@@ -42,5 +42,5 @@ python vrtime_recover.py --meta-archive meta-export.zip -o vrtime-quest-archive.
 
 ### 一键组合扫描并直接推送到 VRTime 云端
 ```bash
-python vrtime_recover.py --steam-local --vrchat-logs --push-url http://127.0.0.1:8787 --sync-key vrtime-demo-key
+python vrtime_recover.py --steam-local --vrchat-logs --push-url http://127.0.0.1:8787 --account 你的用户名 --password 你的密码
 ```

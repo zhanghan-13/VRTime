@@ -24,8 +24,8 @@ interface SessionDao {
     @Query("UPDATE play_sessions SET synced = 1 WHERE sessionId IN (:ids)")
     suspend fun markSynced(ids: List<String>)
 
-    @Query("UPDATE play_sessions SET synced = 0 WHERE sessionId NOT LIKE 'demo:%'")
-    suspend fun markAllRealUnsynced()
+    @Query("UPDATE play_sessions SET synced = 0")
+    suspend fun markAllUnsynced()
 
     @Query("DELETE FROM play_sessions WHERE sessionId IN (:ids)")
     suspend fun deleteByIds(ids: List<String>)

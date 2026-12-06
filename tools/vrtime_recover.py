@@ -1155,7 +1155,7 @@ def main() -> None:
     parser.add_argument("--push-url", help="直接推送到 VRTime 服务端地址（例如 http://127.0.0.1:8787）")
     parser.add_argument("--account", help="VRTime 账号用户名或邮箱（配合 --password 自动登录并推送）")
     parser.add_argument("--password", help="VRTime 账号密码")
-    parser.add_argument("--sync-key", default="vrtime-demo-key", help="Bearer Token 或旧版同步口令（未指定 --account 时使用）")
+    parser.add_argument("--sync-key", default="", help="Bearer Token 或显式配置的 VRTIME_SYNC_TOKEN（未指定 --account 时使用）")
 
     args = parser.parse_args()
     extra_appids = {s.strip() for s in (args.steam_appids or "").split(",") if s.strip()}

@@ -9,7 +9,7 @@ Features:
 - TV/VR-style 6-digit headset pairing flow (start -> web confirm -> headset auto-login)
 - Cross-platform game unification (Quest + PICO + Steam/PCVR merged into one game with per-platform breakdown)
 - Dual-layer history: exact play_sessions (heatmap) + legacy_baselines (multi-year totals)
-- Backward-compatible legacy VRTIME_SYNC_TOKEN support for local demo & CLI tools
+- Optional VRTIME_SYNC_TOKEN support for headless CLI scripts
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-APP_VERSION = "1.3.4"
+APP_VERSION = "1.3.5"
 DISCOVERY_MAGIC = b"VRTIME_DISCOVER_V1"
 DEFAULT_DISCOVERY_PORT = 8788
 BASE_DIR = Path(__file__).resolve().parent
@@ -348,13 +348,13 @@ class VRTimeStore:
                 """
             )
 
-            # Ensure legacy default user exists for backward-compatible VRTIME_SYNC_TOKEN
+            # Ensure legacy default user exists for v1.1 DB migration and optional VRTIME_SYNC_TOKEN
             conn.execute(
                 """
                 INSERT OR IGNORE INTO users (user_id, username, email, display_name, password_hash, created_at_ms)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (LEGACY_USER_ID, "local-demo", "", "本地同步空间", "disabled", now_ms()),
+                (LEGACY_USER_ID, "local-legacy", "", "本地同步空间", "disabled", now_ms()),
             )
 
             # 2. Migrate v1.1 single-tenant tables -> v1.2 multi-user composite-PK tables if needed
@@ -563,7 +563,7 @@ class VRTimeStore:
             raise ValueError("用户名长度需在 2~48 个字符之间")
         if not re.match(r"^[a-z0-9._@\-]+$", clean_user):
             raise ValueError("用户名仅支持字母、数字及 . _ - @")
-        if clean_user == "local-demo":
+        if clean_user in {"local-demo", "local-legacy"}:
             raise ValueError("该用户名为系统保留名称")
         if clean_email and ("@" not in clean_email or len(clean_email) > 120):
             raise ValueError("邮箱格式不正确")
@@ -1619,155 +1619,6 @@ class VRTimeStore:
 
         return sorted(results, key=lambda x: x["totalMs"], reverse=True)
 
-    def seed_demo_data(self, days: int = 182, user_id: str = LEGACY_USER_ID) -> dict[str, Any]:
-        rng = random.Random(20261204)
-        today_str = ms_to_local_date(now_ms(), self.tz_offset_minutes)
-        today = dt.date.fromisoformat(today_str)
-        tz = dt.timezone(dt.timedelta(minutes=self.tz_offset_minutes))
-
-        # Use authentic platform-specific package names so cross-platform unification shines!
-        apps = [
-            ("com.beatgames.beatsaber", "com.beatgames.beatsaber", "Beat Saber", "standalone", ["quest", "pico"], ""),
-            ("com.VirtualDesktop.Android", "com.VirtualDesktop.Android", "Virtual Desktop", "streaming", ["quest", "pico"], "Virtual Desktop"),
-            ("com.picovr.picostreamassistant", "com.picovr.picostreamassistant", "PICO 互联", "streaming", ["pico"], "PICO 互联"),
-            ("com.valvesoftware.steamlinkvr", "com.valvesoftware.steamlinkvr", "Steam Link", "streaming", ["quest"], "Steam Link"),
-            ("com.vrchat.oculus.quest", "com.vrchat.pico", "VRChat", "standalone", ["quest", "pico"], ""),
-            ("com.oculus.xrstreamingclient", "com.oculus.xrstreamingclient", "Meta Quest Air Link", "streaming", ["quest"], "Air Link"),
-            ("quest.eleven.forfunlabs", "com.forfunlabs.eleven", "Eleven Table Tennis", "standalone", ["quest", "pico"], ""),
-            ("com.Sanzaru.Wrath2", "com.Sanzaru.Wrath2", "Asgard's Wrath 2", "standalone", ["quest"], ""),
-        ]
-
-        quest_sessions: list[dict[str, Any]] = []
-        pico_sessions: list[dict[str, Any]] = []
-
-        for offset in range(days - 1, -1, -1):
-            day = today - dt.timedelta(days=offset)
-            is_weekend = day.weekday() >= 5
-            chance = 1.0 if offset < 7 else (0.82 if is_weekend else 0.52)
-            if rng.random() > chance:
-                continue
-
-            count = 3 if offset == 0 else rng.randint(1, 3 if is_weekend else 2)
-            hour = rng.randint(14, 17) if is_weekend else rng.randint(19, 21)
-            minute = rng.randint(0, 45)
-
-            for k in range(count):
-                q_pkg, p_pkg, name, cat, plats, stream_client = (
-                    apps[k] if offset == 0 else rng.choice(apps)
-                )
-                plat = plats[0] if len(plats) == 1 else ("quest" if rng.random() < 0.62 else "pico")
-                pkg = q_pkg if plat == "quest" else p_pkg
-                dur_min = [46, 38, 22][k] if offset == 0 else rng.randint(15, 78 if cat == "streaming" else 56)
-                start_dt = dt.datetime(day.year, day.month, day.day, hour % 24, minute % 60, tzinfo=tz)
-                start_ms = int(start_dt.timestamp() * 1000)
-                dur_ms = dur_min * 60 * 1000
-                end_ms = start_ms + dur_ms
-
-                dev_id = "demo-quest-3" if plat == "quest" else "demo-pico-4u"
-                dev_name = "Meta Quest 3" if plat == "quest" else "PICO 4 Ultra"
-                item = {
-                    "sessionId": f"demo:{dev_id}:{pkg}:{start_ms}",
-                    "deviceId": dev_id,
-                    "deviceName": dev_name,
-                    "platform": plat,
-                    "packageName": pkg,
-                    "appName": name,
-                    "category": cat,
-                    "startTimeMs": start_ms,
-                    "endTimeMs": end_ms,
-                    "durationMs": dur_ms,
-                    "localDate": day.isoformat(),
-                    "streamingClient": stream_client,
-                }
-                if plat == "quest":
-                    quest_sessions.append(item)
-                else:
-                    pico_sessions.append(item)
-
-                total_min = hour * 60 + minute + dur_min + 12
-                hour = (total_min // 60) % 24
-                minute = total_min % 60
-
-        demo_baselines = [
-            {
-                "baselineId": "demo:steam:438100",
-                "platform": "pcvr",
-                "packageName": "steam:438100",
-                "appName": "VRChat",
-                "category": "streaming",
-                "durationMs": 86 * 3600 * 1000,
-                "source": "steam_import",
-                "note": "SteamVR 历史累计时长（与 Quest/PICO 自动合并）",
-            },
-            {
-                "baselineId": "demo:steam:546560",
-                "platform": "pcvr",
-                "packageName": "steam:546560",
-                "appName": "Half-Life: Alyx",
-                "category": "streaming",
-                "durationMs": 42 * 3600 * 1000,
-                "source": "steam_import",
-                "note": "SteamVR 历史累计时长",
-            },
-            {
-                "baselineId": "demo:pico:com.beatgames.beatsaber",
-                "platform": "pico",
-                "packageName": "com.beatgames.beatsaber",
-                "appName": "Beat Saber",
-                "category": "standalone",
-                "durationMs": 128 * 3600 * 1000,
-                "source": "headset_usage_stats",
-                "note": "PICO 历史存量基线",
-            },
-        ]
-
-        r1 = self.push_sync(
-            {
-                "device": {
-                    "deviceId": "demo-quest-3",
-                    "deviceName": "Meta Quest 3",
-                    "platform": "quest",
-                    "appVersion": APP_VERSION,
-                },
-                "sessions": quest_sessions,
-                "baselines": demo_baselines,
-            },
-            user_id=user_id,
-        )
-        r2 = self.push_sync(
-            {
-                "device": {
-                    "deviceId": "demo-pico-4u",
-                    "deviceName": "PICO 4 Ultra",
-                    "platform": "pico",
-                    "appVersion": APP_VERSION,
-                },
-                "sessions": pico_sessions,
-            },
-            user_id=user_id,
-        )
-        return {
-            "seeded": r1["accepted"] + r2["accepted"],
-            "seededBaselines": r1["acceptedBaselines"],
-            "serverTimeMs": r2["serverTimeMs"],
-        }
-
-    def clear_demo_data(self, user_id: str = LEGACY_USER_ID) -> dict[str, Any]:
-        with self._lock, self._connect() as conn:
-            cur = conn.execute(
-                "DELETE FROM play_sessions WHERE user_id = ? AND session_id LIKE 'demo:%'",
-                (user_id,),
-            )
-            bcur = conn.execute(
-                "DELETE FROM legacy_baselines WHERE user_id = ? AND baseline_id LIKE 'demo:%'",
-                (user_id,),
-            )
-            conn.execute(
-                "DELETE FROM devices WHERE user_id = ? AND device_id LIKE 'demo-%'",
-                (user_id,),
-            )
-            return {"removed": cur.rowcount, "removedBaselines": bcur.rowcount}
-
     @staticmethod
     def _row_to_session(r: sqlite3.Row) -> dict[str, Any]:
         return {
@@ -2496,10 +2347,6 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
                 st = self.server.pcvr_watcher.status()
                 st["available"] = True
                 self._send_json(HTTPStatus.OK, st)
-            elif path == "/api/v1/demo/seed":
-                days = int(body.get("days") or 182)
-                result = self.server.store.seed_demo_data(days=days, user_id=uid)
-                self._send_json(HTTPStatus.OK, result)
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
         except (ValueError, json.JSONDecodeError) as exc:
@@ -2518,9 +2365,7 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
             return
         uid = user["userId"]
 
-        if path == "/api/v1/demo/clear":
-            self._send_json(HTTPStatus.OK, self.server.store.clear_demo_data(user_id=uid))
-        elif path == "/api/v1/games/aliases":
+        if path == "/api/v1/games/aliases":
             pkg = (qs.get("package") or [""])[0]
             removed = self.server.store.delete_alias(uid, pkg)
             self._send_json(HTTPStatus.OK, {"removed": removed, "aliases": self.server.store.list_aliases(uid)})
@@ -2532,15 +2377,8 @@ def main() -> None:
     host = os.environ.get("VRTIME_HOST", "0.0.0.0")
     port = int(os.environ.get("VRTIME_PORT", "8787"))
     db_path = os.environ.get("VRTIME_DB_PATH", str(BASE_DIR / "data" / "vrtime.db"))
-    sync_token = os.environ.get("VRTIME_SYNC_TOKEN", "vrtime-demo-key")
+    sync_token = os.environ.get("VRTIME_SYNC_TOKEN", "").strip()
     tz_offset = parse_tz_offset_minutes(os.environ.get("VRTIME_TZ_OFFSET_MINUTES", "480"))
-
-    if sync_token == "vrtime-demo-key":
-        print(
-            "[WARN] Legacy demo token 'vrtime-demo-key' is active alongside multi-user accounts. "
-            "Set VRTIME_SYNC_TOKEN='' or a strong secret in production!",
-            file=sys.stderr,
-        )
 
     store = VRTimeStore(db_path=db_path, tz_offset_minutes=tz_offset)
     enable_emu = os.environ.get("VRTIME_ENABLE_EMULATOR", "0") == "1"

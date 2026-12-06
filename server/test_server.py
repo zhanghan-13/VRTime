@@ -324,26 +324,41 @@ class VRTimeServerTest(unittest.TestCase):
         self.assertEqual(len(apps_res3["apps"]), 3)  # VRChat + My Indie VR + Indie Pico Ed
 
     def test_legacy_sync_and_v11_migration(self) -> None:
-        # Verify legacy VRTIME_SYNC_TOKEN still works for demo & CLI
-        status, seeded = self._req("/api/v1/demo/seed", method="POST", body={"days": 30})
-        self.assertEqual(status, 200)
-        self.assertGreater(seeded["seeded"], 10)
-        self.assertEqual(seeded["seededBaselines"], 3)
+        # Verify demo endpoints are permanently removed (404)
+        st_seed, _ = self._req("/api/v1/demo/seed", method="POST", body={"days": 30})
+        self.assertEqual(st_seed, 404)
+        st_clr, _ = self._req("/api/v1/demo/clear", method="DELETE")
+        self.assertEqual(st_clr, 404)
 
-        # Check VRChat in demo is unified across Quest + PICO + PCVR!
+        # Verify explicit VRTIME_SYNC_TOKEN still works for headless CLI sync & export
+        status, pushed = self._req(
+            "/api/v1/sync/push",
+            method="POST",
+            body={
+                "device": {"deviceId": "cli-pc", "deviceName": "PCVR (SteamVR)", "platform": "pcvr"},
+                "baselines": [{
+                    "baselineId": "cli:steam:438100",
+                    "platform": "pcvr",
+                    "packageName": "steam:438100",
+                    "appName": "VRChat",
+                    "category": "streaming",
+                    "durationMs": 7_200_000,
+                    "source": "steam_import",
+                }],
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(pushed["acceptedBaselines"], 1)
+
         st_apps, apps_res = self._req("/api/v1/stats/apps")
         self.assertEqual(st_apps, 200)
         vrchat = next(a for a in apps_res["apps"] if a["canonicalId"] == "game:vrchat")
-        self.assertGreater(vrchat["pcvrMs"], 0)
+        self.assertEqual(vrchat["pcvrMs"], 7_200_000)
 
         st_exp, exp = self._req("/api/v1/export?format=json")
         self.assertEqual(st_exp, 200)
         self.assertEqual(exp["app"], "VRTime")
         self.assertEqual(exp["schemaVersion"], 2)
-
-        st_clr, cleared = self._req("/api/v1/demo/clear", method="DELETE")
-        self.assertEqual(st_clr, 200)
-        self.assertGreater(cleared["removed"], 10)
 
         # Verify automatic migration from a v1.1 SQLite schema (without user_id)
         legacy_db = Path(self.tmpdir.name) / "v11.db"

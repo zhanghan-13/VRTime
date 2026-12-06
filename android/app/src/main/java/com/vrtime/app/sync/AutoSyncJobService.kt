@@ -77,7 +77,7 @@ class AutoSyncJobService : JobService() {
         val ctx = applicationContext
         val settingsStore = SettingsStore(ctx)
         var cfg = settingsStore.load()
-        if (!cfg.autoSyncEnabled || !cfg.isAccountLoggedIn || cfg.demoMode) return
+        if (!cfg.autoSyncEnabled || !cfg.isAccountLoggedIn) return
 
         val db = VRPulseDatabase.getInstance(ctx)
         val dao = db.sessionDao()
@@ -110,15 +110,11 @@ class AutoSyncJobService : JobService() {
             }
         )
         result.onSuccess { bundle ->
-            val pushedSessionIds = unsyncedSessions
-                .filterNot { it.sessionId.startsWith("demo:") }
-                .map { it.sessionId }
+            val pushedSessionIds = unsyncedSessions.map { it.sessionId }
             if (pushedSessionIds.isNotEmpty()) {
                 dao.markSynced(pushedSessionIds)
             }
-            val pushedBaselineIds = unsyncedBaselines
-                .filterNot { it.baselineId.startsWith("demo:") }
-                .map { it.baselineId }
+            val pushedBaselineIds = unsyncedBaselines.map { it.baselineId }
             if (pushedBaselineIds.isNotEmpty()) {
                 baselineDao.markSynced(pushedBaselineIds)
             }

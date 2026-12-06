@@ -202,18 +202,14 @@ private fun LeftNavRail(
                                     .size(6.dp)
                                     .clip(CircleShape)
                                     .background(
-                                        if (state.hasUsagePermission || state.config.demoMode) VRColors.Emerald
+                                        if (state.hasUsagePermission) VRColors.Emerald
                                         else VRColors.WarningAmber
                                     )
                             )
                             Text(
-                                text = when {
-                                    state.config.demoMode -> "演示中"
-                                    state.hasUsagePermission -> "采集中"
-                                    else -> "待授权"
-                                },
+                                text = if (state.hasUsagePermission) "采集中" else "待授权",
                                 fontSize = 11.sp,
-                                color = if (state.hasUsagePermission || state.config.demoMode) VRColors.Emerald else VRColors.WarningAmber
+                                color = if (state.hasUsagePermission) VRColors.Emerald else VRColors.WarningAmber
                             )
                         }
                     }
@@ -342,7 +338,7 @@ private fun MainWorkspace(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (isWide && state.hasUsagePermission && !state.config.demoMode) {
+                    if (isWide && state.hasUsagePermission) {
                         Box(
                             modifier = Modifier
                                 .heightIn(min = 38.dp)
@@ -430,7 +426,6 @@ private fun MainWorkspace(
                 onOpenUsageSettings = viewModel::openUsageAccessSettings,
                 onCollectNow = { viewModel.collectUsageNow(silent = false) },
                 onScanHeadsetHistory = viewModel::scanHeadsetHistoryNow,
-                onToggleDemoMode = viewModel::toggleDemoMode,
                 onLogin = viewModel::loginWithPassword,
                 onRegister = viewModel::registerAccount,
                 onLogout = viewModel::logoutAccount,

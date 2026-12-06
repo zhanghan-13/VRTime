@@ -119,9 +119,6 @@ class CloudSyncClient {
             require(config.syncToken.isNotBlank()) { "请先绑定账号后再进行云端同步" }
             val start = System.currentTimeMillis()
 
-            val realSessions = unsyncedSessions.filterNot { it.sessionId.startsWith("demo:") }
-            val realBaselines = unsyncedBaselines.filterNot { it.baselineId.startsWith("demo:") }
-
             val pushPayload = JSONObject().apply {
                 put("device", JSONObject().apply {
                     put("deviceId", config.deviceId)
@@ -130,7 +127,7 @@ class CloudSyncClient {
                     put("appVersion", BuildConfig.VERSION_NAME)
                 })
                 put("sessions", JSONArray().apply {
-                    for (s in realSessions) {
+                    for (s in unsyncedSessions) {
                         put(JSONObject().apply {
                             put("sessionId", s.sessionId)
                             put("deviceId", s.deviceId)
@@ -148,7 +145,7 @@ class CloudSyncClient {
                     }
                 })
                 put("baselines", JSONArray().apply {
-                    for (b in realBaselines) {
+                    for (b in unsyncedBaselines) {
                         put(JSONObject().apply {
                             put("baselineId", b.baselineId)
                             put("platform", b.platform.apiValue)
