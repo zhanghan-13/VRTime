@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.3.3"
 DISCOVERY_MAGIC = b"VRTIME_DISCOVER_V1"
 DEFAULT_DISCOVERY_PORT = 8788
 BASE_DIR = Path(__file__).resolve().parent
@@ -1378,6 +1378,7 @@ class VRTimeStore:
     ) -> dict[str, Any]:
         where_sql, params = self._build_filter_sql(user_id, platform, category)
         with self._lock, self._connect() as conn:
+            custom_aliases = self._get_alias_map(conn, user_id)
             rows = conn.execute(
                 f"""
                 SELECT * FROM play_sessions
@@ -1389,12 +1390,88 @@ class VRTimeStore:
         sessions = self._effective_sessions_for_totals([self._row_to_session(r) for r in rows])
         total_ms = sum(s["durationMs"] for s in sessions)
         streaming_ms = sum(s["durationMs"] for s in sessions if s["category"] == "streaming")
+
+        # Group the day's sessions by canonical game/app and rank by total duration descending
+        title_to_cid: dict[str, str] = {}
+        grouped: dict[str, dict[str, Any]] = {}
+        for s in sessions:
+            pkg = s["packageName"]
+            cid, cname, _ = resolve_canonical_game(pkg, s["appName"], custom_aliases)
+            norm = normalize_title_key(cname)
+            if cid.startswith("pkg:") and len(norm) >= 3 and norm in title_to_cid:
+                cid = title_to_cid[norm]
+                cname = grouped[cid]["appName"]
+            elif len(norm) >= 3 and norm not in title_to_cid:
+                title_to_cid[norm] = cid
+
+            bucket = grouped.get(cid)
+            if bucket is None:
+                bucket = {
+                    "canonicalId": cid,
+                    "appName": cname,
+                    "totalMs": 0,
+                    "streamingMs": 0,
+                    "questMs": 0,
+                    "picoMs": 0,
+                    "pcvrMs": 0,
+                    "androidMs": 0,
+                    "sessions": [],
+                }
+                grouped[cid] = bucket
+            dur = int(s["durationMs"])
+            bucket["totalMs"] += dur
+            if s["category"] == "streaming":
+                bucket["streamingMs"] += dur
+            plat = s["platform"]
+            if plat == "quest":
+                bucket["questMs"] += dur
+            elif plat == "pico":
+                bucket["picoMs"] += dur
+            elif plat == "pcvr":
+                bucket["pcvrMs"] += dur
+            else:
+                bucket["androidMs"] += dur
+            bucket["sessions"].append(s)
+
+        apps: list[dict[str, Any]] = []
+        for bucket in grouped.values():
+            s_list = sorted(bucket["sessions"], key=lambda x: x["startTimeMs"])
+            dominant = max(s_list, key=lambda x: x["durationMs"])
+            plat_count = sum(
+                1 for k in ("questMs", "picoMs", "pcvrMs", "androidMs") if bucket[k] > 0
+            )
+            cat = (
+                "streaming"
+                if bucket["streamingMs"] > 0 and bucket["streamingMs"] >= bucket["totalMs"]
+                else "standalone"
+            )
+            apps.append(
+                {
+                    "canonicalId": bucket["canonicalId"],
+                    "appName": bucket["appName"],
+                    "category": cat,
+                    "totalMs": bucket["totalMs"],
+                    "streamingMs": bucket["streamingMs"],
+                    "questMs": bucket["questMs"],
+                    "picoMs": bucket["picoMs"],
+                    "pcvrMs": bucket["pcvrMs"],
+                    "androidMs": bucket["androidMs"],
+                    "platformCount": plat_count,
+                    "primaryPlatform": dominant["platform"],
+                    "primaryDeviceName": dominant.get("deviceName") or dominant["platform"],
+                    "sessionCount": len(s_list),
+                    "sessions": s_list,
+                }
+            )
+        apps.sort(key=lambda x: x["totalMs"], reverse=True)
+
         return {
             "date": date_str,
             "totalMs": total_ms,
             "standaloneMs": total_ms - streaming_ms,
             "streamingMs": streaming_ms,
             "sessions": sessions,
+            "apps": apps,
         }
 
     def get_apps(

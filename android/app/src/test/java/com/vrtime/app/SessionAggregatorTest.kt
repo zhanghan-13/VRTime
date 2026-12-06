@@ -572,4 +572,97 @@ class SessionAggregatorTest {
         )
         assertEquals(listOf("Half-Life: Alyx", "Arizona Sunshine 2"), apps.map { it.appName })
     }
+
+    @Test
+    fun groupsAndRanksDailySessionsByCanonicalApp() {
+        val dayStart = LocalDate.of(2026, 12, 6).atTime(16, 0, 0).atZone(shanghai).toInstant().toEpochMilli()
+        val sessions = listOf(
+            // Red Matter 2: 10m
+            PlaySession(
+                sessionId = "pcvr:rm2:1",
+                deviceId = "pc",
+                deviceName = "PCVR (SteamVR)",
+                platform = DevicePlatform.PCVR,
+                packageName = "steam:2081470",
+                appName = "Red Matter 2",
+                category = AppCategory.STREAMING,
+                startTimeMs = dayStart + 19 * 60_000L,
+                endTimeMs = dayStart + 29 * 60_000L,
+                durationMs = 10 * 60_000L,
+                localDate = "2026-12-06"
+            ),
+            // Arizona Sunshine 2: afternoon 2h + evening 55m (split across two sessions!)
+            PlaySession(
+                sessionId = "pcvr:as2:2",
+                deviceId = "pc",
+                deviceName = "PCVR (SteamVR)",
+                platform = DevicePlatform.PCVR,
+                packageName = "steam:1540210",
+                appName = "Arizona Sunshine® VR 2",
+                category = AppCategory.STREAMING,
+                startTimeMs = dayStart + 250 * 60_000L,
+                endTimeMs = dayStart + 305 * 60_000L,
+                durationMs = 55 * 60_000L,
+                localDate = "2026-12-06"
+            ),
+            PlaySession(
+                sessionId = "pcvr:as2:1",
+                deviceId = "pc",
+                deviceName = "PCVR (SteamVR)",
+                platform = DevicePlatform.PCVR,
+                packageName = "steam:1540210",
+                appName = "Arizona Sunshine® VR 2",
+                category = AppCategory.STREAMING,
+                startTimeMs = dayStart + 29 * 60_000L,
+                endTimeMs = dayStart + 149 * 60_000L,
+                durationMs = 120 * 60_000L,
+                localDate = "2026-12-06"
+            ),
+            // VRChat played on BOTH Quest (20m) and PCVR (25m) -> unified 45m, rank #2!
+            PlaySession(
+                sessionId = "q3:vrchat:1",
+                deviceId = "q3",
+                deviceName = "Meta Quest 3",
+                platform = DevicePlatform.QUEST,
+                packageName = "com.vrchat.oculus.quest",
+                appName = "VRChat",
+                category = AppCategory.STANDALONE,
+                startTimeMs = dayStart + 320 * 60_000L,
+                endTimeMs = dayStart + 340 * 60_000L,
+                durationMs = 20 * 60_000L,
+                localDate = "2026-12-06"
+            ),
+            PlaySession(
+                sessionId = "pcvr:vrchat:1",
+                deviceId = "pc",
+                deviceName = "PCVR (SteamVR)",
+                platform = DevicePlatform.PCVR,
+                packageName = "steam:438100",
+                appName = "VRChat",
+                category = AppCategory.STREAMING,
+                startTimeMs = dayStart + 350 * 60_000L,
+                endTimeMs = dayStart + 375 * 60_000L,
+                durationMs = 25 * 60_000L,
+                localDate = "2026-12-06"
+            )
+        )
+
+        val groups = SessionAggregator.groupDaySessions(sessions)
+        assertEquals(3, groups.size)
+        // Ranked descending by totalMs: Arizona Sunshine 2 (175m) -> VRChat (45m) -> Red Matter 2 (10m)
+        assertEquals(listOf("Arizona Sunshine 2", "VRChat", "Red Matter 2"), groups.map { it.appName })
+        assertEquals("game:arizona_sunshine_2", groups[0].canonicalId)
+        assertEquals(175 * 60_000L, groups[0].totalMs)
+        assertEquals(2, groups[0].sessions.size)
+        // Inner sessions must be ordered chronologically (startTimeMs ASC)
+        assertTrue(groups[0].sessions[0].startTimeMs < groups[0].sessions[1].startTimeMs)
+        assertEquals(120 * 60_000L, groups[0].sessions[0].durationMs)
+        assertEquals(55 * 60_000L, groups[0].sessions[1].durationMs)
+
+        // VRChat merged cross-platform
+        assertEquals(45 * 60_000L, groups[1].totalMs)
+        assertEquals(2, groups[1].platformCount)
+        assertEquals(20 * 60_000L, groups[1].questMs)
+        assertEquals(25 * 60_000L, groups[1].pcvrMs)
+    }
 }

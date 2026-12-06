@@ -2,6 +2,7 @@ package com.vrtime.app.tracking
 
 import com.vrtime.app.model.AppCategory
 import com.vrtime.app.model.AppStat
+import com.vrtime.app.model.DailyAppGroup
 import com.vrtime.app.model.DevicePlatform
 import com.vrtime.app.model.FilterMode
 import com.vrtime.app.model.GameAlias
@@ -780,6 +781,84 @@ object SessionAggregator {
                 recentSessions = sList.take(12),
                 baselines = bList,
                 isCustomMerged = cid in customMergedIds
+            )
+        }.sortedByDescending { it.totalMs }
+    }
+
+    /**
+     * Groups a single day's sessions by canonical game/app (matching [computeAppStats]) and
+     * ranks them by that day's total duration descending, while keeping each group's individual
+     * time-range sessions ordered chronologically (`startTimeMs ASC`) for inline expansion.
+     */
+    fun groupDaySessions(
+        sessions: List<PlaySession>,
+        customAliases: Map<String, GameAlias> = emptyMap()
+    ): List<DailyAppGroup> {
+        if (sessions.isEmpty()) return emptyList()
+        val effective = effectiveSessionsForTotals(sessions)
+        val titleToCanonical = mutableMapOf<String, Pair<String, String>>()
+        val byCanonical = linkedMapOf<String, MutableList<PlaySession>>()
+        val names = mutableMapOf<String, String>()
+
+        for (s in effective) {
+            val resolved = GameCatalog.resolve(s.packageName, s.appName, customAliases)
+            val norm = GameCatalog.normalizeTitleKey(resolved.displayName)
+            val cid: String
+            val displayName: String
+            if (resolved.canonicalId.startsWith("pkg:") && norm.length >= 3 && titleToCanonical.containsKey(norm)) {
+                val existing = titleToCanonical.getValue(norm)
+                cid = existing.first
+                displayName = existing.second
+            } else {
+                cid = resolved.canonicalId
+                displayName = resolved.displayName
+                if (norm.length >= 3 && !titleToCanonical.containsKey(norm)) {
+                    titleToCanonical[norm] = cid to displayName
+                }
+            }
+            names.putIfAbsent(cid, displayName)
+            byCanonical.getOrPut(cid) { mutableListOf() }.add(s)
+        }
+
+        return byCanonical.map { (cid, list) ->
+            val sortedSessions = list.sortedBy { it.startTimeMs }
+            val totalMs = sortedSessions.sumOf { it.durationMs }
+            val streamingMs = sortedSessions
+                .filter { it.category == AppCategory.STREAMING }
+                .sumOf { it.durationMs }
+            val questMs = sortedSessions
+                .filter { it.platform == DevicePlatform.QUEST }
+                .sumOf { it.durationMs }
+            val picoMs = sortedSessions
+                .filter { it.platform == DevicePlatform.PICO }
+                .sumOf { it.durationMs }
+            val pcvrMs = sortedSessions
+                .filter { it.platform == DevicePlatform.PCVR }
+                .sumOf { it.durationMs }
+            val androidMs = sortedSessions
+                .filter { it.platform == DevicePlatform.ANDROID }
+                .sumOf { it.durationMs }
+            val platformCount = listOf(questMs, picoMs, pcvrMs, androidMs).count { it > 0L }
+            val category = if (streamingMs > 0L && streamingMs >= totalMs) {
+                AppCategory.STREAMING
+            } else {
+                AppCategory.STANDALONE
+            }
+            val dominant = sortedSessions.maxByOrNull { it.durationMs } ?: sortedSessions.first()
+            DailyAppGroup(
+                canonicalId = cid,
+                appName = names[cid] ?: dominant.appName,
+                category = category,
+                totalMs = totalMs,
+                streamingMs = streamingMs,
+                questMs = questMs,
+                picoMs = picoMs,
+                pcvrMs = pcvrMs,
+                androidMs = androidMs,
+                platformCount = platformCount,
+                primaryPlatform = dominant.platform,
+                primaryDeviceName = dominant.deviceName,
+                sessions = sortedSessions
             )
         }.sortedByDescending { it.totalMs }
     }

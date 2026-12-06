@@ -16,6 +16,7 @@ import com.vrtime.app.model.AccountProfile
 import com.vrtime.app.model.AppCategory
 import com.vrtime.app.model.AppSortMode
 import com.vrtime.app.model.AppStat
+import com.vrtime.app.model.DailyAppGroup
 import com.vrtime.app.model.DevicePlatform
 import com.vrtime.app.model.FilterMode
 import com.vrtime.app.model.GameAlias
@@ -66,6 +67,7 @@ data class VRPulseUiState(
     val summary: OverviewSummary = OverviewSummary(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
     val heatmap: Map<String, HeatmapDay> = emptyMap(),
     val selectedDaySessions: List<PlaySession> = emptyList(),
+    val selectedDayApps: List<DailyAppGroup> = emptyList(),
     val allApps: List<AppStat> = emptyList(),
     val isAuthenticating: Boolean = false,
     val isSyncing: Boolean = false,
@@ -231,6 +233,10 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                 val daySessions = SessionAggregator.effectiveSessionsForTotals(
                     filteredSessions.filter { it.localDate == selDate }
                 ).sortedBy { it.startTimeMs }
+                val dayApps = SessionAggregator.groupDaySessions(
+                    sessions = daySessions,
+                    customAliases = cfg.customGameAliases
+                )
                 val apps = SessionAggregator.computeAppStats(
                     sessions = SessionAggregator.effectiveSessionsForTotals(filteredSessions),
                     baselines = filteredBaselines,
@@ -247,6 +253,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                     summary = summary,
                     heatmap = heatmap,
                     selectedDaySessions = daySessions,
+                    selectedDayApps = dayApps,
                     allApps = apps,
                     selectedAppId = _uiState.value.selectedAppId
                         ?.takeIf { id -> apps.any { it.canonicalId == id } }

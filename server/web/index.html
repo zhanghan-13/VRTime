@@ -116,6 +116,63 @@
       padding: 10px 12px; background: var(--panel-alt); border: 1px solid #1e2736;
       border-radius: 9px; margin-top: 8px;
     }
+    .day-group-card {
+      margin-top: 8px; border-radius: 10px; background: var(--panel-alt);
+      border: 1px solid #1e2736; overflow: hidden;
+      transition: border-color 140ms ease, background 140ms ease;
+    }
+    .day-group-card:hover { border-color: #2f3d54; }
+    .day-group-card.open { background: #151c29; border-color: #2c3a50; }
+    .day-group-head {
+      padding: 10px 12px; cursor: pointer; user-select: none;
+    }
+    .day-group-top {
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    }
+    .day-group-left {
+      display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1;
+    }
+    .rank-badge {
+      width: 22px; height: 22px; border-radius: 6px; flex-shrink: 0;
+      display: grid; place-items: center; font-size: 11px; font-weight: 600;
+      background: #1a212e; color: var(--text-2);
+    }
+    .rank-badge.top { background: #16291d; color: var(--accent); }
+    .day-group-right {
+      display: flex; align-items: center; gap: 6px; flex-shrink: 0;
+    }
+    .chevron-svg {
+      color: var(--text-2); transition: transform 160ms ease; flex-shrink: 0;
+    }
+    .day-group-card.open .chevron-svg { transform: rotate(180deg); color: var(--text); }
+    .day-group-bar {
+      height: 4px; border-radius: 99px; background: #1d2534; overflow: hidden;
+      display: flex; margin-top: 8px;
+    }
+    .day-group-details {
+      display: none; border-top: 1px solid var(--border);
+      background: rgba(9, 12, 18, 0.55); padding: 10px 12px;
+    }
+    .day-group-card.open .day-group-details { display: block; }
+    .day-detail-head {
+      display: flex; justify-content: space-between; align-items: center;
+      font-size: 11px; color: var(--text-2); margin-bottom: 7px;
+    }
+    .day-seg-row {
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      padding: 7px 10px; background: var(--panel-alt); border-radius: 7px;
+      margin-top: 6px; font-size: 12px;
+    }
+    .day-seg-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .day-seg-bar { width: 3px; height: 14px; border-radius: 99px; flex-shrink: 0; }
+    .day-detail-footer {
+      display: flex; justify-content: flex-end; margin-top: 8px;
+    }
+    .day-detail-link {
+      font-size: 11.5px; color: var(--quest); cursor: pointer;
+      background: transparent; border: none; padding: 3px 6px; border-radius: 6px;
+    }
+    .day-detail-link:hover { background: #162236; }
     .tag {
       display: inline-block; font-size: 10.5px; padding: 1px 6px; border-radius: 4px;
       margin-left: 5px; vertical-align: middle; font-weight: 500;
@@ -292,7 +349,7 @@
     <div class="split">
       <div class="box">
         <div class="section-head">
-          <h2 id="day-heading">当日游玩明细</h2>
+          <h2 id="day-heading">当日游玩记录</h2>
           <span class="muted num" id="day-meta"></span>
         </div>
         <div id="day-list"><div class="empty">加载中...</div></div>
@@ -540,37 +597,158 @@
       }
     }
 
+    let dayGroupsCache = [];
+
+    function groupDaySessionsFallback(sessions) {
+      const pkgToApp = new Map();
+      for (const a of allAppsCache) {
+        for (const p of (a.packages || [a.packageName])) {
+          if (p) pkgToApp.set(String(p).toLowerCase(), a);
+        }
+      }
+      const map = new Map();
+      for (const s of sessions) {
+        const matched = pkgToApp.get(String(s.packageName || "").toLowerCase());
+        const cid = matched ? matched.canonicalId : `pkg:${String(s.packageName || s.appName).toLowerCase()}`;
+        const cname = matched ? matched.appName : s.appName;
+        if (!map.has(cid)) {
+          map.set(cid, {
+            canonicalId: cid, appName: cname, totalMs: 0, streamingMs: 0,
+            questMs: 0, picoMs: 0, pcvrMs: 0, androidMs: 0, sessions: []
+          });
+        }
+        const b = map.get(cid);
+        const dur = Number(s.durationMs) || 0;
+        b.totalMs += dur;
+        if (s.category === "streaming") b.streamingMs += dur;
+        if (s.platform === "quest") b.questMs += dur;
+        else if (s.platform === "pico") b.picoMs += dur;
+        else if (s.platform === "pcvr") b.pcvrMs += dur;
+        else b.androidMs += dur;
+        b.sessions.push(s);
+      }
+      return Array.from(map.values()).map(b => {
+        b.sessions.sort((x, y) => x.startTimeMs - y.startTimeMs);
+        const dom = b.sessions.reduce((a, c) => (c.durationMs > a.durationMs ? c : a), b.sessions[0]);
+        const platCount = [b.questMs, b.picoMs, b.pcvrMs, b.androidMs].filter(v => v > 0).length;
+        return {
+          ...b,
+          category: (b.streamingMs > 0 && b.streamingMs >= b.totalMs) ? "streaming" : "standalone",
+          platformCount: platCount,
+          primaryPlatform: dom.platform,
+          primaryDeviceName: dom.deviceName || dom.platform,
+          sessionCount: b.sessions.length
+        };
+      }).sort((a, b) => b.totalMs - a.totalMs);
+    }
+
+    function toggleDayGroup(idx) {
+      const card = document.getElementById(`day-group-${idx}`);
+      if (card) card.classList.toggle("open");
+    }
+
+    function openDayGroupHistory(ev, idx) {
+      ev.stopPropagation();
+      const g = dayGroupsCache[idx];
+      if (!g) return;
+      const appIdx = allAppsCache.findIndex(a => a.canonicalId === g.canonicalId);
+      if (appIdx >= 0) openGameModal(appIdx);
+    }
+
     async function loadDay(dateStr) {
       selectedDate = dateStr;
-      document.getElementById("day-heading").textContent = `${dateStr} 游玩明细`;
+      document.getElementById("day-heading").textContent = `${dateStr} 游玩记录`;
       try {
         const data = await api(`/api/v1/stats/day?date=${encodeURIComponent(dateStr)}&${queryParams()}`);
+        const groups = Array.isArray(data.apps) && data.apps.length
+          ? data.apps
+          : groupDaySessionsFallback(data.sessions || []);
+        dayGroupsCache = groups;
         document.getElementById("day-meta").textContent =
-          data.totalMs > 0 ? `共 ${fmtMs(data.totalMs)} · 串流 ${fmtMs(data.streamingMs)}` : "无记录";
+          data.totalMs > 0
+            ? `共 ${fmtMs(data.totalMs)} · ${groups.length} 款应用 · 串流 ${fmtMs(data.streamingMs)} · 点击展开明细`
+            : "无记录";
         const box = document.getElementById("day-list");
-        if (!data.sessions.length) {
+        if (!groups.length) {
           box.innerHTML = `<div class="empty">当天暂无游玩会话</div>`;
           return;
         }
-        box.innerHTML = data.sessions.map(s => {
-          const st = new Date(s.startTimeMs);
-          const ed = new Date(s.endTimeMs);
-          const pad = n => String(n).padStart(2, "0");
-          const range = `${pad(st.getHours())}:${pad(st.getMinutes())} – ${pad(ed.getHours())}:${pad(ed.getMinutes())}`;
-          const devCls = s.platform === "quest" ? "tag-quest" : (s.platform === "pcvr" ? "tag-pcvr" : "tag-pico");
-          return `
-            <div class="session-row">
-              <div>
-                <div style="font-weight:500;">
-                  ${esc(s.appName)}
-                  ${s.category === "streaming" ? `<span class="tag tag-stream">串流</span>` : ""}
+        const maxMs = groups[0].totalMs || 1;
+        const pad = n => String(n).padStart(2, "0");
+        const devTagCls = plat => plat === "quest" ? "tag-quest" : (plat === "pcvr" ? "tag-pcvr" : "tag-pico");
+        const platColor = plat => plat === "quest" ? "var(--quest)" : (plat === "pcvr" ? "var(--stream)" : (plat === "pico" ? "var(--pico)" : "var(--accent)"));
+
+        box.innerHTML = groups.map((g, idx) => {
+          const total = g.totalMs || 1;
+          const barWidthPct = Math.max(5, Math.round((total / maxMs) * 100));
+          const qPct = Math.round(((g.questMs || 0) / total) * 100);
+          const pPct = Math.round(((g.picoMs || 0) / total) * 100);
+          const pcPct = Math.round(((g.pcvrMs || 0) / total) * 100);
+          const otherPct = Math.max(0, 100 - qPct - pPct - pcPct);
+          const hasHistory = allAppsCache.some(a => a.canonicalId === g.canonicalId);
+
+          const segsHtml = (g.sessions || []).map(s => {
+            const st = new Date(s.startTimeMs);
+            const ed = new Date(s.endTimeMs);
+            const range = `${pad(st.getHours())}:${pad(st.getMinutes())} – ${pad(ed.getHours())}:${pad(ed.getMinutes())}`;
+            return `
+              <div class="day-seg-row">
+                <div class="day-seg-left">
+                  <span class="day-seg-bar" style="background:${platColor(s.platform)}"></span>
+                  <span class="num" style="font-weight:500;">${range}</span>
+                  <span class="tag ${devTagCls(s.platform)}" style="margin-left:0;">${esc(s.deviceName || s.platform)}</span>
                 </div>
-                <div class="muted num" style="margin-top:2px;">
-                  ${range}
-                  <span class="tag ${devCls}">${esc(s.deviceName || s.platform)}</span>
+                <span class="num" style="font-weight:600;color:var(--text-2);">${fmtMs(s.durationMs)}</span>
+              </div>
+            `;
+          }).join("");
+
+          return `
+            <div class="day-group-card" id="day-group-${idx}">
+              <div class="day-group-head" onclick="toggleDayGroup(${idx})">
+                <div class="day-group-top">
+                  <div class="day-group-left">
+                    <span class="rank-badge num ${idx === 0 ? "top" : ""}">${idx + 1}</span>
+                    <div style="min-width:0;flex:1;">
+                      <div style="font-weight:600;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                        ${esc(g.appName)}
+                        ${g.platformCount > 1 ? `<span class="tag tag-multi">跨 ${g.platformCount} 端</span>` : ""}
+                        ${g.category === "streaming" ? `<span class="tag tag-stream">串流</span>` : ""}
+                      </div>
+                      <div class="muted num" style="margin-top:2px;font-size:11.5px;">
+                        <span class="tag ${devTagCls(g.primaryPlatform)}" style="margin-left:0;margin-right:6px;">${esc(g.primaryDeviceName || g.primaryPlatform)}</span>
+                        共 ${(g.sessions || []).length} 次
+                      </div>
+                    </div>
+                  </div>
+                  <div class="day-group-right">
+                    <span class="num" style="font-weight:600;font-size:14px;">${fmtMs(g.totalMs)}</span>
+                    <svg class="chevron-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="6 9 12 15 18 9"></polyline>
+                    </svg>
+                  </div>
+                </div>
+                <div class="day-group-bar">
+                  <div style="width:${barWidthPct}%;display:flex;height:100%;">
+                    ${qPct > 0 ? `<div class="bar-seg" style="width:${qPct}%;background:var(--quest)"></div>` : ""}
+                    ${pPct > 0 ? `<div class="bar-seg" style="width:${pPct}%;background:var(--pico)"></div>` : ""}
+                    ${pcPct > 0 ? `<div class="bar-seg" style="width:${pcPct}%;background:var(--stream)"></div>` : ""}
+                    ${otherPct > 0 ? `<div class="bar-seg" style="width:${otherPct}%;background:#26a641"></div>` : ""}
+                  </div>
                 </div>
               </div>
-              <div class="num" style="font-weight:600;">${fmtMs(s.durationMs)}</div>
+              <div class="day-group-details">
+                <div class="day-detail-head">
+                  <span>当日游玩时段明细</span>
+                  <span class="num">${(g.sessions || []).length} 段 · 合计 ${fmtMs(g.totalMs)}</span>
+                </div>
+                ${segsHtml}
+                ${hasHistory ? `
+                  <div class="day-detail-footer">
+                    <button class="day-detail-link" onclick="openDayGroupHistory(event, ${idx})">查看该游戏历史汇总 →</button>
+                  </div>
+                ` : ""}
+              </div>
             </div>
           `;
         }).join("");
@@ -589,7 +767,7 @@
         setStatus(`已同步 ${data.devices.length} 台设备 · 共 ${allAppsCache.length} 款游戏/应用`);
         document.getElementById("devices-line").textContent = data.devices.length
           ? "已绑定设备：" + data.devices.map(d => d.deviceName).join(" · ")
-          : "尚未绑定头显，点击右侧「绑定头显」输入 6 位配对码即可同步";
+          : "尚未绑定头显，在头显 VRTime 内登录同一账号即可自动同步";
 
         const s = data.summary;
         document.getElementById("s-today").textContent = fmtMs(s.todayMs);

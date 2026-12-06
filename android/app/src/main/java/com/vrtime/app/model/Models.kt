@@ -99,6 +99,22 @@ data class HeatmapDay(
     val sessionCount: Int
 )
 
+data class DailyAppGroup(
+    val canonicalId: String,
+    val appName: String,
+    val category: AppCategory,
+    val totalMs: Long,
+    val streamingMs: Long,
+    val questMs: Long,
+    val picoMs: Long,
+    val pcvrMs: Long,
+    val androidMs: Long,
+    val platformCount: Int,
+    val primaryPlatform: DevicePlatform,
+    val primaryDeviceName: String,
+    val sessions: List<PlaySession>
+)
+
 data class AppStat(
     val canonicalId: String,
     val packageName: String,

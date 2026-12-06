@@ -463,6 +463,69 @@ class VRTimeServerTest(unittest.TestCase):
         self.assertEqual(st_apps, 200)
         self.assertEqual([a["appName"] for a in apps_res["apps"]], ["Half-Life: Alyx", "Arizona Sunshine 2"])
 
+    def test_day_stats_grouped_and_ranked_by_app(self) -> None:
+        _, reg = self._req(
+            "/api/v1/auth/register",
+            method="POST",
+            token=None,
+            body={"username": "daygroup_user", "password": "secret123"},
+        )
+        tok = reg["token"]
+        base = 1796544000000  # 2026-12-06
+        self._req(
+            "/api/v1/sync/push",
+            method="POST",
+            token=tok,
+            body={
+                "device": {"deviceId": "pc-1", "deviceName": "PCVR (SteamVR)", "platform": "pcvr"},
+                "sessions": [
+                    {
+                        "sessionId": "pc:rm2:1",
+                        "packageName": "steam:2081470",
+                        "appName": "Red Matter 2",
+                        "category": "streaming",
+                        "startTimeMs": base + 10 * 60_000,
+                        "endTimeMs": base + 20 * 60_000,
+                        "durationMs": 600_000,
+                        "localDate": "2026-12-06",
+                    },
+                    {
+                        "sessionId": "pc:as2:2",
+                        "packageName": "steam:1540210",
+                        "appName": "Arizona Sunshine® VR 2",
+                        "category": "streaming",
+                        "startTimeMs": base + 240 * 60_000,
+                        "endTimeMs": base + 295 * 60_000,
+                        "durationMs": 3_300_000,
+                        "localDate": "2026-12-06",
+                    },
+                    {
+                        "sessionId": "pc:as2:1",
+                        "packageName": "steam:1540210",
+                        "appName": "Arizona Sunshine® VR 2",
+                        "category": "streaming",
+                        "startTimeMs": base + 30 * 60_000,
+                        "endTimeMs": base + 150 * 60_000,
+                        "durationMs": 7_200_000,
+                        "localDate": "2026-12-06",
+                    },
+                ],
+            },
+        )
+        st, day = self._req("/api/v1/stats/day?date=2026-12-06", token=tok)
+        self.assertEqual(st, 200)
+        self.assertEqual(len(day["apps"]), 2)
+        # Ranked descending: Arizona Sunshine 2 (175m, 2 sessions) before Red Matter 2 (10m, 1 session)
+        self.assertEqual([a["appName"] for a in day["apps"]], ["Arizona Sunshine 2", "Red Matter 2"])
+        self.assertEqual(day["apps"][0]["canonicalId"], "game:arizona_sunshine_2")
+        self.assertEqual(day["apps"][0]["totalMs"], 10_500_000)
+        self.assertEqual(day["apps"][0]["sessionCount"], 2)
+        # Inner sessions sorted chronologically
+        s0, s1 = day["apps"][0]["sessions"]
+        self.assertLess(s0["startTimeMs"], s1["startTimeMs"])
+        self.assertEqual(s0["durationMs"], 7_200_000)
+        self.assertEqual(s1["durationMs"], 3_300_000)
+
     def test_lan_discovery_udp_beacon_and_watcher_api(self) -> None:
         import socket
 
