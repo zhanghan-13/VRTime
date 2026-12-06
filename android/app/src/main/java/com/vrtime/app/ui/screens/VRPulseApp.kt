@@ -222,8 +222,7 @@ private fun LeftNavRail(
                     )
                     Text(
                         text = if (state.config.isAccountLoggedIn) {
-                            val autoTag = if (state.config.autoSyncEnabled) " · 自动同步" else ""
-                            "@${state.config.accountUsername}$autoTag"
+                            "@${state.config.accountUsername} · 自动同步"
                         } else {
                             "未绑定正式账号"
                         },
@@ -430,7 +429,6 @@ private fun MainWorkspace(
                 onRegister = viewModel::registerAccount,
                 onLogout = viewModel::logoutAccount,
                 onSaveDeviceProfile = viewModel::updateDeviceProfile,
-                onToggleAutoSync = viewModel::toggleAutoSync,
                 onSyncNow = { viewModel.syncNow(silent = false) },
                 onExportDownloads = viewModel::exportToDownloads,
                 onExportCustomUri = viewModel::exportToCustomUri,

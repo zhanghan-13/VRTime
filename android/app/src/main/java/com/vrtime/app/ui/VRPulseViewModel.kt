@@ -132,7 +132,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     private fun updateBackgroundSyncSchedule(cfg: SyncConfig) {
         AutoSyncScheduler.updateSchedule(
             context = appContext,
-            enabled = cfg.autoSyncEnabled && cfg.isAccountLoggedIn
+            enabled = cfg.isAccountLoggedIn
         )
     }
 
@@ -141,8 +141,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         liveAutoSyncJob = viewModelScope.launch {
             while (isActive) {
                 delay(60_000L)
-                val cfg = configFlow.value
-                if (cfg.autoSyncEnabled && cfg.isAccountLoggedIn) {
+                if (configFlow.value.isAccountLoggedIn) {
                     maybeAutoSyncInBackground(force = false)
                 }
             }
@@ -159,26 +158,12 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
 
     private fun maybeAutoSyncInBackground(force: Boolean = false) {
         val cfg = configFlow.value
-        if (!cfg.autoSyncEnabled || !cfg.isAccountLoggedIn) return
+        if (!cfg.isAccountLoggedIn) return
         if (_uiState.value.isSyncing) return
         val now = System.currentTimeMillis()
         if (!force && now - lastAutoSyncAtMs < 45_000L) return
         lastAutoSyncAtMs = now
         syncNow(silent = true)
-    }
-
-    fun toggleAutoSync(enabled: Boolean) {
-        val updated = configFlow.value.copy(autoSyncEnabled = enabled)
-        settingsStore.save(updated)
-        configFlow.value = updated
-        updateBackgroundSyncSchedule(updated)
-        showBanner(
-            if (enabled) "已开启无感自动同步（切回头显、串流中和后台每 15 分钟自动收发）"
-            else "已暂停自动同步（仍可随时手动点击同步）"
-        )
-        if (enabled) {
-            maybeAutoSyncInBackground(force = true)
-        }
     }
 
     private fun observeData() {

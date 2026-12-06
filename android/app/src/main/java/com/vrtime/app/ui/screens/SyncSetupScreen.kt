@@ -30,8 +30,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -72,7 +70,6 @@ fun SyncSetupScreen(
     onRegister: (String, String, String, String) -> Unit,
     onLogout: () -> Unit,
     onSaveDeviceProfile: (String, DevicePlatform) -> Unit,
-    onToggleAutoSync: (Boolean) -> Unit,
     onSyncNow: () -> Unit,
     onExportDownloads: (ExportFormat) -> Unit,
     onExportCustomUri: (Uri, ExportFormat) -> Unit,
@@ -182,7 +179,7 @@ fun SyncSetupScreen(
                                         color = VRColors.Emerald
                                     )
                                     Text(
-                                        text = "@${state.config.accountUsername} · Meta Quest / PICO / PCVR 自动跨端合并",
+                                        text = "@${state.config.accountUsername} · 已自动开启跨端同步（Quest / PICO / PCVR）",
                                         fontSize = 11.sp,
                                         color = VRColors.TextSecondary
                                     )
@@ -196,44 +193,6 @@ fun SyncSetupScreen(
                                     Text("退出账号", fontSize = 11.sp, color = VRColors.TextSecondary, maxLines = 1, softWrap = false)
                                 }
                             }
-                        }
-
-                        // Zero-click auto-sync toggle (Wi-Fi LAN auto-discovery + periodic background sync)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(VRColors.SurfaceAlt)
-                                .border(1.dp, VRColors.BorderSubtle, RoundedCornerShape(10.dp))
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(
-                                modifier = Modifier.weight(1f).padding(end = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                Text(
-                                    text = "串流与后台无感自动同步",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = VRColors.TextPrimary
-                                )
-                                Text(
-                                    text = "免插线、免手动点击：Wi-Fi 自动发现电脑服务，串流中、切回应用与后台每 15 分钟自动收发具体 SteamVR 游戏时长",
-                                    fontSize = 11.sp,
-                                    color = VRColors.TextSecondary,
-                                    lineHeight = 16.sp
-                                )
-                            }
-                            Switch(
-                                checked = state.config.autoSyncEnabled,
-                                onCheckedChange = onToggleAutoSync,
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = Color.White,
-                                    checkedTrackColor = VRColors.EmeraldAction
-                                )
-                            )
                         }
                     } else {
                         Text(

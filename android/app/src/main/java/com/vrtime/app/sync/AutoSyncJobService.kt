@@ -77,7 +77,7 @@ class AutoSyncJobService : JobService() {
         val ctx = applicationContext
         val settingsStore = SettingsStore(ctx)
         var cfg = settingsStore.load()
-        if (!cfg.autoSyncEnabled || !cfg.isAccountLoggedIn) return
+        if (!cfg.isAccountLoggedIn) return
 
         val db = VRPulseDatabase.getInstance(ctx)
         val dao = db.sessionDao()

@@ -153,7 +153,6 @@ data class OverviewSummary(
 data class SyncConfig(
     val serverUrl: String = "http://10.0.2.2:8787",
     val discoveredLanUrl: String = "",
-    val autoSyncEnabled: Boolean = true,
     val syncToken: String = "",
     val accountUserId: String = "",
     val accountUsername: String = "",

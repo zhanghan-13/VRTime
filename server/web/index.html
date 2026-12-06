@@ -284,7 +284,7 @@
         <span id="status-msg" class="status-msg"></span>
       </div>
       <div class="account-right">
-        <button class="btn" id="btn-pcvr-watch" style="display:none;"></button>
+        <span class="avatar-pill" id="pcvr-watch-pill" style="display:none;color:var(--accent);border-color:#255838;background:#132419;"></span>
         <button class="btn btn-pair" id="btn-scan-pcvr" style="display:none;">扫描本机 SteamVR 游戏</button>
         <button class="btn btn-primary" id="btn-open-auth">登录 / 注册账号</button>
         <button class="btn" id="btn-logout" style="display:none;">退出登录</button>
@@ -1044,42 +1044,28 @@
 
     const isLocalHost = ["127.0.0.1", "localhost", "::1"].includes(window.location.hostname);
     async function refreshWatcherBadge() {
-      if (!isLocalHost) return;
-      const watchBtn = document.getElementById("btn-pcvr-watch");
+      if (!isLocalHost || !token) return;
+      const watchPill = document.getElementById("pcvr-watch-pill");
       try {
         const st = await api("/api/v1/pcvr/watcher");
-        if (!st || !st.available) return;
-        watchBtn.style.display = "inline-block";
-        watchBtn.dataset.enabled = st.enabled ? "1" : "0";
-        if (st.enabled) {
-          watchBtn.className = "btn btn-pair";
-          if (st.liveGames && st.liveGames.length > 0) {
-            watchBtn.textContent = `● 自动同步中：${st.liveGames[0]}`;
-          } else if (st.boundUser) {
-            watchBtn.textContent = `● 串流自动同步已开 (@${st.boundUser.username})`;
-          } else {
-            watchBtn.textContent = "● 串流自动同步：登录后生效";
-          }
-        } else {
-          watchBtn.className = "btn";
-          watchBtn.textContent = "○ 串流自动同步已暂停";
+        if (!st || !st.available || !st.enabled) {
+          watchPill.style.display = "none";
+          return;
         }
-      } catch (_) {}
+        watchPill.style.display = "inline-flex";
+        if (st.liveGames && st.liveGames.length > 0) {
+          watchPill.textContent = `● 自动同步中：${st.liveGames[0]}`;
+        } else if (st.boundUser) {
+          watchPill.textContent = `● SteamVR 自动同步中 (@${st.boundUser.username})`;
+        } else {
+          watchPill.textContent = "● SteamVR 自动同步已就绪";
+        }
+      } catch (_) {
+        watchPill.style.display = "none";
+      }
     }
 
     if (isLocalHost) {
-      const watchBtn = document.getElementById("btn-pcvr-watch");
-      watchBtn.onclick = async () => {
-        const nextEnabled = watchBtn.dataset.enabled !== "1";
-        try {
-          await api("/api/v1/pcvr/watcher", { method: "POST", body: JSON.stringify({ enabled: nextEnabled }) });
-          await refreshWatcherBadge();
-          setStatus(nextEnabled ? "已开启本机 SteamVR 串流后台自动同步（每 20 秒实时更新）" : "已暂停本机 SteamVR 自动监听");
-        } catch (e) {
-          setStatus(e.message, true);
-        }
-      };
-
       const scanBtn = document.getElementById("btn-scan-pcvr");
       scanBtn.style.display = "inline-block";
       scanBtn.onclick = async () => {

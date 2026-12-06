@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-APP_VERSION = "1.3.5"
+APP_VERSION = "1.3.6"
 DISCOVERY_MAGIC = b"VRTIME_DISCOVER_V1"
 DEFAULT_DISCOVERY_PORT = 8788
 BASE_DIR = Path(__file__).resolve().parent
