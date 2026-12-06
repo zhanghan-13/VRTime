@@ -364,4 +364,95 @@ class SessionAggregatorTest {
         assertEquals(1, toUpsert.size)
         assertEquals(distinct.sessionId, toUpsert[0].sessionId)
     }
+
+    @Test
+    fun capturesOngoingStreamingSessionWhenVrTimeOpensOnSpatialDisplayAndExtendsOnClose() {
+        // Real PICO 4 Ultra trace (2026-12-06 16:20:58 -> 16:29:12 -> 16:30:13):
+        // StreamingGameActivity stayed RESUMED on Display #0 while VRTime opened on Display #13.
+        val start = LocalDate.of(2026, 12, 6).atTime(16, 20, 58).atZone(shanghai).toInstant().toEpochMilli()
+        val checkTime = LocalDate.of(2026, 12, 6).atTime(16, 29, 12).atZone(shanghai).toInstant().toEpochMilli()
+        val endTime = LocalDate.of(2026, 12, 6).atTime(16, 30, 13).atZone(shanghai).toInstant().toEpochMilli()
+
+        val liveEvents = listOf(
+            RawUsageEvent(
+                "com.picovr.picostreamassistant",
+                start,
+                RawEventType.FOREGROUND,
+                "com.picoxr.streaming.deviceservice.StreamingGameActivity"
+            ),
+            RawUsageEvent("com.vrtime.app", checkTime, RawEventType.FOREGROUND, "com.vrtime.app.MainActivity")
+        )
+
+        val liveSessions = SessionAggregator.buildSessionsFromEvents(
+            events = liveEvents,
+            deviceId = "pico4u",
+            deviceName = "PICO 4 Ultra",
+            platform = DevicePlatform.PICO,
+            appNameResolver = { it },
+            zoneId = shanghai,
+            closeActiveAtMs = checkTime
+        )
+        assertEquals(1, liveSessions.size)
+        assertEquals(AppCategory.STREAMING, liveSessions[0].category)
+        assertEquals("PICO 互联", liveSessions[0].appName)
+        assertEquals(checkTime - start, liveSessions[0].durationMs)
+
+        // Later the headset sleeps at 16:30:13 -> session finishes and extends seamlessly without duplicating.
+        val finishedEvents = liveEvents + listOf(
+            RawUsageEvent("android", endTime, RawEventType.SCREEN_OFF),
+            RawUsageEvent(
+                "com.picovr.picostreamassistant",
+                endTime,
+                RawEventType.BACKGROUND,
+                "com.picoxr.streaming.deviceservice.StreamingGameActivity"
+            )
+        )
+        val finishedSessions = SessionAggregator.buildSessionsFromEvents(
+            events = finishedEvents,
+            deviceId = "pico4u",
+            deviceName = "PICO 4 Ultra",
+            platform = DevicePlatform.PICO,
+            appNameResolver = { it },
+            zoneId = shanghai,
+            closeActiveAtMs = endTime + 5_000L
+        )
+        val (toUpsert, toDelete) = SessionAggregator.reconcileWithExisting(
+            existing = liveSessions,
+            incoming = finishedSessions
+        )
+        assertEquals(0, toDelete.size)
+        assertEquals(1, toUpsert.size)
+        assertEquals(liveSessions[0].sessionId, toUpsert[0].sessionId)
+        assertEquals(endTime - start, toUpsert[0].durationMs)
+    }
+
+    @Test
+    fun delayedActivityStoppedFromPreviousActivityDoesNotKillStreamingSession() {
+        // Real Android lifecycle order when DesktopActivity transitions to StreamingGameActivity:
+        // Desktop.PAUSED -> Streaming.RESUMED -> Desktop.STOPPED (1s later!) -> Streaming runs 40m.
+        val base = LocalDate.of(2026, 12, 6).atTime(17, 0, 0).atZone(shanghai).toInstant().toEpochMilli()
+        val pkg = "com.picovr.picostreamassistant"
+        val desktop = "$pkg.ui.DesktopActivity"
+        val game = "com.picoxr.streaming.deviceservice.StreamingGameActivity"
+        val events = listOf(
+            RawUsageEvent(pkg, base, RawEventType.FOREGROUND, desktop),
+            RawUsageEvent(pkg, base + 8_000L, RawEventType.BACKGROUND, desktop),
+            RawUsageEvent(pkg, base + 8_500L, RawEventType.FOREGROUND, game),
+            RawUsageEvent(pkg, base + 9_500L, RawEventType.STOPPED, desktop),
+            RawUsageEvent(pkg, base + 8_500L + 40 * 60_000L, RawEventType.BACKGROUND, game),
+            RawUsageEvent(pkg, base + 8_600L + 40 * 60_000L, RawEventType.STOPPED, game)
+        )
+
+        val sessions = SessionAggregator.buildSessionsFromEvents(
+            events = events,
+            deviceId = "pico4u",
+            deviceName = "PICO 4 Ultra",
+            platform = DevicePlatform.PICO,
+            appNameResolver = { it },
+            zoneId = shanghai
+        )
+        assertEquals(1, sessions.size)
+        assertEquals(AppCategory.STREAMING, sessions[0].category)
+        assertEquals(40 * 60_000L + 8_500L, sessions[0].durationMs)
+    }
 }

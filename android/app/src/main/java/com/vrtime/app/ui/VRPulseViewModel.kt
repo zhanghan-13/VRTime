@@ -89,6 +89,8 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     private val syncClient = CloudSyncClient()
 
     private var pairingPollJob: Job? = null
+    private var lastObservedDate: String = LocalDate.now().toString()
+    private var lastCollectAtMs: Long = 0L
 
     private val _uiState = MutableStateFlow(
         VRPulseUiState(
@@ -207,7 +209,18 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun syncTodayDateIfRolledOver() {
+        val today = LocalDate.now().toString()
+        if (today != lastObservedDate) {
+            if (selectedDateFlow.value == lastObservedDate) {
+                selectedDateFlow.value = today
+            }
+            lastObservedDate = today
+        }
+    }
+
     fun refreshPermissionState() {
+        syncTodayDateIfRolledOver()
         val granted = collector.hasUsageStatsPermission()
         _uiState.update { it.copy(hasUsagePermission = granted) }
         if (granted) {
@@ -228,8 +241,30 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun onWindowFocusGained() {
+        syncTodayDateIfRolledOver()
+        val granted = collector.hasUsageStatsPermission()
+        if (granted != _uiState.value.hasUsagePermission) {
+            _uiState.update { it.copy(hasUsagePermission = granted) }
+        }
+        val now = System.currentTimeMillis()
+        if (granted && !configFlow.value.demoMode && !_uiState.value.isCollecting && now - lastCollectAtMs >= 5_000L) {
+            collectUsageNow(silent = true)
+        }
+    }
+
     fun selectTab(tab: NavTab) {
+        syncTodayDateIfRolledOver()
         _uiState.update { it.copy(activeTab = tab) }
+        val now = System.currentTimeMillis()
+        if ((tab == NavTab.OVERVIEW || tab == NavTab.APPS) &&
+            collector.hasUsageStatsPermission() &&
+            !configFlow.value.demoMode &&
+            !_uiState.value.isCollecting &&
+            now - lastCollectAtMs >= 15_000L
+        ) {
+            collectUsageNow(silent = true)
+        }
     }
 
     fun selectFilter(mode: FilterMode) {
@@ -496,10 +531,12 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun collectUsageNow(silent: Boolean = false) {
+        syncTodayDateIfRolledOver()
         if (!collector.hasUsageStatsPermission()) {
             if (!silent) showBanner("尚未获得使用情况访问权限，请先授权或通过 ADB 授予", isError = true)
             return
         }
+        lastCollectAtMs = System.currentTimeMillis()
         viewModelScope.launch {
             _uiState.update { it.copy(isCollecting = true) }
             val sessions = withContext(Dispatchers.IO) {
@@ -514,18 +551,21 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                 }
                 collected
             }
+            lastCollectAtMs = System.currentTimeMillis()
             _uiState.update { it.copy(isCollecting = false) }
             if (!silent) {
-                showBanner("采集完成，扫描到 ${sessions.size} 条近 10 天精确游玩会话")
+                showBanner("已刷新，采集到 ${sessions.size} 条近 10 天精确游玩会话")
             }
         }
     }
 
     fun scanHeadsetHistoryNow() {
+        syncTodayDateIfRolledOver()
         if (!collector.hasUsageStatsPermission()) {
             showBanner("尚未获得使用情况访问权限，请先授权后再扫描头显存量", isError = true)
             return
         }
+        lastCollectAtMs = System.currentTimeMillis()
         viewModelScope.launch {
             _uiState.update { it.copy(isScanningHistory = true) }
             val scan = withContext(Dispatchers.IO) {
@@ -695,6 +735,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             _uiState.update { it.copy(isSyncing = true) }
             if (collector.hasUsageStatsPermission()) {
+                syncTodayDateIfRolledOver()
                 withContext(Dispatchers.IO) {
                     val existing = dao.getAllSessions().map { it.toDomain() }
                     val fresh = collector.collectRecentSessions(configFlow.value, lookbackDays = 10)
@@ -706,6 +747,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                         dao.upsertAll(toUpsert.map { it.toEntity(syncedOverride = false) })
                     }
                 }
+                lastCollectAtMs = System.currentTimeMillis()
             }
 
             val cfg = configFlow.value

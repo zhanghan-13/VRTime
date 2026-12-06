@@ -152,6 +152,8 @@ object StreamingCatalog {
 
     private val friendlyModelMap: Map<String, String> = mapOf(
         "a9210" to "PICO 4 Ultra",
+        "a921h" to "PICO 4 Ultra",
+        "sparrow" to "PICO 4 Ultra",
         "a8110" to "PICO 4",
         "a8150" to "PICO 4 Pro",
         "a7h10" to "PICO Neo 3",

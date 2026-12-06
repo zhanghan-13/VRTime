@@ -95,8 +95,8 @@ class UsageStatsCollector(private val context: Context) {
             usageEvents.getNextEvent(event)
             val mappedType = when (event.eventType) {
                 UsageEvents.Event.ACTIVITY_RESUMED -> RawEventType.FOREGROUND
-                UsageEvents.Event.ACTIVITY_PAUSED,
-                UsageEvents.Event.ACTIVITY_STOPPED -> RawEventType.BACKGROUND
+                UsageEvents.Event.ACTIVITY_PAUSED -> RawEventType.BACKGROUND
+                UsageEvents.Event.ACTIVITY_STOPPED -> RawEventType.STOPPED
                 UsageEvents.Event.SCREEN_NON_INTERACTIVE,
                 UsageEvents.Event.DEVICE_SHUTDOWN -> RawEventType.SCREEN_OFF
                 else -> null
@@ -105,7 +105,8 @@ class UsageStatsCollector(private val context: Context) {
             rawEvents += RawUsageEvent(
                 packageName = event.packageName.orEmpty(),
                 timestampMs = event.timeStamp,
-                type = mappedType
+                type = mappedType,
+                className = event.className.orEmpty()
             )
         }
 
@@ -115,7 +116,8 @@ class UsageStatsCollector(private val context: Context) {
             deviceName = config.deviceName,
             platform = config.platform,
             appNameResolver = buildNameResolver(),
-            customStreamingPackages = config.customStreamingPackages
+            customStreamingPackages = config.customStreamingPackages,
+            closeActiveAtMs = endTime
         )
     }
 

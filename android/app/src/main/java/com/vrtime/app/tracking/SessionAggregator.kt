@@ -19,13 +19,15 @@ import java.time.ZoneId
 enum class RawEventType {
     FOREGROUND,
     BACKGROUND,
+    STOPPED,
     SCREEN_OFF
 }
 
 data class RawUsageEvent(
     val packageName: String,
     val timestampMs: Long,
-    val type: RawEventType
+    val type: RawEventType,
+    val className: String = ""
 )
 
 data class RawDailyBucket(
@@ -49,6 +51,7 @@ object SessionAggregator {
     const val DEFAULT_MERGE_GAP_MS = 45_000L
     const val MIN_SESSION_DURATION_MS = 10_000L
     const val MIN_HISTORICAL_BASELINE_MS = 60_000L
+    const val MAX_LIVE_SESSION_MS = 12L * 3_600_000L
 
     private data class RawSpan(
         val packageName: String,
@@ -67,35 +70,47 @@ object SessionAggregator {
         customStreamingPackages: Set<String> = emptySet(),
         zoneId: ZoneId = ZoneId.systemDefault(),
         mergeGapMs: Long = DEFAULT_MERGE_GAP_MS,
-        minDurationMs: Long = MIN_SESSION_DURATION_MS
+        minDurationMs: Long = MIN_SESSION_DURATION_MS,
+        closeActiveAtMs: Long? = null
     ): List<PlaySession> {
         if (events.isEmpty()) return emptyList()
 
         val sorted = events.sortedBy { it.timestampMs }
         val spans = mutableListOf<RawSpan>()
 
-        // Track active packages in a map so Spatial OS multi-display environments
-        // (e.g. PICO 4 Ultra / Horizon OS where Home & VrShell remain resumed on
-        // separate virtual displays concurrently) never truncate real VR app sessions.
+        // Track active packages & their active activity classes so Spatial OS multi-display
+        // environments (e.g. PICO 4 Ultra / Horizon OS where Home, VRTime 2D panels, and
+        // StreamingGameActivity run concurrently on separate displays) never truncate real VR
+        // sessions, AND a delayed ACTIVITY_STOPPED from an earlier Splash/DesktopActivity
+        // inside the same package never kills a newly-resumed StreamingGameActivity.
         // Also increment wakeEpoch on SCREEN_OFF so spans before/after headset sleep never merge.
         val activeStarts = linkedMapOf<String, Long>()
+        val activeActivities = mutableMapOf<String, MutableSet<String>>()
+        val recentlyPaused = mutableMapOf<String, MutableSet<String>>()
         var wakeEpoch = 0
 
         fun closePackage(pkg: String, endMs: Long) {
             val startMs = activeStarts.remove(pkg) ?: return
+            activeActivities.remove(pkg)
             if (endMs > startMs) {
                 spans += RawSpan(pkg, startMs, endMs, endMs - startMs, wakeEpoch)
             }
         }
 
         fun closeAll(endMs: Long) {
-            if (activeStarts.isEmpty()) return
+            if (activeStarts.isEmpty()) {
+                activeActivities.clear()
+                recentlyPaused.clear()
+                return
+            }
             for ((pkg, startMs) in activeStarts.entries) {
                 if (endMs > startMs) {
                     spans += RawSpan(pkg, startMs, endMs, endMs - startMs, wakeEpoch)
                 }
             }
             activeStarts.clear()
+            activeActivities.clear()
+            recentlyPaused.clear()
         }
 
         for (ev in sorted) {
@@ -108,15 +123,53 @@ object SessionAggregator {
                     if (StreamingCatalog.shouldIgnorePackage(ev.packageName, customStreamingPackages)) {
                         continue
                     }
+                    activeActivities.getOrPut(ev.packageName) { mutableSetOf() }.add(ev.className)
                     activeStarts.putIfAbsent(ev.packageName, ev.timestampMs)
                 }
                 RawEventType.BACKGROUND -> {
                     if (StreamingCatalog.shouldIgnorePackage(ev.packageName, customStreamingPackages)) {
                         continue
                     }
-                    closePackage(ev.packageName, ev.timestampMs)
+                    val classes = activeActivities[ev.packageName]
+                    if (classes != null) {
+                        classes.remove(ev.className)
+                        if (ev.className.isNotEmpty()) {
+                            recentlyPaused.getOrPut(ev.packageName) { mutableSetOf() }.add(ev.className)
+                        }
+                        if (classes.isEmpty()) {
+                            closePackage(ev.packageName, ev.timestampMs)
+                        }
+                    } else {
+                        closePackage(ev.packageName, ev.timestampMs)
+                    }
+                }
+                RawEventType.STOPPED -> {
+                    if (StreamingCatalog.shouldIgnorePackage(ev.packageName, customStreamingPackages)) {
+                        continue
+                    }
+                    // If this activity already emitted ACTIVITY_PAUSED, consume the pending
+                    // stop without closing any newer resumed activity in the same package.
+                    if (ev.className.isNotEmpty() && recentlyPaused[ev.packageName]?.remove(ev.className) == true) {
+                        continue
+                    }
+                    val classes = activeActivities[ev.packageName]
+                    if (classes != null && classes.remove(ev.className) && classes.isEmpty()) {
+                        closePackage(ev.packageName, ev.timestampMs)
+                    }
                 }
             }
+        }
+
+        // Capture genuinely live / ongoing VR & streaming sessions when the user opens VRTime
+        // on a secondary spatial display while the game/streaming activity stays RESUMED on Display #0.
+        if (closeActiveAtMs != null && activeStarts.isNotEmpty()) {
+            for ((pkg, startMs) in activeStarts.entries) {
+                val liveDur = closeActiveAtMs - startMs
+                if (liveDur in 1L..MAX_LIVE_SESSION_MS) {
+                    spans += RawSpan(pkg, startMs, closeActiveAtMs, liveDur, wakeEpoch)
+                }
+            }
+            activeStarts.clear()
         }
 
         if (spans.isEmpty()) return emptyList()
@@ -220,12 +273,16 @@ object SessionAggregator {
             val matchIdx = group.indexOfFirst { isSamePhysicalSession(it, inc, driftToleranceMs) }
             if (matchIdx >= 0) {
                 val cur = group[matchIdx]
-                // Only update if duration grew meaningfully; preserve original sessionId to prevent duplicates
-                if (inc.durationMs > cur.durationMs + 1_000L) {
+                // Update when duration grows meaningfully or device/app display metadata improves;
+                // preserve original sessionId to prevent duplicates.
+                val durationGrew = inc.durationMs > cur.durationMs + 1_000L
+                val metadataChanged = cur.deviceName != inc.deviceName || cur.appName != inc.appName
+                if (durationGrew || metadataChanged) {
                     val updated = cur.copy(
                         endTimeMs = maxOf(cur.endTimeMs, inc.endTimeMs),
-                        durationMs = inc.durationMs,
+                        durationMs = if (durationGrew) inc.durationMs else cur.durationMs,
                         appName = inc.appName,
+                        deviceName = inc.deviceName,
                         synced = false
                     )
                     group[matchIdx] = updated

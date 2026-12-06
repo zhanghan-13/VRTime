@@ -31,4 +31,11 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         viewModel.refreshPermissionState()
     }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            viewModel.onWindowFocusGained()
+        }
+    }
 }

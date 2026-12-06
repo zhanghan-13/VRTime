@@ -23,6 +23,16 @@ class SettingsStore(context: Context) {
         val defaultDemo = detected == DevicePlatform.ANDROID
         val defaultToken = if (defaultDemo || BuildConfig.DEBUG) "vrtime-demo-key" else ""
 
+        val rawSavedName = prefs.getString(KEY_DEVICE_NAME, defaultName) ?: defaultName
+        val normalizedDeviceName = if (
+            rawSavedName.equals("PICO A921H", ignoreCase = true) ||
+            rawSavedName.equals("A921H", ignoreCase = true)
+        ) {
+            "PICO 4 Ultra"
+        } else {
+            rawSavedName
+        }
+
         return SyncConfig(
             serverUrl = BuildConfig.CLOUD_API_BASE_URL,
             syncToken = prefs.getString(KEY_SYNC_TOKEN, defaultToken) ?: defaultToken,
@@ -30,7 +40,7 @@ class SettingsStore(context: Context) {
             accountUsername = prefs.getString(KEY_ACCOUNT_USERNAME, "") ?: "",
             accountDisplayName = prefs.getString(KEY_ACCOUNT_DISPLAY_NAME, "") ?: "",
             deviceId = deviceId,
-            deviceName = prefs.getString(KEY_DEVICE_NAME, defaultName) ?: defaultName,
+            deviceName = normalizedDeviceName,
             platform = DevicePlatform.fromApi(platformApi),
             demoMode = prefs.getBoolean(KEY_DEMO_MODE, defaultDemo),
             lastSyncAtMs = prefs.getLong(KEY_LAST_SYNC_AT, 0L),

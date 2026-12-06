@@ -337,10 +337,38 @@ private fun MainWorkspace(
                 color = VRColors.TextPrimary
             )
             if (state.activeTab == NavTab.OVERVIEW || state.activeTab == NavTab.APPS) {
-                FilterSegmentedBar(
-                    selected = state.filterMode,
-                    onSelect = viewModel::selectFilter
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (isWide && state.hasUsagePermission && !state.config.demoMode) {
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = 38.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(VRColors.SurfaceAlt)
+                                .border(1.dp, VRColors.Border, RoundedCornerShape(9.dp))
+                                .clickable(enabled = !state.isCollecting) {
+                                    viewModel.collectUsageNow(silent = false)
+                                }
+                                .padding(horizontal = 12.dp, vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (state.isCollecting) "采集中..." else "刷新数据",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (state.isCollecting) VRColors.Emerald else VRColors.TextSecondary,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                    FilterSegmentedBar(
+                        selected = state.filterMode,
+                        onSelect = viewModel::selectFilter
+                    )
+                }
             }
         }
 
