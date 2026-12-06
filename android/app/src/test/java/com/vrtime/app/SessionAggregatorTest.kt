@@ -3,7 +3,10 @@ package com.vrtime.app
 import com.vrtime.app.data.DataExporter
 import com.vrtime.app.model.AppCategory
 import com.vrtime.app.model.DevicePlatform
+import com.vrtime.app.model.GameAlias
+import com.vrtime.app.model.LegacyBaseline
 import com.vrtime.app.model.LegacySource
+import com.vrtime.app.model.PlaySession
 import com.vrtime.app.tracking.RawAggregateTotal
 import com.vrtime.app.tracking.RawDailyBucket
 import com.vrtime.app.tracking.RawEventType
@@ -245,5 +248,81 @@ class SessionAggregatorTest {
         assertTrue(csv.contains("Virtual Desktop"))
         assertTrue(csv.contains("2026-12-03"))
         assertTrue(csv.contains("2026-12-04"))
+    }
+
+    @Test
+    fun unifiesSameGameAcrossQuestPicoAndPcvrAndSupportsCustomAliases() {
+        val base = LocalDate.of(2026, 12, 5).atTime(20, 0).atZone(shanghai).toInstant().toEpochMilli()
+        val questVrchat = PlaySession(
+            sessionId = "q3:vrchat:1",
+            deviceId = "q3",
+            deviceName = "Meta Quest 3",
+            platform = DevicePlatform.QUEST,
+            packageName = "com.vrchat.oculus.quest",
+            appName = "VRChat",
+            category = AppCategory.STANDALONE,
+            startTimeMs = base,
+            endTimeMs = base + 3_600_000L,
+            durationMs = 3_600_000L,
+            localDate = "2026-12-05"
+        )
+        val picoVrchat = LegacyBaseline(
+            baselineId = "pico:vrchat",
+            platform = DevicePlatform.PICO,
+            packageName = "com.vrchat.pico",
+            appName = "VRChat",
+            category = AppCategory.STANDALONE,
+            durationMs = 7_200_000L,
+            source = LegacySource.HEADSET_USAGE_STATS
+        )
+        val steamVrchat = LegacyBaseline(
+            baselineId = "steam:438100",
+            platform = DevicePlatform.PCVR,
+            packageName = "steam:438100",
+            appName = "VRChat",
+            category = AppCategory.STREAMING,
+            durationMs = 10_800_000L,
+            source = LegacySource.STEAM_IMPORT
+        )
+        val customQ = LegacyBaseline(
+            baselineId = "q:indie",
+            platform = DevicePlatform.QUEST,
+            packageName = "com.studio.indie_quest",
+            appName = "Indie Quest",
+            category = AppCategory.STANDALONE,
+            durationMs = 1_800_000L
+        )
+        val customP = LegacyBaseline(
+            baselineId = "p:indie",
+            platform = DevicePlatform.PICO,
+            packageName = "com.studio.indie_pico",
+            appName = "Indie Pico",
+            category = AppCategory.STANDALONE,
+            durationMs = 1_200_000L
+        )
+
+        val aliases = mapOf(
+            "com.studio.indie_pico" to GameAlias("com.studio.indie_pico", "pkg:com.studio.indie_quest", "Indie Quest")
+        )
+        val apps = SessionAggregator.computeAppStats(
+            sessions = listOf(questVrchat),
+            baselines = listOf(picoVrchat, steamVrchat, customQ, customP),
+            customAliases = aliases
+        )
+
+        assertEquals(2, apps.size)
+        val vrchat = apps.first { it.canonicalId == "game:vrchat" }
+        assertEquals("VRChat", vrchat.appName)
+        assertEquals(21_600_000L, vrchat.totalMs)
+        assertEquals(3_600_000L, vrchat.questMs)
+        assertEquals(7_200_000L, vrchat.picoMs)
+        assertEquals(10_800_000L, vrchat.pcvrMs)
+        assertEquals(3, vrchat.platformCount)
+        assertEquals(3, vrchat.packages.size)
+
+        val indie = apps.first { it.canonicalId == "pkg:com.studio.indie_quest" }
+        assertEquals(3_000_000L, indie.totalMs)
+        assertEquals(2, indie.platformCount)
+        assertTrue(indie.isCustomMerged)
     }
 }

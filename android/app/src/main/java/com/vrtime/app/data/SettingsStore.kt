@@ -3,9 +3,11 @@ package com.vrtime.app.data
 import android.content.Context
 import com.vrtime.app.BuildConfig
 import com.vrtime.app.model.DevicePlatform
+import com.vrtime.app.model.GameAlias
 import com.vrtime.app.model.StreamingCatalog
 import com.vrtime.app.model.SyncConfig
-import java.security.SecureRandom
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.UUID
 
 class SettingsStore(context: Context) {
@@ -19,28 +21,31 @@ class SettingsStore(context: Context) {
         val platformApi = prefs.getString(KEY_PLATFORM, detected.apiValue)
         val defaultName = StreamingCatalog.defaultDeviceName()
         val defaultDemo = detected == DevicePlatform.ANDROID
-        val syncToken = prefs.getString(KEY_SYNC_TOKEN, null) ?: run {
-            val initial = if (defaultDemo || BuildConfig.DEBUG) "vrtime-demo-key" else generateFriendlySyncKey()
-            prefs.edit().putString(KEY_SYNC_TOKEN, initial).apply()
-            initial
-        }
+        val defaultToken = if (defaultDemo || BuildConfig.DEBUG) "vrtime-demo-key" else ""
 
         return SyncConfig(
             serverUrl = BuildConfig.CLOUD_API_BASE_URL,
-            syncToken = syncToken,
+            syncToken = prefs.getString(KEY_SYNC_TOKEN, defaultToken) ?: defaultToken,
+            accountUserId = prefs.getString(KEY_ACCOUNT_USER_ID, "") ?: "",
+            accountUsername = prefs.getString(KEY_ACCOUNT_USERNAME, "") ?: "",
+            accountDisplayName = prefs.getString(KEY_ACCOUNT_DISPLAY_NAME, "") ?: "",
             deviceId = deviceId,
             deviceName = prefs.getString(KEY_DEVICE_NAME, defaultName) ?: defaultName,
             platform = DevicePlatform.fromApi(platformApi),
             demoMode = prefs.getBoolean(KEY_DEMO_MODE, defaultDemo),
             lastSyncAtMs = prefs.getLong(KEY_LAST_SYNC_AT, 0L),
             lastPullCursorMs = prefs.getLong(KEY_PULL_CURSOR, 0L),
-            customStreamingPackages = prefs.getStringSet(KEY_CUSTOM_STREAMING, emptySet())?.toSet() ?: emptySet()
+            customStreamingPackages = prefs.getStringSet(KEY_CUSTOM_STREAMING, emptySet())?.toSet() ?: emptySet(),
+            customGameAliases = decodeAliases(prefs.getString(KEY_CUSTOM_ALIASES, null))
         )
     }
 
     fun save(config: SyncConfig) {
         prefs.edit()
             .putString(KEY_SYNC_TOKEN, config.syncToken.trim())
+            .putString(KEY_ACCOUNT_USER_ID, config.accountUserId.trim())
+            .putString(KEY_ACCOUNT_USERNAME, config.accountUsername.trim())
+            .putString(KEY_ACCOUNT_DISPLAY_NAME, config.accountDisplayName.trim())
             .putString(KEY_DEVICE_ID, config.deviceId)
             .putString(KEY_DEVICE_NAME, config.deviceName.trim().ifBlank { StreamingCatalog.defaultDeviceName() })
             .putString(KEY_PLATFORM, config.platform.apiValue)
@@ -48,11 +53,45 @@ class SettingsStore(context: Context) {
             .putLong(KEY_LAST_SYNC_AT, config.lastSyncAtMs)
             .putLong(KEY_PULL_CURSOR, config.lastPullCursorMs)
             .putStringSet(KEY_CUSTOM_STREAMING, config.customStreamingPackages)
+            .putString(KEY_CUSTOM_ALIASES, encodeAliases(config.customGameAliases))
             .apply()
+    }
+
+    private fun encodeAliases(map: Map<String, GameAlias>): String {
+        val arr = JSONArray()
+        for (alias in map.values) {
+            arr.put(JSONObject().apply {
+                put("packageName", alias.packageName)
+                put("canonicalId", alias.canonicalId)
+                put("displayName", alias.displayName)
+            })
+        }
+        return arr.toString()
+    }
+
+    private fun decodeAliases(raw: String?): Map<String, GameAlias> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildMap {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val pkg = obj.optString("packageName").trim().lowercase()
+                    val cid = obj.optString("canonicalId").trim()
+                    val name = obj.optString("displayName").trim()
+                    if (pkg.isNotEmpty() && cid.isNotEmpty() && name.isNotEmpty()) {
+                        put(pkg, GameAlias(pkg, cid, name))
+                    }
+                }
+            }
+        }.getOrDefault(emptyMap())
     }
 
     companion object {
         private const val KEY_SYNC_TOKEN = "sync_token"
+        private const val KEY_ACCOUNT_USER_ID = "account_user_id"
+        private const val KEY_ACCOUNT_USERNAME = "account_username"
+        private const val KEY_ACCOUNT_DISPLAY_NAME = "account_display_name"
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_PLATFORM = "platform"
@@ -60,13 +99,6 @@ class SettingsStore(context: Context) {
         private const val KEY_LAST_SYNC_AT = "last_sync_at"
         private const val KEY_PULL_CURSOR = "pull_cursor"
         private const val KEY_CUSTOM_STREAMING = "custom_streaming_pkgs"
-
-        private val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-        private val random = SecureRandom()
-
-        fun generateFriendlySyncKey(): String {
-            fun block(len: Int) = (1..len).map { alphabet[random.nextInt(alphabet.length)] }.joinToString("")
-            return "VR-${block(4)}-${block(4)}"
-        }
+        private const val KEY_CUSTOM_ALIASES = "custom_game_aliases"
     }
 }

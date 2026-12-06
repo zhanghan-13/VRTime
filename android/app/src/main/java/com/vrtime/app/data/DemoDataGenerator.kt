@@ -12,13 +12,14 @@ import kotlin.random.Random
 
 /**
  * Generates deterministic multi-device VR demo data (Meta Quest 3 + PICO 4 Ultra + PCVR streaming)
- * including historical baselines so the emulator or freshly installed headset immediately shows
- * both the daily heatmap and multi-hundred-hour lifetime totals.
+ * using real platform-specific package names so cross-platform game unification (e.g. VRChat across
+ * Quest + PICO + Steam PCVR) is visible right out of the box.
  */
 object DemoDataGenerator {
 
     private data class DemoApp(
-        val pkg: String,
+        val questPkg: String,
+        val picoPkg: String,
         val name: String,
         val category: AppCategory,
         val platforms: List<DevicePlatform>,
@@ -26,14 +27,14 @@ object DemoDataGenerator {
     )
 
     private val demoApps = listOf(
-        DemoApp("com.beatgames.beatsaber", "Beat Saber", AppCategory.STANDALONE, listOf(DevicePlatform.QUEST, DevicePlatform.PICO)),
-        DemoApp("com.VirtualDesktop.Android", "Virtual Desktop", AppCategory.STREAMING, listOf(DevicePlatform.QUEST, DevicePlatform.PICO), "Virtual Desktop"),
-        DemoApp("com.picovr.streamingassistant", "PICO 互联", AppCategory.STREAMING, listOf(DevicePlatform.PICO), "PICO 互联"),
-        DemoApp("com.valvesoftware.steamlinkvr", "Steam Link", AppCategory.STREAMING, listOf(DevicePlatform.QUEST), "Steam Link"),
-        DemoApp("com.vrchat.oculus.quest", "VRChat", AppCategory.STANDALONE, listOf(DevicePlatform.QUEST, DevicePlatform.PICO)),
-        DemoApp("com.oculus.xrstreamingclient", "Meta Quest Air Link", AppCategory.STREAMING, listOf(DevicePlatform.QUEST), "Air Link"),
-        DemoApp("com.eleven.tabletennis", "Eleven Table Tennis", AppCategory.STANDALONE, listOf(DevicePlatform.QUEST, DevicePlatform.PICO)),
-        DemoApp("com.fasttravelgames.vampire", "Vampire: Justice", AppCategory.STANDALONE, listOf(DevicePlatform.QUEST))
+        DemoApp("com.beatgames.beatsaber", "com.beatgames.beatsaber", "Beat Saber", AppCategory.STANDALONE, listOf(DevicePlatform.QUEST, DevicePlatform.PICO)),
+        DemoApp("com.VirtualDesktop.Android", "com.VirtualDesktop.Android", "Virtual Desktop", AppCategory.STREAMING, listOf(DevicePlatform.QUEST, DevicePlatform.PICO), "Virtual Desktop"),
+        DemoApp("com.picovr.picostreamassistant", "com.picovr.picostreamassistant", "PICO 互联", AppCategory.STREAMING, listOf(DevicePlatform.PICO), "PICO 互联"),
+        DemoApp("com.valvesoftware.steamlinkvr", "com.valvesoftware.steamlinkvr", "Steam Link", AppCategory.STREAMING, listOf(DevicePlatform.QUEST), "Steam Link"),
+        DemoApp("com.vrchat.oculus.quest", "com.vrchat.pico", "VRChat", AppCategory.STANDALONE, listOf(DevicePlatform.QUEST, DevicePlatform.PICO)),
+        DemoApp("com.oculus.xrstreamingclient", "com.oculus.xrstreamingclient", "Meta Quest Air Link", AppCategory.STREAMING, listOf(DevicePlatform.QUEST), "Air Link"),
+        DemoApp("quest.eleven.forfunlabs", "com.forfunlabs.eleven", "Eleven Table Tennis", AppCategory.STANDALONE, listOf(DevicePlatform.QUEST, DevicePlatform.PICO)),
+        DemoApp("com.Sanzaru.Wrath2", "com.Sanzaru.Wrath2", "Asgard's Wrath 2", AppCategory.STANDALONE, listOf(DevicePlatform.QUEST))
     )
 
     fun generate(
@@ -64,6 +65,7 @@ object DemoDataGenerator {
                 } else {
                     if (rng.nextDouble() < 0.62) DevicePlatform.QUEST else DevicePlatform.PICO
                 }
+                val pkg = if (platform == DevicePlatform.QUEST) app.questPkg else app.picoPkg
                 val durMinutes = if (offset == 0) {
                     listOf(46, 38, 22)[k]
                 } else {
@@ -79,11 +81,11 @@ object DemoDataGenerator {
                 val devName = if (platform == DevicePlatform.QUEST) "Meta Quest 3" else "PICO 4 Ultra"
 
                 result += PlaySession(
-                    sessionId = "demo:$devId:${app.pkg}:$startMs",
+                    sessionId = "demo:$devId:$pkg:$startMs",
                     deviceId = devId,
                     deviceName = devName,
                     platform = platform,
-                    packageName = app.pkg,
+                    packageName = pkg,
                     appName = app.name,
                     category = app.category,
                     startTimeMs = startMs,
@@ -101,6 +103,17 @@ object DemoDataGenerator {
     }
 
     fun generateBaselines(): List<LegacyBaseline> = listOf(
+        LegacyBaseline(
+            baselineId = "demo:steam:438100",
+            platform = DevicePlatform.PCVR,
+            packageName = "steam:438100",
+            appName = "VRChat",
+            category = AppCategory.STREAMING,
+            durationMs = 86L * 3_600_000L,
+            source = LegacySource.STEAM_IMPORT,
+            note = "SteamVR 历史累计时长（与 Quest/PICO 自动合并）",
+            synced = true
+        ),
         LegacyBaseline(
             baselineId = "demo:steam:546560",
             platform = DevicePlatform.PCVR,

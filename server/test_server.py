@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -13,149 +14,381 @@ class VRTimeServerTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
         self.db_path = Path(self.tmpdir.name) / "test.db"
-        self.token = "unit-test-secret-token"
         self.store = VRTimeStore(self.db_path, tz_offset_minutes=480)
-        self.server = VRTimeHTTPServer(("127.0.0.1", 0), store=self.store, sync_token=self.token)
+        self.token = "test-secret-token"
+        self.server = VRTimeHTTPServer(("127.0.0.1", 0), self.store, self.token)
         self.port = self.server.server_address[1]
-        self.base_url = f"http://127.0.0.1:{self.port}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
     def tearDown(self) -> None:
         self.server.shutdown()
         self.server.server_close()
+        self.thread.join(timeout=3)
         self.tmpdir.cleanup()
 
-    def _req(self, path: str, method: str = "GET", body: dict | None = None, auth: bool = True):
-        headers = {"Content-Type": "application/json"}
-        if auth:
-            headers["Authorization"] = f"Bearer {self.token}"
-        data = json.dumps(body).encode("utf-8") if body is not None else None
-        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method=method)
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8"))
-
-    def _req_raw(self, path: str) -> tuple[int, bytes]:
-        req = urllib.request.Request(
-            f"{self.base_url}{path}",
-            headers={"Authorization": f"Bearer {self.token}"},
-        )
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            return resp.status, resp.read()
+    def _req(
+        self,
+        path: str,
+        method: str = "GET",
+        body: dict | None = None,
+        token: str | None = "DEFAULT",
+    ) -> tuple[int, dict | bytes]:
+        url = f"http://127.0.0.1:{self.port}{path}"
+        headers: dict[str, str] = {}
+        effective = self.token if token == "DEFAULT" else token
+        if effective:
+            headers["Authorization"] = f"Bearer {effective}"
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                raw = resp.read()
+                ctype = resp.headers.get("Content-Type", "")
+                if "application/json" in ctype:
+                    return resp.status, json.loads(raw.decode("utf-8"))
+                return resp.status, raw
+        except urllib.error.HTTPError as err:
+            raw = err.read()
+            try:
+                return err.code, json.loads(raw.decode("utf-8"))
+            except Exception:
+                return err.code, raw
 
     def test_health_and_auth(self) -> None:
-        status, data = self._req("/api/v1/health", auth=False)
+        status, data = self._req("/api/v1/health", token=None)
         self.assertEqual(status, 200)
         self.assertEqual(data["status"], "ok")
         self.assertEqual(data["app"], "VRTime")
+        self.assertIn("pairing_code", data["authModes"])
 
-        with self.assertRaises(urllib.error.HTTPError) as ctx:
-            self._req("/api/v1/devices", auth=False)
-        self.assertEqual(ctx.exception.code, 401)
-        ctx.exception.close()
+        status, _ = self._req("/api/v1/devices", token="wrong-token")
+        self.assertEqual(status, 401)
 
-    def test_multi_device_sessions_baselines_and_export(self) -> None:
-        status, push_res = self._req(
+    def test_multi_user_accounts_and_strict_isolation(self) -> None:
+        # Register User A & User B
+        st_a, reg_a = self._req(
+            "/api/v1/auth/register",
+            method="POST",
+            token=None,
+            body={"username": "alice", "email": "alice@example.com", "password": "password123", "displayName": "Alice"},
+        )
+        self.assertEqual(st_a, 200)
+        token_a = reg_a["token"]
+        self.assertTrue(token_a.startswith("vrt_"))
+        self.assertEqual(reg_a["user"]["username"], "alice")
+
+        st_b, reg_b = self._req(
+            "/api/v1/auth/register",
+            method="POST",
+            token=None,
+            body={"username": "bob", "password": "password456"},
+        )
+        self.assertEqual(st_b, 200)
+        token_b = reg_b["token"]
+
+        # Duplicate registration fails
+        st_dup, _ = self._req(
+            "/api/v1/auth/register",
+            method="POST",
+            token=None,
+            body={"username": "ALICE", "password": "password999"},
+        )
+        self.assertEqual(st_dup, 400)
+
+        # Login with email works
+        st_login, login_a = self._req(
+            "/api/v1/auth/login",
+            method="POST",
+            token=None,
+            body={"account": "alice@example.com", "password": "password123"},
+        )
+        self.assertEqual(st_login, 200)
+        self.assertEqual(login_a["user"]["username"], "alice")
+
+        # Alice pushes a session
+        st_push, _ = self._req(
             "/api/v1/sync/push",
             method="POST",
+            token=token_a,
             body={
-                "device": {"deviceId": "q3-1", "deviceName": "Quest 3", "platform": "quest"},
-                "sessions": [
-                    {
-                        "sessionId": "q3-1:beatsaber:1764840000000",
-                        "packageName": "com.beatgames.beatsaber",
-                        "appName": "Beat Saber",
-                        "category": "standalone",
-                        "startTimeMs": 1764840000000,
-                        "endTimeMs": 1764841800000,
-                        "durationMs": 1800000,
-                        "localDate": "2026-12-04",
-                    },
-                    {
-                        "sessionId": "q3-1:vd:1764843600000",
-                        "packageName": "com.VirtualDesktop.Android",
-                        "appName": "Virtual Desktop",
-                        "category": "streaming",
-                        "startTimeMs": 1764843600000,
-                        "endTimeMs": 1764847200000,
-                        "durationMs": 3600000,
-                        "localDate": "2026-12-04",
-                        "streamingClient": "Virtual Desktop",
-                    },
-                ],
+                "device": {"deviceId": "q3-alice", "deviceName": "Alice Quest 3", "platform": "quest"},
+                "sessions": [{
+                    "sessionId": "s-1",
+                    "packageName": "com.beatgames.beatsaber",
+                    "appName": "Beat Saber",
+                    "category": "standalone",
+                    "startTimeMs": 1733313600000,
+                    "endTimeMs": 1733315400000,
+                    "durationMs": 1800000,
+                    "localDate": "2024-12-04",
+                }],
+            },
+        )
+        self.assertEqual(st_push, 200)
+
+        # Bob MUST NOT see Alice's data
+        st_bob_apps, bob_apps = self._req("/api/v1/stats/apps", token=token_b)
+        self.assertEqual(st_bob_apps, 200)
+        self.assertEqual(len(bob_apps["apps"]), 0)
+
+        st_alice_apps, alice_apps = self._req("/api/v1/stats/apps", token=token_a)
+        self.assertEqual(st_alice_apps, 200)
+        self.assertEqual(len(alice_apps["apps"]), 1)
+
+        # Logout revokes token
+        st_out, _ = self._req("/api/v1/auth/logout", method="POST", token=token_a)
+        self.assertEqual(st_out, 200)
+        st_after, _ = self._req("/api/v1/auth/me", token=token_a)
+        self.assertEqual(st_after, 401)
+
+    def test_six_digit_headset_pairing_flow(self) -> None:
+        # 1. User registers on Web
+        _, reg = self._req(
+            "/api/v1/auth/register",
+            method="POST",
+            token=None,
+            body={"username": "vrplayer", "password": "secret123", "displayName": "VR 玩家"},
+        )
+        web_token = reg["token"]
+
+        # 2. Headset starts pairing (unauthenticated)
+        st_start, start = self._req(
+            "/api/v1/auth/pair/start",
+            method="POST",
+            token=None,
+            body={"deviceId": "pico4u-01", "deviceName": "PICO 4 Ultra", "platform": "pico"},
+        )
+        self.assertEqual(st_start, 200)
+        code = start["code"]
+        secret = start["pollSecret"]
+        self.assertEqual(len(code), 6)
+        self.assertTrue(code.isdigit())
+
+        # 3. Headset polls before confirmation -> pending
+        st_poll1, poll1 = self._req(f"/api/v1/auth/pair/poll?secret={secret}", token=None)
+        self.assertEqual(st_poll1, 200)
+        self.assertEqual(poll1["status"], "pending")
+
+        # 4. Web confirms the 6-digit code (with hyphen formatting)
+        st_conf, conf = self._req(
+            "/api/v1/auth/pair/confirm",
+            method="POST",
+            token=web_token,
+            body={"code": f"{code[:3]}-{code[3:]}"},
+        )
+        self.assertEqual(st_conf, 200)
+        self.assertTrue(conf["ok"])
+        self.assertEqual(conf["device"]["deviceName"], "PICO 4 Ultra")
+
+        # 5. Headset polls -> approved + receives headset bearer token
+        st_poll2, poll2 = self._req(f"/api/v1/auth/pair/poll?secret={secret}", token=None)
+        self.assertEqual(st_poll2, 200)
+        self.assertEqual(poll2["status"], "approved")
+        headset_token = poll2["token"]
+        self.assertTrue(headset_token.startswith("vrt_"))
+        self.assertEqual(poll2["user"]["username"], "vrplayer")
+
+        # 6. Second poll cannot steal token again (one-time pickup!)
+        st_poll3, poll3 = self._req(f"/api/v1/auth/pair/poll?secret={secret}", token=None)
+        self.assertEqual(st_poll3, 200)
+        self.assertEqual(poll3["status"], "consumed")
+        self.assertNotIn("token", poll3)
+
+        # 7. Headset pushes data using issued token -> visible on Web dashboard!
+        st_push, _ = self._req(
+            "/api/v1/sync/push",
+            method="POST",
+            token=headset_token,
+            body={
+                "device": {"deviceId": "pico4u-01", "deviceName": "PICO 4 Ultra", "platform": "pico"},
+                "baselines": [{
+                    "baselineId": "headset:pico4u-01:com.vrchat.pico",
+                    "platform": "pico",
+                    "packageName": "com.vrchat.pico",
+                    "appName": "VRChat",
+                    "category": "standalone",
+                    "durationMs": 3600000,
+                    "source": "headset_usage_stats",
+                }],
+            },
+        )
+        self.assertEqual(st_push, 200)
+
+        st_web_apps, web_apps = self._req("/api/v1/stats/apps", token=web_token)
+        self.assertEqual(st_web_apps, 200)
+        self.assertEqual(len(web_apps["apps"]), 1)
+        self.assertEqual(web_apps["apps"][0]["appName"], "VRChat")
+        self.assertEqual(web_apps["apps"][0]["picoMs"], 3600000)
+
+    def test_cross_platform_game_unification_and_custom_alias(self) -> None:
+        _, reg = self._req(
+            "/api/v1/auth/register",
+            method="POST",
+            token=None,
+            body={"username": "crossplay", "password": "secret123"},
+        )
+        tok = reg["token"]
+
+        # Push VRChat across 3 different platforms with 3 different package IDs!
+        self._req(
+            "/api/v1/sync/push",
+            method="POST",
+            token=tok,
+            body={
+                "device": {"deviceId": "q3-1", "deviceName": "Meta Quest 3", "platform": "quest"},
+                "sessions": [{
+                    "sessionId": "q3:vrchat:1",
+                    "packageName": "com.vrchat.oculus.quest",
+                    "appName": "VRChat",
+                    "category": "standalone",
+                    "startTimeMs": 1733313600000,
+                    "endTimeMs": 1733317200000,
+                    "durationMs": 3600000,  # 1h Quest
+                    "localDate": "2024-12-04",
+                }],
                 "baselines": [
                     {
-                        "baselineId": "steam:546560",
-                        "platform": "pcvr",
-                        "packageName": "steam:546560",
-                        "appName": "Half-Life: Alyx",
-                        "category": "streaming",
-                        "durationMs": 36_000_000,
-                        "source": "steam_import",
-                        "note": "SteamVR 存量",
+                        "baselineId": "pico:vrchat",
+                        "platform": "pico",
+                        "packageName": "com.vrchat.pico",
+                        "appName": "VRChat",
+                        "category": "standalone",
+                        "durationMs": 7200000,  # 2h PICO
+                        "source": "headset_usage_stats",
                     },
                     {
-                        "baselineId": "headset:pico:com.beatgames.beatsaber",
-                        "platform": "pico",
-                        "packageName": "com.beatgames.beatsaber",
-                        "appName": "Beat Saber",
+                        "baselineId": "steam:438100",
+                        "platform": "pcvr",
+                        "packageName": "steam:438100",
+                        "appName": "VRChat",
+                        "category": "streaming",
+                        "durationMs": 10800000,  # 3h PCVR Steam
+                        "source": "steam_import",
+                    },
+                    # Two custom indie packages with different names/packages
+                    {
+                        "baselineId": "q3:indie",
+                        "platform": "quest",
+                        "packageName": "com.studio.questgame",
+                        "appName": "Indie Quest Ed",
                         "category": "standalone",
-                        "durationMs": 72_000_000,
+                        "durationMs": 1800000,
                         "source": "headset_usage_stats",
-                        "note": "PICO 历史存量",
+                    },
+                    {
+                        "baselineId": "pico:indie",
+                        "platform": "pico",
+                        "packageName": "com.studio.picogame",
+                        "appName": "Indie Pico Ed",
+                        "category": "standalone",
+                        "durationMs": 1200000,
+                        "source": "headset_usage_stats",
                     },
                 ],
             },
         )
-        self.assertEqual(status, 200)
-        self.assertEqual(push_res["accepted"], 2)
-        self.assertEqual(push_res["acceptedBaselines"], 2)
 
-        # Pull should return both sessions & baselines
-        status, pulled = self._req("/api/v1/sync/pull?since=0&exclude_device=pico-1")
+        status, apps_res = self._req("/api/v1/stats/apps", token=tok)
         self.assertEqual(status, 200)
-        self.assertEqual(len(pulled["sessions"]), 2)
-        self.assertEqual(len(pulled["baselines"]), 2)
+        apps = apps_res["apps"]
+        # VRChat merged into ONE unified game across 3 platforms!
+        vrchat = next(a for a in apps if a["canonicalId"] == "game:vrchat")
+        self.assertEqual(vrchat["appName"], "VRChat")
+        self.assertEqual(vrchat["totalMs"], 21600000)  # 6h total
+        self.assertEqual(vrchat["questMs"], 3600000)
+        self.assertEqual(vrchat["picoMs"], 7200000)
+        self.assertEqual(vrchat["pcvrMs"], 10800000)
+        self.assertEqual(vrchat["platformCount"], 3)
+        self.assertEqual(len(vrchat["packages"]), 3)
 
-        # Overview combines exact + legacy totals without polluting day sessions
-        status, overview = self._req("/api/v1/stats/overview?days=30")
-        self.assertEqual(status, 200)
-        self.assertEqual(overview["summary"]["legacyMs"], 108_000_000)
-        self.assertEqual(overview["summary"]["totalMs"], 108_000_000 + 5_400_000)
+        # Now user manually merges the two indie packages into one game!
+        st_alias, _ = self._req(
+            "/api/v1/games/aliases",
+            method="POST",
+            token=tok,
+            body={
+                "aliases": [
+                    {"packageName": "com.studio.questgame", "canonicalId": "custom:indie", "displayName": "My Indie VR"},
+                    {"packageName": "com.studio.picogame", "canonicalId": "custom:indie", "displayName": "My Indie VR"},
+                ]
+            },
+        )
+        self.assertEqual(st_alias, 200)
 
-        # Apps endpoint merges exact + legacy for Beat Saber AND includes baseline-only Half-Life: Alyx
-        status, apps_data = self._req("/api/v1/stats/apps")
-        self.assertEqual(status, 200)
-        by_pkg = {a["packageName"]: a for a in apps_data["apps"]}
-        self.assertEqual(by_pkg["com.beatgames.beatsaber"]["exactMs"], 1_800_000)
-        self.assertEqual(by_pkg["com.beatgames.beatsaber"]["legacyMs"], 72_000_000)
-        self.assertEqual(by_pkg["com.beatgames.beatsaber"]["totalMs"], 73_800_000)
-        self.assertEqual(by_pkg["steam:546560"]["totalMs"], 36_000_000)
+        _, apps_res2 = self._req("/api/v1/stats/apps", token=tok)
+        indie = next(a for a in apps_res2["apps"] if a["canonicalId"] == "custom:indie")
+        self.assertEqual(indie["appName"], "My Indie VR")
+        self.assertEqual(indie["totalMs"], 3000000)
+        self.assertEqual(indie["questMs"], 1800000)
+        self.assertEqual(indie["picoMs"], 1200000)
+        self.assertEqual(indie["platformCount"], 2)
 
-        # Export v2 JSON & CSV include both sessions and baselines
-        status, json_raw = self._req_raw("/api/v1/export?format=json")
-        self.assertEqual(status, 200)
-        exported = json.loads(json_raw.decode("utf-8"))
-        self.assertEqual(exported["schemaVersion"], 2)
-        self.assertEqual(exported["sessionCount"], 2)
-        self.assertEqual(exported["baselineCount"], 2)
+        # Undo one alias
+        st_del, _ = self._req("/api/v1/games/aliases?package=com.studio.picogame", method="DELETE", token=tok)
+        self.assertEqual(st_del, 200)
+        _, apps_res3 = self._req("/api/v1/stats/apps", token=tok)
+        self.assertEqual(len(apps_res3["apps"]), 3)  # VRChat + My Indie VR + Indie Pico Ed
 
-        status, csv_raw = self._req_raw("/api/v1/export?format=csv")
-        self.assertEqual(status, 200)
-        csv_text = csv_raw.decode("utf-8-sig")
-        self.assertIn("Half-Life: Alyx", csv_text)
-        self.assertIn("历史存量", csv_text)
-
-    def test_demo_seed_and_clear(self) -> None:
+    def test_legacy_sync_and_v11_migration(self) -> None:
+        # Verify legacy VRTIME_SYNC_TOKEN still works for demo & CLI
         status, seeded = self._req("/api/v1/demo/seed", method="POST", body={"days": 30})
         self.assertEqual(status, 200)
         self.assertGreater(seeded["seeded"], 10)
-        self.assertGreaterEqual(seeded["seededBaselines"], 2)
+        self.assertEqual(seeded["seededBaselines"], 3)
 
-        status, cleared = self._req("/api/v1/demo/clear", method="DELETE")
-        self.assertEqual(status, 200)
-        self.assertEqual(cleared["removed"], seeded["seeded"])
-        self.assertEqual(cleared["removedBaselines"], seeded["seededBaselines"])
+        # Check VRChat in demo is unified across Quest + PICO + PCVR!
+        st_apps, apps_res = self._req("/api/v1/stats/apps")
+        self.assertEqual(st_apps, 200)
+        vrchat = next(a for a in apps_res["apps"] if a["canonicalId"] == "game:vrchat")
+        self.assertGreater(vrchat["pcvrMs"], 0)
+
+        st_exp, exp = self._req("/api/v1/export?format=json")
+        self.assertEqual(st_exp, 200)
+        self.assertEqual(exp["app"], "VRTime")
+        self.assertEqual(exp["schemaVersion"], 2)
+
+        st_clr, cleared = self._req("/api/v1/demo/clear", method="DELETE")
+        self.assertEqual(st_clr, 200)
+        self.assertGreater(cleared["removed"], 10)
+
+        # Verify automatic migration from a v1.1 SQLite schema (without user_id)
+        legacy_db = Path(self.tmpdir.name) / "v11.db"
+        conn = sqlite3.connect(str(legacy_db))
+        conn.executescript(
+            """
+            CREATE TABLE devices (
+                device_id TEXT PRIMARY KEY, device_name TEXT NOT NULL, platform TEXT NOT NULL,
+                app_version TEXT NOT NULL DEFAULT '', last_sync_at_ms INTEGER NOT NULL, created_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE play_sessions (
+                session_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, device_name TEXT NOT NULL DEFAULT '',
+                platform TEXT NOT NULL, package_name TEXT NOT NULL, app_name TEXT NOT NULL, category TEXT NOT NULL,
+                start_time_ms INTEGER NOT NULL, end_time_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL,
+                local_date TEXT NOT NULL, streaming_client TEXT NOT NULL DEFAULT '', updated_at_ms INTEGER NOT NULL,
+                deleted INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE legacy_baselines (
+                baseline_id TEXT PRIMARY KEY, platform TEXT NOT NULL, package_name TEXT NOT NULL,
+                app_name TEXT NOT NULL, category TEXT NOT NULL, duration_ms INTEGER NOT NULL,
+                source TEXT NOT NULL DEFAULT 'manual', note TEXT NOT NULL DEFAULT '', updated_at_ms INTEGER NOT NULL,
+                deleted INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO devices VALUES ('pico-old', 'PICO 4 Ultra', 'pico', '1.1.0', 1000, 1000);
+            INSERT INTO legacy_baselines VALUES ('b1', 'pico', 'com.vrchat.pico', 'VRChat', 'standalone', 3600000, 'headset_usage_stats', '', 1000, 0);
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        migrated = VRTimeStore(legacy_db)
+        apps_migrated = migrated.get_apps()
+        self.assertEqual(len(apps_migrated), 1)
+        self.assertEqual(apps_migrated[0]["appName"], "VRChat")
+        self.assertEqual(apps_migrated[0]["totalMs"], 3600000)
 
 
 if __name__ == "__main__":

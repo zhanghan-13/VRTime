@@ -4,6 +4,8 @@ import com.vrtime.app.model.AppCategory
 import com.vrtime.app.model.AppStat
 import com.vrtime.app.model.DevicePlatform
 import com.vrtime.app.model.FilterMode
+import com.vrtime.app.model.GameAlias
+import com.vrtime.app.model.GameCatalog
 import com.vrtime.app.model.HeatmapDay
 import com.vrtime.app.model.LegacyBaseline
 import com.vrtime.app.model.LegacySource
@@ -411,20 +413,62 @@ object SessionAggregator {
 
     fun computeAppStats(
         sessions: List<PlaySession>,
-        baselines: List<LegacyBaseline> = emptyList()
+        baselines: List<LegacyBaseline> = emptyList(),
+        customAliases: Map<String, GameAlias> = emptyMap()
     ): List<AppStat> {
-        val sessionsByPkg = sessions.groupBy { it.packageName }
-        val baselinesByPkg = baselines.groupBy { it.packageName }
-        val allPackages = sessionsByPkg.keys + baselinesByPkg.keys
+        val titleToCanonical = mutableMapOf<String, Pair<String, String>>()
+        val sessionsByCanonical = linkedMapOf<String, MutableList<PlaySession>>()
+        val baselinesByCanonical = linkedMapOf<String, MutableList<LegacyBaseline>>()
+        val canonicalNames = mutableMapOf<String, String>()
+        val canonicalPackages = linkedMapOf<String, LinkedHashSet<String>>()
+        val customMergedIds = mutableSetOf<String>()
 
-        return allPackages.map { pkg ->
-            val sList = sessionsByPkg[pkg].orEmpty().sortedByDescending { it.startTimeMs }
-            val bList = baselinesByPkg[pkg].orEmpty().sortedByDescending { it.durationMs }
+        fun resolveGroup(pkg: String, appName: String): String {
+            val resolved = GameCatalog.resolve(pkg, appName, customAliases)
+            val norm = GameCatalog.normalizeTitleKey(resolved.displayName)
+            val cid: String
+            val displayName: String
+            if (resolved.canonicalId.startsWith("pkg:") && norm.length >= 3 && titleToCanonical.containsKey(norm)) {
+                val existing = titleToCanonical.getValue(norm)
+                cid = existing.first
+                displayName = existing.second
+            } else {
+                cid = resolved.canonicalId
+                displayName = resolved.displayName
+                if (norm.length >= 3 && !titleToCanonical.containsKey(norm)) {
+                    titleToCanonical[norm] = cid to displayName
+                }
+            }
+            canonicalNames.putIfAbsent(cid, displayName)
+            canonicalPackages.getOrPut(cid) { linkedSetOf() }.add(pkg)
+            if (resolved.isCustomAlias) customMergedIds += cid
+            return cid
+        }
+
+        for (s in sessions) {
+            val cid = resolveGroup(s.packageName, s.appName)
+            sessionsByCanonical.getOrPut(cid) { mutableListOf() }.add(s)
+        }
+        for (b in baselines) {
+            val cid = resolveGroup(b.packageName, b.appName)
+            baselinesByCanonical.getOrPut(cid) { mutableListOf() }.add(b)
+        }
+
+        val allIds = sessionsByCanonical.keys + baselinesByCanonical.keys
+        return allIds.map { cid ->
+            val sList = sessionsByCanonical[cid].orEmpty().sortedByDescending { it.startTimeMs }
+            val bList = baselinesByCanonical[cid].orEmpty().sortedByDescending { it.durationMs }
+            val pkgs = canonicalPackages[cid]?.toList().orEmpty()
+            val primaryPkg = pkgs.firstOrNull() ?: cid
 
             val exactMs = sList.sumOf { it.durationMs }
             val legacyMs = bList.sumOf { it.durationMs }
-            val displayName = sList.firstOrNull()?.appName ?: bList.firstOrNull()?.appName ?: pkg
-            val category = sList.firstOrNull()?.category ?: bList.firstOrNull()?.category ?: AppCategory.STANDALONE
+            val displayName = canonicalNames[cid] ?: sList.firstOrNull()?.appName ?: bList.firstOrNull()?.appName ?: primaryPkg
+
+            val streamMs = sList.filter { it.category == AppCategory.STREAMING }.sumOf { it.durationMs } +
+                bList.filter { it.category == AppCategory.STREAMING }.sumOf { it.durationMs }
+            val standaloneMs = (exactMs + legacyMs) - streamMs
+            val category = if (streamMs > 0L && standaloneMs <= 0L) AppCategory.STREAMING else AppCategory.STANDALONE
 
             val questMs = sList.filter { it.platform == DevicePlatform.QUEST }.sumOf { it.durationMs } +
                 bList.filter { it.platform == DevicePlatform.QUEST }.sumOf { it.durationMs }
@@ -432,9 +476,14 @@ object SessionAggregator {
                 bList.filter { it.platform == DevicePlatform.PICO }.sumOf { it.durationMs }
             val pcvrMs = sList.filter { it.platform == DevicePlatform.PCVR }.sumOf { it.durationMs } +
                 bList.filter { it.platform == DevicePlatform.PCVR }.sumOf { it.durationMs }
+            val androidMs = sList.filter { it.platform == DevicePlatform.ANDROID }.sumOf { it.durationMs } +
+                bList.filter { it.platform == DevicePlatform.ANDROID }.sumOf { it.durationMs }
+            val platformCount = listOf(questMs, picoMs, pcvrMs, androidMs).count { it > 0L }
 
             AppStat(
-                packageName = pkg,
+                canonicalId = cid,
+                packageName = primaryPkg,
+                packages = pkgs,
                 appName = displayName,
                 category = category,
                 exactMs = exactMs,
@@ -443,10 +492,13 @@ object SessionAggregator {
                 questMs = questMs,
                 picoMs = picoMs,
                 pcvrMs = pcvrMs,
+                androidMs = androidMs,
+                platformCount = platformCount,
                 sessionCount = sList.size,
                 lastDate = sList.maxOfOrNull { it.localDate } ?: "历史存量",
                 recentSessions = sList.take(12),
-                baselines = bList
+                baselines = bList,
+                isCustomMerged = cid in customMergedIds
             )
         }.sortedByDescending { it.totalMs }
     }

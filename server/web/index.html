@@ -18,6 +18,7 @@
       --stream: #c084fc;
       --quest: #60a5fa;
       --pico: #fbbf24;
+      --danger: #f87171;
     }
     * { box-sizing: border-box; }
     body {
@@ -29,7 +30,7 @@
       line-height: 1.5;
     }
     .num { font-variant-numeric: tabular-nums; }
-    .layout { max-width: 1180px; margin: 0 auto; padding: 24px 20px 48px; }
+    .layout { max-width: 1180px; margin: 0 auto; padding: 24px 20px 56px; }
     .topbar {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
       gap: 12px; padding-bottom: 18px; border-bottom: 1px solid var(--border);
@@ -49,20 +50,29 @@
     .seg button, .btn {
       background: transparent; color: var(--text-2); border: 1px solid transparent;
       border-radius: 6px; padding: 6px 12px; font-size: 12px; font-weight: 500;
-      cursor: pointer; transition: 120ms ease; text-decoration: none;
+      cursor: pointer; transition: 120ms ease; text-decoration: none; white-space: nowrap;
     }
     .seg button:hover, .btn:hover { color: var(--text); background: #1a2232; }
     .seg button.active { background: #223045; color: var(--text); }
     .btn { border-color: #2b374c; background: #151c29; color: var(--text); }
     .btn-primary { background: var(--accent-dim); border-color: #2ea043; color: #fff; }
     .btn-primary:hover { background: #2ea043; }
-    .token-bar {
-      margin-top: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
-      padding: 12px 14px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    .btn-pair { background: #16291d; border-color: #255838; color: #39d353; }
+    .btn-pair:hover { background: #1d3927; color: #56e36d; }
+    .account-bar {
+      margin-top: 16px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 10px; padding: 12px 16px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
     }
-    .token-bar input {
-      flex: 1; min-width: 200px; background: #0c1017; border: 1px solid #273246;
-      color: var(--text); padding: 7px 10px; border-radius: 7px; font-family: monospace; font-size: 12px;
+    .account-left { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .account-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .avatar-pill {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 4px 10px 4px 6px; border-radius: 99px;
+      background: #101722; border: 1px solid #283548; font-size: 12px;
+    }
+    .avatar-dot {
+      width: 22px; height: 22px; border-radius: 50%; background: #1f3328; color: var(--accent);
+      display: grid; place-items: center; font-weight: 700; font-size: 11px;
     }
     .panel {
       margin-top: 16px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
@@ -107,19 +117,71 @@
       border-radius: 9px; margin-top: 8px;
     }
     .tag {
-      display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 4px;
-      margin-left: 6px; vertical-align: middle;
+      display: inline-block; font-size: 10.5px; padding: 1px 6px; border-radius: 4px;
+      margin-left: 5px; vertical-align: middle; font-weight: 500;
     }
     .tag-stream { background: #241935; color: #d8b4fe; border: 1px solid #3e275e; }
     .tag-quest { background: #162236; color: var(--quest); }
     .tag-pico { background: #2b2111; color: var(--pico); }
-    .bar-row { margin-top: 12px; }
-    .bar-head { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 5px; }
-    .bar-track { height: 6px; border-radius: 99px; background: #1d2534; overflow: hidden; }
-    .bar-fill { height: 100%; border-radius: 99px; }
+    .tag-pcvr { background: #241935; color: var(--stream); }
+    .tag-multi { background: #13281d; color: var(--accent); border: 1px solid #224c34; }
+    .app-card {
+      padding: 10px 11px; margin-top: 8px; border-radius: 9px;
+      background: var(--panel-alt); border: 1px solid #1e2736;
+      cursor: pointer; transition: border-color 120ms ease, background 120ms ease;
+    }
+    .app-card:hover { border-color: #32415a; background: #151c29; }
+    .bar-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; margin-bottom: 6px; }
+    .bar-track {
+      height: 6px; border-radius: 99px; background: #1d2534; overflow: hidden; display: flex;
+    }
+    .bar-seg { height: 100%; }
+    .plat-meta { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; font-size: 11px; color: var(--text-2); }
+    .plat-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 4px; }
     .muted { color: var(--text-2); font-size: 12px; }
     .empty { padding: 28px 12px; text-align: center; color: var(--text-3); font-size: 12px; }
     .status-msg { font-size: 12px; color: var(--accent); }
+
+    /* Modals */
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(5, 8, 13, 0.78);
+      display: none; align-items: center; justify-content: center; padding: 20px; z-index: 50;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 100%; max-width: 460px; background: var(--panel); border: 1px solid #2b374c;
+      border-radius: 14px; padding: 20px 22px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    }
+    .modal-head {
+      display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px;
+    }
+    .modal-head h3 { margin: 0; font-size: 16px; font-weight: 600; }
+    .close-btn {
+      background: transparent; border: none; color: var(--text-2); font-size: 18px; cursor: pointer;
+    }
+    .field { margin-bottom: 12px; }
+    .field label { display: block; font-size: 12px; color: var(--text-2); margin-bottom: 5px; }
+    .field input, .field select {
+      width: 100%; background: #0c1017; border: 1px solid #273246; color: var(--text);
+      padding: 9px 11px; border-radius: 8px; font-size: 13px; outline: none;
+    }
+    .field input:focus, .field select:focus { border-color: var(--accent); }
+    .code-input {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
+      font-size: 26px !important; font-weight: 700; letter-spacing: 0.18em;
+      text-align: center; padding: 14px !important;
+    }
+    .err-text { color: var(--danger); font-size: 12px; min-height: 18px; margin-bottom: 8px; }
+    .ok-text { color: var(--accent); font-size: 12px; min-height: 18px; margin-bottom: 8px; }
+    .plat-detail-row {
+      display: flex; flex-direction: column; gap: 4px; padding: 8px 10px;
+      background: var(--panel-alt); border: 1px solid #1f2838; border-radius: 8px; margin-top: 8px;
+    }
+    .pkg-chip {
+      display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px; margin: 3px 4px 0 0;
+      background: #0d121b; border: 1px solid #243043; border-radius: 6px;
+      font-family: monospace; font-size: 11px; color: var(--text-2);
+    }
   </style>
 </head>
 <body>
@@ -136,7 +198,7 @@
         </div>
         <div>
           <h1>VRTime</h1>
-          <small id="devices-line">Meta Quest · PICO · PCVR 串流多端同步</small>
+          <small id="devices-line">Meta Quest · PICO · PCVR 跨平台多端同步</small>
         </div>
       </div>
       <div class="controls">
@@ -146,7 +208,7 @@
           <button data-mode="pico">PICO</button>
           <button data-mode="streaming">仅串流</button>
         </div>
-        <a href="/emulator" id="btn-emu-link" class="btn" style="display:none;border-color:#23452e;background:#16291d;color:#39d353;">打开安卓模拟器</a>
+        <a href="/emulator" id="btn-emu-link" class="btn btn-pair" style="display:none;">安卓模拟器</a>
         <label class="btn" style="cursor:pointer;">导入 JSON<input id="file-import" type="file" accept=".json,application/json" style="display:none" /></label>
         <button class="btn" id="btn-export-json">导出 JSON</button>
         <button class="btn" id="btn-export-csv">导出 CSV</button>
@@ -155,12 +217,21 @@
       </div>
     </div>
 
-    <div class="token-bar">
-      <span class="muted">同步口令：</span>
-      <input id="token-input" type="password" placeholder="输入同步口令（本地默认 vrtime-demo-key）" />
-      <button class="btn" id="btn-save-token">加载数据</button>
-      <button class="btn" id="btn-seed">注入示例数据</button>
-      <span id="status-msg" class="status-msg"></span>
+    <!-- Account & VR Headset Pairing Bar -->
+    <div class="account-bar">
+      <div class="account-left">
+        <div class="avatar-pill" id="account-pill">
+          <span class="avatar-dot" id="avatar-dot">V</span>
+          <span id="account-label">检测登录状态...</span>
+        </div>
+        <span id="status-msg" class="status-msg"></span>
+      </div>
+      <div class="account-right">
+        <button class="btn btn-pair" id="btn-open-pair" style="display:none;">绑定头显（6 位配对码）</button>
+        <button class="btn btn-primary" id="btn-open-auth">登录 / 注册账号</button>
+        <button class="btn" id="btn-seed">注入示例数据</button>
+        <button class="btn" id="btn-logout" style="display:none;">退出登录</button>
+      </div>
     </div>
 
     <div class="panel stats-grid">
@@ -227,19 +298,110 @@
       </div>
       <div class="box">
         <div class="section-head">
-          <h2>最常游玩应用</h2>
-          <span class="muted">按累计时长</span>
+          <h2>游戏时长排行（跨平台合并）</h2>
+          <span class="muted">点击任意游戏查看各端拆解 / 手动合并</span>
         </div>
         <div id="apps-list"><div class="empty">暂无数据</div></div>
       </div>
     </div>
   </div>
 
+  <!-- Auth Modal (Login / Register) -->
+  <div class="modal-backdrop" id="auth-modal">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>VRTime 云端账号</h3>
+        <button class="close-btn" onclick="closeModal('auth-modal')">&times;</button>
+      </div>
+      <div class="seg" style="width:100%;margin-bottom:14px;">
+        <button id="tab-login" class="active" style="flex:1;" onclick="switchAuthTab('login')">账号登录</button>
+        <button id="tab-register" style="flex:1;" onclick="switchAuthTab('register')">注册新账号</button>
+      </div>
+      <div id="auth-login-form">
+        <div class="field">
+          <label>用户名或邮箱</label>
+          <input id="login-account" type="text" placeholder="输入用户名或邮箱" autocomplete="username" />
+        </div>
+        <div class="field">
+          <label>密码</label>
+          <input id="login-password" type="password" placeholder="输入密码" autocomplete="current-password" />
+        </div>
+      </div>
+      <div id="auth-register-form" style="display:none;">
+        <div class="field">
+          <label>用户名（必填，2~48 位字母/数字）</label>
+          <input id="reg-username" type="text" placeholder="例如 albert" />
+        </div>
+        <div class="field">
+          <label>昵称（可选）</label>
+          <input id="reg-display" type="text" placeholder="例如 Albert" />
+        </div>
+        <div class="field">
+          <label>邮箱（可选，便于登录）</label>
+          <input id="reg-email" type="email" placeholder="you@example.com" />
+        </div>
+        <div class="field">
+          <label>密码（至少 6 位）</label>
+          <input id="reg-password" type="password" placeholder="设置登录密码" />
+        </div>
+      </div>
+      <div class="err-text" id="auth-err"></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <button class="btn" onclick="useDemoSpace()">使用本地演示空间</button>
+        <button class="btn btn-primary" id="btn-auth-submit" onclick="submitAuth()">登录</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 6-Digit Headset Pairing Modal -->
+  <div class="modal-backdrop" id="pair-modal">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>绑定 VR 头显（6 位配对码）</h3>
+        <button class="close-btn" onclick="closeModal('pair-modal')">&times;</button>
+      </div>
+      <p class="muted" style="margin-top:0;">
+        在 Meta Quest 或 PICO 中打开 <strong>VRTime → 数据与同步 → 获取 6 位配对码</strong>，在下方输入头显显示的 6 位数字即可免打字完成绑定。
+      </p>
+      <div class="field">
+        <label>头显 6 位配对码</label>
+        <input id="pair-code-input" class="code-input" type="text" maxlength="7" placeholder="482-915" />
+      </div>
+      <div class="err-text" id="pair-err"></div>
+      <div class="ok-text" id="pair-ok"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button class="btn" onclick="closeModal('pair-modal')">取消</button>
+        <button class="btn btn-primary" id="btn-pair-confirm" onclick="confirmPairCode()">确认绑定头显</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Cross-Platform Game Detail & Merge Modal -->
+  <div class="modal-backdrop" id="game-modal">
+    <div class="modal" style="max-width:520px;">
+      <div class="modal-head">
+        <h3 id="gm-title">游戏详情</h3>
+        <button class="close-btn" onclick="closeModal('game-modal')">&times;</button>
+      </div>
+      <div id="gm-body"></div>
+    </div>
+  </div>
+
   <script>
     let mode = "all";
     let selectedDate = "";
+    let authTab = "login";
+    let currentUser = null;
+    let allAppsCache = [];
     let token = localStorage.getItem("vrtime_token") || "vrtime-demo-key";
-    document.getElementById("token-input").value = token;
+
+    function esc(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
 
     function fmtMs(ms) {
       const mins = Math.round((ms || 0) / 60000);
@@ -267,18 +429,139 @@
       return "platform=all&category=all";
     }
 
+    function openModal(id) { document.getElementById(id).classList.add("open"); }
+    function closeModal(id) { document.getElementById(id).classList.remove("open"); }
+
+    function setStatus(msg, isErr = false) {
+      const el = document.getElementById("status-msg");
+      el.textContent = msg;
+      el.style.color = isErr ? "#f87171" : "#39d353";
+    }
+
     async function api(path, opts = {}) {
-      const res = await fetch(path, {
-        ...opts,
-        headers: {
-          "Authorization": `Bearer ${token}`,
-          "Content-Type": "application/json",
-          ...(opts.headers || {})
-        }
-      });
+      const headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+      if (token && opts.auth !== false) {
+        headers["Authorization"] = `Bearer ${token}`;
+      }
+      const res = await fetch(path, { ...opts, headers });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       return data;
+    }
+
+    function updateAccountUI() {
+      const dot = document.getElementById("avatar-dot");
+      const label = document.getElementById("account-label");
+      const btnPair = document.getElementById("btn-open-pair");
+      const btnAuth = document.getElementById("btn-open-auth");
+      const btnLogout = document.getElementById("btn-logout");
+
+      if (currentUser && !currentUser.isLegacy) {
+        const name = currentUser.displayName || currentUser.username;
+        dot.textContent = name.slice(0, 1).toUpperCase();
+        label.textContent = `${name} (@${currentUser.username})`;
+        btnPair.style.display = "inline-block";
+        btnLogout.style.display = "inline-block";
+        btnAuth.textContent = "切换账号";
+        btnAuth.className = "btn";
+      } else {
+        dot.textContent = "演";
+        label.textContent = "本地演示空间（未登录正式账号）";
+        btnPair.style.display = "none";
+        btnLogout.style.display = "none";
+        btnAuth.textContent = "登录 / 注册账号";
+        btnAuth.className = "btn btn-primary";
+      }
+    }
+
+    async function checkSession() {
+      try {
+        const me = await api("/api/v1/auth/me");
+        currentUser = me.user;
+      } catch (_) {
+        currentUser = null;
+      }
+      updateAccountUI();
+    }
+
+    function switchAuthTab(tab) {
+      authTab = tab;
+      document.getElementById("tab-login").classList.toggle("active", tab === "login");
+      document.getElementById("tab-register").classList.toggle("active", tab === "register");
+      document.getElementById("auth-login-form").style.display = tab === "login" ? "block" : "none";
+      document.getElementById("auth-register-form").style.display = tab === "register" ? "block" : "none";
+      document.getElementById("btn-auth-submit").textContent = tab === "login" ? "登录" : "注册并登录";
+      document.getElementById("auth-err").textContent = "";
+    }
+
+    async function submitAuth() {
+      const errEl = document.getElementById("auth-err");
+      errEl.textContent = "";
+      try {
+        let res;
+        if (authTab === "login") {
+          res = await api("/api/v1/auth/login", {
+            method: "POST",
+            auth: false,
+            body: JSON.stringify({
+              account: document.getElementById("login-account").value.trim(),
+              password: document.getElementById("login-password").value,
+              clientType: "web"
+            })
+          });
+        } else {
+          res = await api("/api/v1/auth/register", {
+            method: "POST",
+            auth: false,
+            body: JSON.stringify({
+              username: document.getElementById("reg-username").value.trim(),
+              displayName: document.getElementById("reg-display").value.trim(),
+              email: document.getElementById("reg-email").value.trim(),
+              password: document.getElementById("reg-password").value,
+              clientType: "web"
+            })
+          });
+        }
+        token = res.token;
+        currentUser = res.user;
+        localStorage.setItem("vrtime_token", token);
+        selectedDate = "";
+        updateAccountUI();
+        closeModal("auth-modal");
+        setStatus(`欢迎回来，${currentUser.displayName || currentUser.username}`);
+        await loadOverview();
+      } catch (e) {
+        errEl.textContent = e.message;
+      }
+    }
+
+    async function useDemoSpace() {
+      token = "vrtime-demo-key";
+      localStorage.setItem("vrtime_token", token);
+      selectedDate = "";
+      closeModal("auth-modal");
+      await checkSession();
+      await loadOverview();
+    }
+
+    async function confirmPairCode() {
+      const errEl = document.getElementById("pair-err");
+      const okEl = document.getElementById("pair-ok");
+      errEl.textContent = "";
+      okEl.textContent = "";
+      const raw = document.getElementById("pair-code-input").value.trim();
+      try {
+        const res = await api("/api/v1/auth/pair/confirm", {
+          method: "POST",
+          body: JSON.stringify({ code: raw })
+        });
+        okEl.textContent = `已成功绑定头显：${res.device.deviceName}（${res.device.platform.toUpperCase()}）！头显将在数秒内自动完成登录与首次同步。`;
+        document.getElementById("pair-code-input").value = "";
+        setStatus(`头显 ${res.device.deviceName} 绑定成功`);
+        setTimeout(() => loadOverview(), 1200);
+      } catch (e) {
+        errEl.textContent = e.message;
+      }
     }
 
     async function downloadExport(fmt) {
@@ -302,12 +585,6 @@
       }
     }
 
-    function setStatus(msg, isErr = false) {
-      const el = document.getElementById("status-msg");
-      el.textContent = msg;
-      el.style.color = isErr ? "#f87171" : "#39d353";
-    }
-
     async function loadDay(dateStr) {
       selectedDate = dateStr;
       document.getElementById("day-heading").textContent = `${dateStr} 游玩明细`;
@@ -325,17 +602,17 @@
           const ed = new Date(s.endTimeMs);
           const pad = n => String(n).padStart(2, "0");
           const range = `${pad(st.getHours())}:${pad(st.getMinutes())} – ${pad(ed.getHours())}:${pad(ed.getMinutes())}`;
-          const devCls = s.platform === "quest" ? "tag-quest" : "tag-pico";
+          const devCls = s.platform === "quest" ? "tag-quest" : (s.platform === "pcvr" ? "tag-pcvr" : "tag-pico");
           return `
             <div class="session-row">
               <div>
                 <div style="font-weight:500;">
-                  ${s.appName}
+                  ${esc(s.appName)}
                   ${s.category === "streaming" ? `<span class="tag tag-stream">串流</span>` : ""}
                 </div>
                 <div class="muted num" style="margin-top:2px;">
                   ${range}
-                  <span class="tag ${devCls}">${s.deviceName || s.platform}</span>
+                  <span class="tag ${devCls}">${esc(s.deviceName || s.platform)}</span>
                 </div>
               </div>
               <div class="num" style="font-weight:600;">${fmtMs(s.durationMs)}</div>
@@ -349,12 +626,16 @@
 
     async function loadOverview() {
       try {
-        const data = await api(`/api/v1/stats/overview?days=182&${queryParams()}`);
-        setStatus(`已同步 ${data.devices.length} 台设备`);
-        if (data.devices.length) {
-          document.getElementById("devices-line").textContent =
-            "已同步设备：" + data.devices.map(d => d.deviceName).join(" · ");
-        }
+        const [data, appsRes] = await Promise.all([
+          api(`/api/v1/stats/overview?days=182&${queryParams()}`),
+          api(`/api/v1/stats/apps?${queryParams()}`)
+        ]);
+        allAppsCache = appsRes.apps || [];
+        setStatus(`已同步 ${data.devices.length} 台设备 · 共 ${allAppsCache.length} 款游戏/应用`);
+        document.getElementById("devices-line").textContent = data.devices.length
+          ? "已绑定设备：" + data.devices.map(d => d.deviceName).join(" · ")
+          : "尚未绑定头显，点击右侧「绑定头显」输入 6 位配对码即可同步";
+
         const s = data.summary;
         document.getElementById("s-today").textContent = fmtMs(s.todayMs);
         document.getElementById("s-today-sub").textContent = `${s.todaySessions} 次会话`;
@@ -370,10 +651,11 @@
 
         if (!selectedDate) selectedDate = data.today;
         renderHeatmap(data.startDate, data.today, data.heatmap);
-        renderTopApps(data.topApps);
+        renderApps(allAppsCache.slice(0, 12));
         await loadDay(selectedDate);
       } catch (e) {
-        setStatus(`连接失败：${e.message}`, true);
+        setStatus(`加载失败：${e.message}`, true);
+        if (String(e.message).includes("登录")) openModal("auth-modal");
       }
     }
 
@@ -426,26 +708,140 @@
       }
     }
 
-    function renderTopApps(apps) {
+    function renderApps(apps) {
       const el = document.getElementById("apps-list");
       if (!apps.length) {
-        el.innerHTML = `<div class="empty">暂无应用数据，可点击“注入示例数据”体验</div>`;
+        el.innerHTML = `<div class="empty">暂无游戏数据，请先绑定头显同步或点击“注入示例数据”体验</div>`;
         return;
       }
       const maxMs = apps[0].totalMs || 1;
-      el.innerHTML = apps.map(a => `
-        <div class="bar-row">
-          <div class="bar-head">
-            <span>${a.appName}${a.category === "streaming" ? `<span class="tag tag-stream">串流</span>` : ""}${a.legacyMs > 0 ? `<span class="tag" style="background:#1a2232;color:#8e9bb0;">含存量</span>` : ""}</span>
-            <span class="num muted">${fmtMs(a.totalMs)}</span>
+      el.innerHTML = apps.map((a, idx) => {
+        const total = a.totalMs || 1;
+        const barWidthPct = Math.max(6, Math.round((total / maxMs) * 100));
+        const qPct = Math.round(((a.questMs || 0) / total) * 100);
+        const pPct = Math.round(((a.picoMs || 0) / total) * 100);
+        const pcPct = Math.round(((a.pcvrMs || 0) / total) * 100);
+        const otherPct = Math.max(0, 100 - qPct - pPct - pcPct);
+
+        const platParts = [];
+        if (a.questMs > 0) platParts.push(`<span><i class="plat-dot" style="background:var(--quest)"></i>Quest ${fmtMs(a.questMs)}</span>`);
+        if (a.picoMs > 0) platParts.push(`<span><i class="plat-dot" style="background:var(--pico)"></i>PICO ${fmtMs(a.picoMs)}</span>`);
+        if (a.pcvrMs > 0) platParts.push(`<span><i class="plat-dot" style="background:var(--stream)"></i>PCVR ${fmtMs(a.pcvrMs)}</span>`);
+
+        return `
+          <div class="app-card" onclick="openGameModal(${idx})">
+            <div class="bar-head">
+              <span style="font-weight:500;">
+                ${esc(a.appName)}
+                ${a.platformCount > 1 ? `<span class="tag tag-multi">跨 ${a.platformCount} 端</span>` : ""}
+                ${a.category === "streaming" ? `<span class="tag tag-stream">串流</span>` : ""}
+                ${a.legacyMs > 0 ? `<span class="tag" style="background:#1a2232;color:#8e9bb0;">含存量</span>` : ""}
+              </span>
+              <span class="num" style="font-weight:600;">${fmtMs(a.totalMs)}</span>
+            </div>
+            <div class="bar-track">
+              <div style="width:${barWidthPct}%;display:flex;height:100%;">
+                ${qPct > 0 ? `<div class="bar-seg" style="width:${qPct}%;background:var(--quest)"></div>` : ""}
+                ${pPct > 0 ? `<div class="bar-seg" style="width:${pPct}%;background:var(--pico)"></div>` : ""}
+                ${pcPct > 0 ? `<div class="bar-seg" style="width:${pcPct}%;background:var(--stream)"></div>` : ""}
+                ${otherPct > 0 ? `<div class="bar-seg" style="width:${otherPct}%;background:#26a641"></div>` : ""}
+              </div>
+            </div>
+            ${platParts.length ? `<div class="plat-meta num">${platParts.join("")}</div>` : ""}
           </div>
-          <div class="bar-track">
-            <div class="bar-fill" style="width:${Math.max(5, Math.round((a.totalMs / maxMs) * 100))}%;background:${a.category === "streaming" ? "#a855f7" : "#26a641"}"></div>
-          </div>
-        </div>
-      `).join("");
+        `;
+      }).join("");
     }
 
+    function openGameModal(index) {
+      const a = allAppsCache[index];
+      if (!a) return;
+      document.getElementById("gm-title").textContent = a.appName;
+      const total = a.totalMs || 1;
+      const plats = [
+        { label: "Meta Quest", ms: a.questMs || 0, color: "var(--quest)" },
+        { label: "PICO", ms: a.picoMs || 0, color: "var(--pico)" },
+        { label: "PCVR / Steam 串流", ms: a.pcvrMs || 0, color: "var(--stream)" },
+        { label: "Android / 其他", ms: a.androidMs || 0, color: "#39d353" }
+      ].filter(p => p.ms > 0);
+
+      const others = allAppsCache.filter(x => x.canonicalId !== a.canonicalId);
+      const mergeOptions = others.map(x => `<option value="${esc(x.canonicalId)}">${esc(x.appName)} (${fmtMs(x.totalMs)})</option>`).join("");
+
+      const pkgHtml = (a.packages || [a.packageName]).map(p => `
+        <span class="pkg-chip">
+          ${esc(p)}
+          ${a.isCustomMerged ? `<a href="#" style="color:#f87171;text-decoration:none;" onclick="unmergePkg('${esc(p)}');return false;" title="解除自定义合并">&times;</a>` : ""}
+        </span>
+      `).join("");
+
+      document.getElementById("gm-body").innerHTML = `
+        <div class="muted num" style="margin-bottom:10px;">
+          跨平台总计 <strong style="color:var(--text);">${fmtMs(a.totalMs)}</strong>
+          （精确记录 ${fmtMs(a.exactMs)} · 历史存量 ${fmtMs(a.legacyMs)}）
+        </div>
+        <div style="font-size:12px;color:var(--text-2);font-weight:600;margin-top:10px;">各平台游玩时长分布</div>
+        ${plats.map(p => {
+          const pct = Math.round((p.ms / total) * 100);
+          return `
+            <div class="plat-detail-row">
+              <div style="display:flex;justify-content:space-between;font-size:12px;">
+                <span><i class="plat-dot" style="background:${p.color}"></i>${p.label}</span>
+                <span class="num"><strong>${fmtMs(p.ms)}</strong> (${pct}%)</span>
+              </div>
+              <div class="bar-track"><div class="bar-seg" style="width:${Math.max(4, pct)}%;background:${p.color}"></div></div>
+            </div>
+          `;
+        }).join("")}
+        <div style="font-size:12px;color:var(--text-2);font-weight:600;margin-top:14px;">关联包名 / 来源</div>
+        <div style="margin-top:4px;">${pkgHtml}</div>
+        ${others.length ? `
+          <div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border);">
+            <div style="font-size:12px;color:var(--text-2);margin-bottom:6px;">手动合并到其他游戏（若同款游戏在多端名称/包名不一致）：</div>
+            <div style="display:flex;gap:8px;">
+              <select id="gm-merge-target" style="flex:1;background:#0c1017;border:1px solid #273246;color:var(--text);padding:7px 9px;border-radius:7px;font-size:12px;">
+                ${mergeOptions}
+              </select>
+              <button class="btn btn-primary" onclick="mergeCurrentInto('${esc(a.canonicalId)}')">合并</button>
+            </div>
+          </div>
+        ` : ""}
+      `;
+      openModal("game-modal");
+    }
+
+    async function mergeCurrentInto(sourceCid) {
+      const targetCid = document.getElementById("gm-merge-target").value;
+      const src = allAppsCache.find(x => x.canonicalId === sourceCid);
+      const dst = allAppsCache.find(x => x.canonicalId === targetCid);
+      if (!src || !dst) return;
+      const aliases = (src.packages || [src.packageName]).map(pkg => ({
+        packageName: pkg,
+        canonicalId: dst.canonicalId,
+        displayName: dst.appName
+      }));
+      try {
+        await api("/api/v1/games/aliases", { method: "POST", body: JSON.stringify({ aliases }) });
+        closeModal("game-modal");
+        setStatus(`已将「${src.appName}」合并到「${dst.appName}」`);
+        await loadOverview();
+      } catch (e) {
+        setStatus(`合并失败：${e.message}`, true);
+      }
+    }
+
+    async function unmergePkg(pkg) {
+      try {
+        await api(`/api/v1/games/aliases?package=${encodeURIComponent(pkg)}`, { method: "DELETE" });
+        closeModal("game-modal");
+        setStatus(`已解除 ${pkg} 的自定义合并`);
+        await loadOverview();
+      } catch (e) {
+        setStatus(`解除失败：${e.message}`, true);
+      }
+    }
+
+    // Event bindings
     document.querySelectorAll("#filter-seg button").forEach(b => {
       b.onclick = () => {
         document.querySelectorAll("#filter-seg button").forEach(x => x.classList.remove("active"));
@@ -454,10 +850,28 @@
         loadOverview();
       };
     });
-    document.getElementById("btn-save-token").onclick = () => {
-      token = document.getElementById("token-input").value.trim();
+    document.getElementById("btn-open-auth").onclick = () => { switchAuthTab("login"); openModal("auth-modal"); };
+    document.getElementById("btn-open-pair").onclick = () => {
+      document.getElementById("pair-err").textContent = "";
+      document.getElementById("pair-ok").textContent = "";
+      openModal("pair-modal");
+      setTimeout(() => document.getElementById("pair-code-input").focus(), 60);
+    };
+    document.getElementById("pair-code-input").addEventListener("input", (e) => {
+      const digits = e.target.value.replace(/\D/g, "").slice(0, 6);
+      e.target.value = digits.length > 3 ? `${digits.slice(0, 3)}-${digits.slice(3)}` : digits;
+    });
+    document.getElementById("pair-code-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") confirmPairCode();
+    });
+    document.getElementById("btn-logout").onclick = async () => {
+      try { await api("/api/v1/auth/logout", { method: "POST" }); } catch (_) {}
+      token = "vrtime-demo-key";
       localStorage.setItem("vrtime_token", token);
-      loadOverview();
+      selectedDate = "";
+      await checkSession();
+      await loadOverview();
+      setStatus("已退出账号");
     };
     document.getElementById("btn-refresh").onclick = () => loadOverview();
     document.getElementById("btn-export-json").onclick = () => downloadExport("json");
@@ -480,7 +894,7 @@
     document.getElementById("btn-seed").onclick = async () => {
       try {
         const res = await api("/api/v1/demo/seed", { method: "POST", body: JSON.stringify({ days: 182 }) });
-        setStatus(`已注入 ${res.seeded} 条示例会话`);
+        setStatus(`已注入 ${res.seeded} 条示例会话（含跨三端 VRChat）`);
         await loadOverview();
       } catch (e) {
         setStatus(e.message, true);
@@ -493,7 +907,10 @@
       }
     }).catch(() => {});
 
-    loadOverview();
+    (async () => {
+      await checkSession();
+      await loadOverview();
+    })();
   </script>
 </body>
 </html>

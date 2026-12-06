@@ -46,12 +46,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vrtime.app.data.DataExporter
 import com.vrtime.app.data.ExportFormat
-import com.vrtime.app.data.SettingsStore
 import com.vrtime.app.model.DevicePlatform
 import com.vrtime.app.model.StreamingCatalog
 import com.vrtime.app.ui.VRPulseUiState
@@ -68,7 +69,12 @@ fun SyncSetupScreen(
     onCollectNow: () -> Unit,
     onScanHeadsetHistory: () -> Unit,
     onToggleDemoMode: (Boolean) -> Unit,
-    onSaveSyncProfile: (String, String, DevicePlatform) -> Unit,
+    onStartPairing: () -> Unit,
+    onCancelPairing: () -> Unit,
+    onLogin: (String, String) -> Unit,
+    onRegister: (String, String, String, String) -> Unit,
+    onLogout: () -> Unit,
+    onSaveDeviceProfile: (String, DevicePlatform) -> Unit,
     onSyncNow: () -> Unit,
     onExportDownloads: (ExportFormat) -> Unit,
     onExportCustomUri: (Uri, ExportFormat) -> Unit,
@@ -82,9 +88,14 @@ fun SyncSetupScreen(
 ) {
     val context = LocalContext.current
 
-    var syncToken by remember(state.config.syncToken) { mutableStateOf(state.config.syncToken) }
     var deviceName by remember(state.config.deviceName) { mutableStateOf(state.config.deviceName) }
     var platform by remember(state.config.platform) { mutableStateOf(state.config.platform) }
+    var showPasswordForm by remember { mutableStateOf(false) }
+    var isRegisterMode by remember { mutableStateOf(false) }
+    var loginAccount by remember { mutableStateOf("") }
+    var loginPassword by remember { mutableStateOf("") }
+    var regEmail by remember { mutableStateOf("") }
+    var regDisplayName by remember { mutableStateOf("") }
     var customPkgInput by remember { mutableStateOf("") }
 
     // Manual historical baseline inputs
@@ -121,7 +132,7 @@ fun SyncSetupScreen(
             modifier = mod,
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Card 1: Multi-device Cloud Sync
+            // Card 1: Cloud Account & 6-Digit VR Headset Pairing (Scheme A)
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
@@ -138,7 +149,7 @@ fun SyncSetupScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "多设备云端同步",
+                            text = "云端账号与多头显绑定",
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = VRColors.TextPrimary
@@ -151,52 +162,248 @@ fun SyncSetupScreen(
                         )
                     }
 
-                    Text(
-                        text = "在你的 Meta Quest 与 PICO 上填入同一个同步口令，即可自动合并两台头显的游玩时长、历史存量与热力图。",
-                        fontSize = 12.sp,
-                        color = VRColors.TextSecondary,
-                        lineHeight = 18.sp
-                    )
-
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("同步口令", fontSize = 11.sp, color = VRColors.TextSecondary)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                    if (state.config.isAccountLoggedIn) {
+                        // Logged-in account card
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(VRColors.EmeraldDimBg)
+                                .border(1.dp, VRColors.EmeraldDimBorder, RoundedCornerShape(10.dp))
+                                .padding(horizontal = 14.dp, vertical = 12.dp)
                         ) {
-                            OutlinedTextField(
-                                value = syncToken,
-                                onValueChange = { syncToken = it },
-                                singleLine = true,
-                                colors = textColors,
-                                modifier = Modifier.weight(1f)
-                            )
-                            OutlinedButton(
-                                onClick = {
-                                    syncToken = SettingsStore.generateFriendlySyncKey()
-                                    onCopiedMessage("已生成新同步口令，点击保存同步生效")
-                                },
-                                contentPadding = btnPad,
-                                border = BorderStroke(1.dp, VRColors.Border),
-                                modifier = Modifier.heightIn(min = 48.dp)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text("随机生成", fontSize = 12.sp, color = VRColors.TextPrimary, maxLines = 1, softWrap = false)
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = "已绑定账号：${state.config.accountDisplayName.ifBlank { state.config.accountUsername }}",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = VRColors.Emerald
+                                    )
+                                    Text(
+                                        text = "@${state.config.accountUsername} · Meta Quest / PICO / PCVR 自动跨端合并",
+                                        fontSize = 11.sp,
+                                        color = VRColors.TextSecondary
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = onLogout,
+                                    contentPadding = btnPad,
+                                    border = BorderStroke(1.dp, VRColors.Border),
+                                    modifier = Modifier.heightIn(min = 38.dp)
+                                ) {
+                                    Text("退出账号", fontSize = 11.sp, color = VRColors.TextSecondary, maxLines = 1, softWrap = false)
+                                }
                             }
-                            OutlinedButton(
-                                onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                    cm?.setPrimaryClip(ClipData.newPlainText("sync_key", syncToken))
-                                    onCopiedMessage("已复制同步口令")
-                                },
-                                contentPadding = btnPad,
-                                border = BorderStroke(1.dp, VRColors.Border),
-                                modifier = Modifier.heightIn(min = 48.dp)
+                        }
+                    } else {
+                        Text(
+                            text = "绑定你的 VRTime 账号，即可在 Meta Quest、PICO 与 PCVR 间自动合并同一款游戏的游玩时长与热力图。",
+                            fontSize = 12.sp,
+                            color = VRColors.TextSecondary,
+                            lineHeight = 18.sp
+                        )
+
+                        // Active 6-digit VR pairing code display
+                        val ticket = state.pairingTicket
+                        if (ticket != null) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(VRColors.SurfaceAlt)
+                                    .border(1.dp, VRColors.EmeraldDimBorder, RoundedCornerShape(10.dp))
+                                    .padding(14.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text("复制", fontSize = 12.sp, color = VRColors.TextSecondary, maxLines = 1, softWrap = false)
+                                Text(
+                                    text = "头显 6 位快捷配对码（10 分钟有效）",
+                                    fontSize = 11.sp,
+                                    color = VRColors.TextSecondary
+                                )
+                                Text(
+                                    text = ticket.formattedCode,
+                                    fontSize = 32.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace,
+                                    letterSpacing = 4.sp,
+                                    color = VRColors.Emerald,
+                                    textAlign = TextAlign.Center
+                                )
+                                Text(
+                                    text = "在手机或电脑打开 VRTime 网页看板登录账号 → 点击「绑定头显」输入这 6 位码，确认后头显会自动完成绑定并同步。",
+                                    fontSize = 11.sp,
+                                    color = VRColors.TextSecondary,
+                                    textAlign = TextAlign.Center,
+                                    lineHeight = 16.sp
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = onStartPairing,
+                                        enabled = !state.isStartingPair,
+                                        contentPadding = btnPad,
+                                        border = BorderStroke(1.dp, VRColors.Border),
+                                        modifier = Modifier.heightIn(min = 38.dp)
+                                    ) {
+                                        Text("重新获取", fontSize = 12.sp, color = VRColors.TextPrimary, maxLines = 1, softWrap = false)
+                                    }
+                                    OutlinedButton(
+                                        onClick = onCancelPairing,
+                                        contentPadding = btnPad,
+                                        border = BorderStroke(1.dp, VRColors.Border),
+                                        modifier = Modifier.heightIn(min = 38.dp)
+                                    ) {
+                                        Text("取消等待", fontSize = 12.sp, color = VRColors.TextSecondary, maxLines = 1, softWrap = false)
+                                    }
+                                }
+                            }
+                        } else {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = onStartPairing,
+                                    enabled = !state.isStartingPair,
+                                    contentPadding = btnPad,
+                                    colors = ButtonDefaults.buttonColors(containerColor = VRColors.EmeraldAction),
+                                    modifier = Modifier.heightIn(min = 44.dp)
+                                ) {
+                                    Text(
+                                        text = if (state.isStartingPair) "正在获取配对码..." else "获取 6 位配对码（推荐·免打字）",
+                                        fontSize = 12.sp,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { showPasswordForm = !showPasswordForm },
+                                    contentPadding = btnPad,
+                                    border = BorderStroke(1.dp, VRColors.Border),
+                                    modifier = Modifier.heightIn(min = 44.dp)
+                                ) {
+                                    Text(
+                                        text = if (showPasswordForm) "收起账号密码登录" else "账号密码登录 / 注册",
+                                        fontSize = 12.sp,
+                                        color = VRColors.TextPrimary,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+
+                        if (showPasswordForm && ticket == null) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(VRColors.SurfaceAlt)
+                                    .border(1.dp, VRColors.BorderSubtle, RoundedCornerShape(10.dp))
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    listOf(false to "登录已有账号", true to "注册新账号").forEach { (reg, lbl) ->
+                                        val active = isRegisterMode == reg
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(7.dp))
+                                                .background(if (active) VRColors.SurfaceElevated else VRColors.Surface)
+                                                .border(
+                                                    1.dp,
+                                                    if (active) VRColors.Emerald else VRColors.Border,
+                                                    RoundedCornerShape(7.dp)
+                                                )
+                                                .clickable { isRegisterMode = reg }
+                                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                        ) {
+                                            Text(
+                                                text = lbl,
+                                                fontSize = 12.sp,
+                                                color = if (active) VRColors.TextPrimary else VRColors.TextSecondary
+                                            )
+                                        }
+                                    }
+                                }
+                                OutlinedTextField(
+                                    value = loginAccount,
+                                    onValueChange = { loginAccount = it },
+                                    singleLine = true,
+                                    placeholder = {
+                                        Text(
+                                            if (isRegisterMode) "用户名（2~48 位字母/数字）" else "用户名或邮箱",
+                                            fontSize = 12.sp,
+                                            color = VRColors.TextMuted
+                                        )
+                                    },
+                                    colors = textColors,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                if (isRegisterMode) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedTextField(
+                                            value = regDisplayName,
+                                            onValueChange = { regDisplayName = it },
+                                            singleLine = true,
+                                            placeholder = { Text("昵称（可选）", fontSize = 12.sp, color = VRColors.TextMuted) },
+                                            colors = textColors,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        OutlinedTextField(
+                                            value = regEmail,
+                                            onValueChange = { regEmail = it },
+                                            singleLine = true,
+                                            placeholder = { Text("邮箱（可选）", fontSize = 12.sp, color = VRColors.TextMuted) },
+                                            colors = textColors,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                                OutlinedTextField(
+                                    value = loginPassword,
+                                    onValueChange = { loginPassword = it },
+                                    singleLine = true,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    placeholder = { Text("密码（至少 6 位）", fontSize = 12.sp, color = VRColors.TextMuted) },
+                                    colors = textColors,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Button(
+                                    onClick = {
+                                        if (isRegisterMode) {
+                                            onRegister(loginAccount, loginPassword, regEmail, regDisplayName)
+                                        } else {
+                                            onLogin(loginAccount, loginPassword)
+                                        }
+                                    },
+                                    enabled = !state.isAuthenticating,
+                                    colors = ButtonDefaults.buttonColors(containerColor = VRColors.EmeraldAction),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 42.dp)
+                                ) {
+                                    Text(
+                                        text = when {
+                                            state.isAuthenticating -> "请稍候..."
+                                            isRegisterMode -> "注册并绑定此头显"
+                                            else -> "登录并绑定此头显"
+                                        },
+                                        fontSize = 12.sp,
+                                        color = Color.White
+                                    )
+                                }
                             }
                         }
                     }
+
+                    HorizontalDivider(color = VRColors.Border)
 
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("当前设备名称", fontSize = 11.sp, color = VRColors.TextSecondary)
@@ -238,24 +445,22 @@ fun SyncSetupScreen(
                         }
                     }
 
-                    HorizontalDivider(color = VRColors.Border)
-
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         OutlinedButton(
-                            onClick = { onSaveSyncProfile(syncToken, deviceName, platform) },
+                            onClick = { onSaveDeviceProfile(deviceName, platform) },
                             border = BorderStroke(1.dp, VRColors.Border),
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 46.dp)
                         ) {
-                            Text("仅保存设置", fontSize = 12.sp, color = VRColors.TextPrimary)
+                            Text("保存设备名", fontSize = 12.sp, color = VRColors.TextPrimary)
                         }
                         Button(
                             onClick = {
-                                onSaveSyncProfile(syncToken, deviceName, platform)
+                                onSaveDeviceProfile(deviceName, platform)
                                 onSyncNow()
                             },
                             enabled = !state.isSyncing,

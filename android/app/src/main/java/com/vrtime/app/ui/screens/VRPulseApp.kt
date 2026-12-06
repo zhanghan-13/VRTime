@@ -224,6 +224,16 @@ private fun LeftNavRail(
                         color = VRColors.TextPrimary,
                         maxLines = 1
                     )
+                    Text(
+                        text = if (state.config.isAccountLoggedIn) {
+                            "账号：@${state.config.accountUsername}"
+                        } else {
+                            "未绑定正式账号"
+                        },
+                        fontSize = 11.sp,
+                        color = if (state.config.isAccountLoggedIn) VRColors.Emerald else VRColors.TextMuted,
+                        maxLines = 1
+                    )
                     val syncText = if (state.config.lastSyncAtMs > 0L) {
                         "上次同步 " + Instant.ofEpochMilli(state.config.lastSyncAtMs)
                             .atZone(ZoneId.systemDefault())
@@ -317,7 +327,7 @@ private fun MainWorkspace(
             val heading = when (state.activeTab) {
                 NavTab.OVERVIEW -> "游玩总览"
                 NavTab.APPS -> "应用时长排行"
-                NavTab.SYNC -> "数据与同步"
+                NavTab.SYNC -> "账号与同步"
                 NavTab.ABOUT -> "关于 VRTime"
             }
             Text(
@@ -371,7 +381,7 @@ private fun MainWorkspace(
                 state = state,
                 isWideLayout = isWide,
                 onSelectDate = viewModel::selectDate,
-                onOpenApp = { pkg -> viewModel.selectApp(pkg, switchToAppsTab = true) },
+                onOpenApp = { cid -> viewModel.selectApp(cid, switchToAppsTab = true) },
                 onViewAllApps = { viewModel.selectTab(NavTab.APPS) },
                 modifier = Modifier.weight(1f)
             )
@@ -380,7 +390,9 @@ private fun MainWorkspace(
                 isWideLayout = isWide,
                 onSearchChange = viewModel::updateSearch,
                 onSortChange = viewModel::selectSort,
-                onSelectApp = { pkg -> viewModel.selectApp(pkg, switchToAppsTab = false) },
+                onSelectApp = { cid -> viewModel.selectApp(cid, switchToAppsTab = false) },
+                onMergeGames = viewModel::mergeGames,
+                onUnmergePackage = viewModel::unmergePackage,
                 modifier = Modifier.weight(1f)
             )
             NavTab.SYNC -> SyncSetupScreen(
@@ -390,7 +402,12 @@ private fun MainWorkspace(
                 onCollectNow = { viewModel.collectUsageNow(silent = false) },
                 onScanHeadsetHistory = viewModel::scanHeadsetHistoryNow,
                 onToggleDemoMode = viewModel::toggleDemoMode,
-                onSaveSyncProfile = viewModel::updateSyncProfile,
+                onStartPairing = viewModel::startHeadsetPairing,
+                onCancelPairing = viewModel::cancelHeadsetPairing,
+                onLogin = viewModel::loginWithPassword,
+                onRegister = viewModel::registerAccount,
+                onLogout = viewModel::logoutAccount,
+                onSaveDeviceProfile = viewModel::updateDeviceProfile,
                 onSyncNow = viewModel::syncNow,
                 onExportDownloads = viewModel::exportToDownloads,
                 onExportCustomUri = viewModel::exportToCustomUri,

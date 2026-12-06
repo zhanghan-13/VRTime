@@ -1,9 +1,13 @@
 package com.vrtime.app.sync
 
+import com.vrtime.app.BuildConfig
+import com.vrtime.app.model.AccountProfile
 import com.vrtime.app.model.AppCategory
 import com.vrtime.app.model.DevicePlatform
+import com.vrtime.app.model.GameAlias
 import com.vrtime.app.model.LegacyBaseline
 import com.vrtime.app.model.LegacySource
+import com.vrtime.app.model.PairingTicket
 import com.vrtime.app.model.PlaySession
 import com.vrtime.app.model.SyncConfig
 import com.vrtime.app.model.SyncResult
@@ -18,17 +22,127 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
+data class AuthSession(
+    val token: String,
+    val user: AccountProfile
+)
+
+data class PairingPollResult(
+    val status: String, // pending | approved | consumed | expired
+    val token: String? = null,
+    val user: AccountProfile? = null
+)
+
 data class SyncPayloadBundle(
     val result: SyncResult,
     val pulledSessions: List<PlaySession>,
-    val pulledBaselines: List<LegacyBaseline>
+    val pulledBaselines: List<LegacyBaseline>,
+    val pulledAliases: List<GameAlias>
 )
 
 /**
- * Lightweight HTTP/JSON client (zero external dependencies) that syncs both
- * exact VR sessions and multi-year historical baselines bidirectionally.
+ * Zero-dependency HTTP/JSON client supporting:
+ * - Multi-user account auth (register, login, logout)
+ * - TV/VR-style 6-digit headset pairing (startPairing -> pollPairing)
+ * - Bidirectional sync of sessions, legacy baselines, and custom cross-platform game aliases
  */
 class CloudSyncClient {
+
+    suspend fun register(
+        serverUrl: String,
+        username: String,
+        password: String,
+        email: String,
+        displayName: String,
+        deviceId: String,
+        deviceName: String
+    ): Result<AuthSession> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = cleanBaseUrl(serverUrl)
+            val body = JSONObject().apply {
+                put("username", username.trim())
+                put("password", password)
+                put("email", email.trim())
+                put("displayName", displayName.trim())
+                put("clientType", "headset")
+                put("deviceId", deviceId)
+                put("deviceName", deviceName)
+            }
+            val resp = requestJson("$base/api/v1/auth/register", "POST", "", body.toString())
+            parseAuthSession(resp)
+        }
+    }
+
+    suspend fun login(
+        serverUrl: String,
+        account: String,
+        password: String,
+        deviceId: String,
+        deviceName: String
+    ): Result<AuthSession> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = cleanBaseUrl(serverUrl)
+            val body = JSONObject().apply {
+                put("account", account.trim())
+                put("password", password)
+                put("clientType", "headset")
+                put("deviceId", deviceId)
+                put("deviceName", deviceName)
+            }
+            val resp = requestJson("$base/api/v1/auth/login", "POST", "", body.toString())
+            parseAuthSession(resp)
+        }
+    }
+
+    suspend fun logout(serverUrl: String, token: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (token.isNotBlank()) {
+                val base = cleanBaseUrl(serverUrl)
+                requestJson("$base/api/v1/auth/logout", "POST", token, "{}")
+            }
+            Unit
+        }
+    }
+
+    suspend fun startPairing(
+        serverUrl: String,
+        deviceId: String,
+        deviceName: String,
+        platform: DevicePlatform
+    ): Result<PairingTicket> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = cleanBaseUrl(serverUrl)
+            val body = JSONObject().apply {
+                put("deviceId", deviceId)
+                put("deviceName", deviceName)
+                put("platform", platform.apiValue)
+            }
+            val resp = requestJson("$base/api/v1/auth/pair/start", "POST", "", body.toString())
+            PairingTicket(
+                code = resp.getString("code"),
+                formattedCode = resp.optString("formattedCode", resp.getString("code")),
+                pollSecret = resp.getString("pollSecret"),
+                expiresAtMs = resp.optLong("expiresAtMs", System.currentTimeMillis() + 600_000L)
+            )
+        }
+    }
+
+    suspend fun pollPairing(serverUrl: String, pollSecret: String): Result<PairingPollResult> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val base = cleanBaseUrl(serverUrl)
+                val enc = URLEncoder.encode(pollSecret, "UTF-8")
+                val resp = requestJson("$base/api/v1/auth/pair/poll?secret=$enc", "GET", "", null)
+                val status = resp.optString("status", "expired")
+                val token = resp.optString("token", "").ifBlank { null }
+                val userObj = resp.optJSONObject("user")
+                PairingPollResult(
+                    status = status,
+                    token = token,
+                    user = userObj?.let(::parseUser)
+                )
+            }
+        }
 
     suspend fun syncBidirectional(
         config: SyncConfig,
@@ -36,10 +150,8 @@ class CloudSyncClient {
         unsyncedBaselines: List<LegacyBaseline>
     ): Result<SyncPayloadBundle> = withContext(Dispatchers.IO) {
         runCatching {
-            val baseUrl = config.serverUrl.trim().trimEnd('/')
-            require(baseUrl.startsWith("http://") || baseUrl.startsWith("https://")) {
-                "云端同步服务配置异常"
-            }
+            val baseUrl = cleanBaseUrl(config.serverUrl)
+            require(config.syncToken.isNotBlank()) { "请先绑定账号后再进行云端同步" }
             val start = System.currentTimeMillis()
 
             val realSessions = unsyncedSessions.filterNot { it.sessionId.startsWith("demo:") }
@@ -50,7 +162,7 @@ class CloudSyncClient {
                     put("deviceId", config.deviceId)
                     put("deviceName", config.deviceName)
                     put("platform", config.platform.apiValue)
-                    put("appVersion", "1.1.0")
+                    put("appVersion", BuildConfig.VERSION_NAME)
                 })
                 put("sessions", JSONArray().apply {
                     for (s in realSessions) {
@@ -82,6 +194,15 @@ class CloudSyncClient {
                             put("source", b.source.apiValue)
                             put("note", b.note)
                             put("updatedAtMs", b.updatedAtMs)
+                        })
+                    }
+                })
+                put("aliases", JSONArray().apply {
+                    for (a in config.customGameAliases.values) {
+                        put(JSONObject().apply {
+                            put("packageName", a.packageName)
+                            put("canonicalId", a.canonicalId)
+                            put("displayName", a.displayName)
                         })
                     }
                 })
@@ -148,6 +269,18 @@ class CloudSyncClient {
                 )
             }
 
+            val pulledAliases = mutableListOf<GameAlias>()
+            val aliasesArr = pullResp.optJSONArray("aliases") ?: JSONArray()
+            for (i in 0 until aliasesArr.length()) {
+                val obj = aliasesArr.optJSONObject(i) ?: continue
+                val pkg = obj.optString("packageName").trim().lowercase()
+                val cid = obj.optString("canonicalId").trim()
+                val dname = obj.optString("displayName").trim()
+                if (pkg.isNotEmpty() && cid.isNotEmpty() && dname.isNotEmpty()) {
+                    pulledAliases += GameAlias(pkg, cid, dname)
+                }
+            }
+
             val latency = System.currentTimeMillis() - start
             SyncPayloadBundle(
                 result = SyncResult(
@@ -159,10 +292,31 @@ class CloudSyncClient {
                     latencyMs = latency
                 ),
                 pulledSessions = pulledSessions,
-                pulledBaselines = pulledBaselines
+                pulledBaselines = pulledBaselines,
+                pulledAliases = pulledAliases
             )
         }
     }
+
+    private fun cleanBaseUrl(raw: String): String {
+        val base = raw.trim().trimEnd('/')
+        require(base.startsWith("http://") || base.startsWith("https://")) { "云端同步服务配置异常" }
+        return base
+    }
+
+    private fun parseAuthSession(resp: JSONObject): AuthSession {
+        val token = resp.getString("token")
+        val user = parseUser(resp.getJSONObject("user"))
+        return AuthSession(token = token, user = user)
+    }
+
+    private fun parseUser(obj: JSONObject): AccountProfile = AccountProfile(
+        userId = obj.getString("userId"),
+        username = obj.getString("username"),
+        email = obj.optString("email", ""),
+        displayName = obj.optString("displayName", obj.getString("username")),
+        isLegacy = obj.optBoolean("isLegacy", false)
+    )
 
     private fun requestJson(url: String, method: String, token: String, body: String?): JSONObject {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -189,11 +343,11 @@ class CloudSyncClient {
             }.orEmpty()
 
             if (code == 401) {
-                throw IllegalStateException("同步口令不正确，请核对后重试")
+                throw IllegalStateException("登录凭证已失效，请重新绑定账号")
             }
             if (code !in 200..299) {
                 val msg = runCatching { JSONObject(text).optString("error") }.getOrDefault("")
-                throw IllegalStateException(msg.ifBlank { "同步失败 (HTTP $code)" })
+                throw IllegalStateException(msg.ifBlank { "请求失败 (HTTP $code)" })
             }
             return JSONObject(text)
         } finally {

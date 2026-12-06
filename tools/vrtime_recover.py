@@ -572,7 +572,9 @@ def main() -> None:
     parser.add_argument("--srum-csv", help="解析 SrumECmd 导出的 AppResourceUseInfo CSV（抢救近 60 天 PCVR 串流）")
     parser.add_argument("-o", "--output", default="vrtime-recovery.json", help="输出 VRTime v2 JSON 路径")
     parser.add_argument("--push-url", help="直接推送到 VRTime 服务端地址（例如 http://127.0.0.1:8787）")
-    parser.add_argument("--sync-key", default="vrtime-demo-key", help="同步口令（配合 --push-url）")
+    parser.add_argument("--account", help="VRTime 账号用户名或邮箱（配合 --password 自动登录并推送）")
+    parser.add_argument("--password", help="VRTime 账号密码")
+    parser.add_argument("--sync-key", default="vrtime-demo-key", help="Bearer Token 或旧版同步口令（未指定 --account 时使用）")
 
     args = parser.parse_args()
     extra_appids = {s.strip() for s in (args.steam_appids or "").split(",") if s.strip()}
@@ -627,7 +629,23 @@ def main() -> None:
     print(f"[完成] 已保存 {len(sessions)} 条精确会话 + {len(baselines)} 条历史存量 -> {out_path.resolve()}")
 
     if args.push_url:
-        res = push_bundle(args.push_url, args.sync_key, bundle)
+        token = args.sync_key
+        if args.account and args.password:
+            login_url = args.push_url.rstrip("/") + "/api/v1/auth/login"
+            login_req = urllib.request.Request(
+                login_url,
+                data=json.dumps(
+                    {"account": args.account, "password": args.password, "clientType": "cli"},
+                    ensure_ascii=False,
+                ).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json; charset=utf-8"},
+            )
+            with urllib.request.urlopen(login_req, timeout=15) as resp:
+                auth_data = json.loads(resp.read().decode("utf-8"))
+                token = auth_data["token"]
+                print(f"[账号登录成功] {auth_data['user']['username']}")
+        res = push_bundle(args.push_url, token, bundle)
         print(f"[云端推送成功] 服务端已入库: {res}")
 
 

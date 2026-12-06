@@ -4,6 +4,7 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.vrtime.app.BuildConfig
 import com.vrtime.app.data.DataExporter
 import com.vrtime.app.data.DemoDataGenerator
 import com.vrtime.app.data.ExportFormat
@@ -11,26 +12,32 @@ import com.vrtime.app.data.SettingsStore
 import com.vrtime.app.data.VRPulseDatabase
 import com.vrtime.app.data.toDomain
 import com.vrtime.app.data.toEntity
+import com.vrtime.app.model.AccountProfile
 import com.vrtime.app.model.AppCategory
 import com.vrtime.app.model.AppSortMode
 import com.vrtime.app.model.AppStat
 import com.vrtime.app.model.DevicePlatform
 import com.vrtime.app.model.FilterMode
+import com.vrtime.app.model.GameAlias
 import com.vrtime.app.model.HeatmapDay
 import com.vrtime.app.model.LegacyBaseline
 import com.vrtime.app.model.LegacySource
 import com.vrtime.app.model.OverviewSummary
+import com.vrtime.app.model.PairingTicket
 import com.vrtime.app.model.PlaySession
 import com.vrtime.app.model.SyncConfig
 import com.vrtime.app.sync.CloudSyncClient
 import com.vrtime.app.tracking.SessionAggregator
 import com.vrtime.app.tracking.UsageStatsCollector
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
@@ -39,7 +46,7 @@ import java.util.Locale
 enum class NavTab(val label: String) {
     OVERVIEW("总览热力图"),
     APPS("应用时长"),
-    SYNC("数据与同步"),
+    SYNC("账号与同步"),
     ABOUT("关于")
 }
 
@@ -49,7 +56,7 @@ data class VRPulseUiState(
     val selectedDate: String = LocalDate.now().toString(),
     val searchQuery: String = "",
     val appSortMode: AppSortMode = AppSortMode.DURATION,
-    val selectedAppPkg: String? = null,
+    val selectedAppId: String? = null,
     val hasUsagePermission: Boolean = false,
     val adbCommand: String = "",
     val config: SyncConfig = SyncConfig(),
@@ -60,6 +67,9 @@ data class VRPulseUiState(
     val heatmap: Map<String, HeatmapDay> = emptyMap(),
     val selectedDaySessions: List<PlaySession> = emptyList(),
     val allApps: List<AppStat> = emptyList(),
+    val pairingTicket: PairingTicket? = null,
+    val isStartingPair: Boolean = false,
+    val isAuthenticating: Boolean = false,
     val isSyncing: Boolean = false,
     val isCollecting: Boolean = false,
     val isScanningHistory: Boolean = false,
@@ -77,6 +87,8 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     private val settingsStore = SettingsStore(application)
     private val collector = UsageStatsCollector(application)
     private val syncClient = CloudSyncClient()
+
+    private var pairingPollJob: Job? = null
 
     private val _uiState = MutableStateFlow(
         VRPulseUiState(
@@ -155,7 +167,11 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                 val daySessions = filteredSessions
                     .filter { it.localDate == selDate }
                     .sortedBy { it.startTimeMs }
-                val apps = SessionAggregator.computeAppStats(filteredSessions, filteredBaselines)
+                val apps = SessionAggregator.computeAppStats(
+                    sessions = filteredSessions,
+                    baselines = filteredBaselines,
+                    customAliases = cfg.customGameAliases
+                )
 
                 _uiState.value.copy(
                     filterMode = filter,
@@ -168,9 +184,9 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                     heatmap = heatmap,
                     selectedDaySessions = daySessions,
                     allApps = apps,
-                    selectedAppPkg = _uiState.value.selectedAppPkg
-                        ?.takeIf { pkg -> apps.any { it.packageName == pkg } }
-                        ?: apps.firstOrNull()?.packageName
+                    selectedAppId = _uiState.value.selectedAppId
+                        ?.takeIf { id -> apps.any { it.canonicalId == id } }
+                        ?: apps.firstOrNull()?.canonicalId
                 )
             }.collect { next ->
                 _uiState.value = next
@@ -232,10 +248,10 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(appSortMode = mode) }
     }
 
-    fun selectApp(pkg: String, switchToAppsTab: Boolean = false) {
+    fun selectApp(canonicalId: String, switchToAppsTab: Boolean = false) {
         _uiState.update {
             it.copy(
-                selectedAppPkg = pkg,
+                selectedAppId = canonicalId,
                 activeTab = if (switchToAppsTab) NavTab.APPS else it.activeTab
             )
         }
@@ -255,7 +271,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             if (enabled) {
                 ensureDemoSeeded()
-                showBanner("已开启演示模式（含 Quest 3 + PICO 4 Ultra + 历史存量示例数据）")
+                showBanner("已开启演示模式（含跨三端 VRChat、Quest 3 + PICO 4 Ultra 示例数据）")
             } else {
                 withContext(Dispatchers.IO) {
                     dao.clearDemoSessions()
@@ -270,19 +286,194 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun updateSyncProfile(
-        syncToken: String,
-        deviceName: String,
-        platform: DevicePlatform
-    ) {
+    fun updateDeviceProfile(deviceName: String, platform: DevicePlatform) {
         val updated = configFlow.value.copy(
-            syncToken = syncToken.trim(),
             deviceName = deviceName.trim().ifBlank { configFlow.value.deviceName },
             platform = platform
         )
         settingsStore.save(updated)
         configFlow.value = updated
-        showBanner("同步设置已保存")
+        showBanner("设备信息已保存")
+    }
+
+    // ------------------------------------------------------------------
+    // Account Auth & 6-Digit VR Headset Pairing (Scheme A)
+    // ------------------------------------------------------------------
+    fun startHeadsetPairing() {
+        pairingPollJob?.cancel()
+        viewModelScope.launch {
+            _uiState.update { it.copy(isStartingPair = true, pairingTicket = null) }
+            val cfg = configFlow.value
+            val result = syncClient.startPairing(
+                serverUrl = cfg.serverUrl,
+                deviceId = cfg.deviceId,
+                deviceName = cfg.deviceName,
+                platform = cfg.platform
+            )
+            _uiState.update { it.copy(isStartingPair = false) }
+            result.onSuccess { ticket ->
+                _uiState.update { it.copy(pairingTicket = ticket) }
+                showBanner("已生成 6 位配对码 ${ticket.formattedCode}，请在电脑/手机网页端确认绑定")
+                startPairingPolling(ticket)
+            }.onFailure { err ->
+                showBanner("获取配对码失败：${err.message ?: "请检查网络连接"}", isError = true)
+            }
+        }
+    }
+
+    fun cancelHeadsetPairing() {
+        pairingPollJob?.cancel()
+        pairingPollJob = null
+        _uiState.update { it.copy(pairingTicket = null) }
+    }
+
+    private fun startPairingPolling(ticket: PairingTicket) {
+        pairingPollJob?.cancel()
+        pairingPollJob = viewModelScope.launch {
+            val serverUrl = configFlow.value.serverUrl
+            while (isActive) {
+                delay(2_500L)
+                if (System.currentTimeMillis() > ticket.expiresAtMs) {
+                    _uiState.update { it.copy(pairingTicket = null) }
+                    showBanner("配对码已过期，请重新获取", isError = true)
+                    break
+                }
+                val poll = syncClient.pollPairing(serverUrl, ticket.pollSecret).getOrNull() ?: continue
+                when (poll.status) {
+                    "approved" -> {
+                        val token = poll.token
+                        val user = poll.user
+                        if (!token.isNullOrBlank() && user != null) {
+                            completeAccountBinding(token, user)
+                        }
+                        break
+                    }
+                    "expired", "consumed" -> {
+                        _uiState.update { it.copy(pairingTicket = null) }
+                        showBanner("配对码已失效，请重新获取", isError = true)
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    fun loginWithPassword(account: String, password: String) {
+        if (account.isBlank() || password.isBlank()) {
+            showBanner("请输入用户名/邮箱与密码", isError = true)
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAuthenticating = true) }
+            val cfg = configFlow.value
+            val result = syncClient.login(cfg.serverUrl, account, password, cfg.deviceId, cfg.deviceName)
+            _uiState.update { it.copy(isAuthenticating = false) }
+            result.onSuccess { auth ->
+                completeAccountBinding(auth.token, auth.user)
+            }.onFailure { err ->
+                showBanner("登录失败：${err.message ?: "账号或密码错误"}", isError = true)
+            }
+        }
+    }
+
+    fun registerAccount(username: String, password: String, email: String, displayName: String) {
+        if (username.isBlank() || password.length < 6) {
+            showBanner("请输入用户名与至少 6 位密码", isError = true)
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isAuthenticating = true) }
+            val cfg = configFlow.value
+            val result = syncClient.register(
+                serverUrl = cfg.serverUrl,
+                username = username,
+                password = password,
+                email = email,
+                displayName = displayName,
+                deviceId = cfg.deviceId,
+                deviceName = cfg.deviceName
+            )
+            _uiState.update { it.copy(isAuthenticating = false) }
+            result.onSuccess { auth ->
+                completeAccountBinding(auth.token, auth.user)
+            }.onFailure { err ->
+                showBanner("注册失败：${err.message ?: "请检查输入内容"}", isError = true)
+            }
+        }
+    }
+
+    private suspend fun completeAccountBinding(token: String, user: AccountProfile) {
+        pairingPollJob?.cancel()
+        pairingPollJob = null
+        withContext(Dispatchers.IO) {
+            dao.markAllRealUnsynced()
+            baselineDao.markAllRealUnsynced()
+        }
+        val nextCfg = configFlow.value.copy(
+            syncToken = token,
+            accountUserId = user.userId,
+            accountUsername = user.username,
+            accountDisplayName = user.displayName.ifBlank { user.username },
+            lastPullCursorMs = 0L
+        )
+        settingsStore.save(nextCfg)
+        configFlow.value = nextCfg
+        _uiState.update { it.copy(pairingTicket = null) }
+        showBanner("已绑定账号：${nextCfg.accountDisplayName} (@${nextCfg.accountUsername})，正在自动同步...")
+        syncNow()
+    }
+
+    fun logoutAccount() {
+        pairingPollJob?.cancel()
+        pairingPollJob = null
+        val oldToken = configFlow.value.syncToken
+        val serverUrl = configFlow.value.serverUrl
+        viewModelScope.launch {
+            if (oldToken.startsWith("vrt_")) {
+                syncClient.logout(serverUrl, oldToken)
+            }
+            val fallbackToken = if (configFlow.value.demoMode || BuildConfig.DEBUG) "vrtime-demo-key" else ""
+            val cleared = configFlow.value.copy(
+                syncToken = fallbackToken,
+                accountUserId = "",
+                accountUsername = "",
+                accountDisplayName = "",
+                lastPullCursorMs = 0L
+            )
+            settingsStore.save(cleared)
+            configFlow.value = cleared
+            _uiState.update { it.copy(pairingTicket = null) }
+            showBanner("已退出当前账号")
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Cross-Platform Custom Game Merge
+    // ------------------------------------------------------------------
+    fun mergeGames(source: AppStat, target: AppStat) {
+        if (source.canonicalId == target.canonicalId) return
+        val nextAliases = configFlow.value.customGameAliases.toMutableMap()
+        for (pkg in source.packages) {
+            val key = pkg.trim().lowercase()
+            if (key.isNotEmpty()) {
+                nextAliases[key] = GameAlias(key, target.canonicalId, target.appName)
+            }
+        }
+        val updated = configFlow.value.copy(customGameAliases = nextAliases)
+        settingsStore.save(updated)
+        configFlow.value = updated
+        _uiState.update { it.copy(selectedAppId = target.canonicalId) }
+        showBanner("已将「${source.appName}」合并到「${target.appName}」（下次同步将自动同步到云端）")
+    }
+
+    fun unmergePackage(packageName: String) {
+        val key = packageName.trim().lowercase()
+        if (!configFlow.value.customGameAliases.containsKey(key)) return
+        val nextAliases = configFlow.value.customGameAliases - key
+        val updated = configFlow.value.copy(customGameAliases = nextAliases)
+        settingsStore.save(updated)
+        configFlow.value = updated
+        showBanner("已解除 $packageName 的自定义合并")
     }
 
     fun addCustomStreamingPackage(pkg: String) {
@@ -325,10 +516,6 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    /**
-     * Full best-effort headset historical recovery:
-     * Pulls 10d fine events + retained INTERVAL_DAILY buckets + 2y INTERVAL_MONTHLY/YEARLY baselines.
-     */
     fun scanHeadsetHistoryNow() {
         if (!collector.hasUsageStatsPermission()) {
             showBanner("尚未获得使用情况访问权限，请先授权后再扫描头显存量", isError = true)
@@ -490,6 +677,12 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun syncNow() {
+        val currentCfg = configFlow.value
+        if (currentCfg.syncToken.isBlank()) {
+            selectTab(NavTab.SYNC)
+            showBanner("请先绑定账号（推荐使用 6 位配对码免打字绑定）后再同步", isError = true)
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isSyncing = true) }
             if (collector.hasUsageStatsPermission()) {
@@ -537,9 +730,14 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                         baselineDao.upsertAll(bundle.pulledBaselines.map { it.toEntity(syncedOverride = true) })
                     }
                 }
+                val mergedAliases = cfg.customGameAliases.toMutableMap()
+                for (a in bundle.pulledAliases) {
+                    mergedAliases[a.packageName.lowercase()] = a
+                }
                 val nextCfg = cfg.copy(
                     lastSyncAtMs = System.currentTimeMillis(),
-                    lastPullCursorMs = bundle.result.serverTimeMs
+                    lastPullCursorMs = bundle.result.serverTimeMs,
+                    customGameAliases = mergedAliases
                 )
                 settingsStore.save(nextCfg)
                 configFlow.value = nextCfg
@@ -548,7 +746,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                     "云端同步完成：会话 上传${r.pushed}/拉取${r.pulled}，历史存量 上传${r.pushedBaselines}/拉取${r.pulledBaselines}"
                 )
             }.onFailure { err ->
-                showBanner("同步失败：${err.message ?: "请检查网络或同步口令"}", isError = true)
+                showBanner("同步失败：${err.message ?: "请检查网络或重新绑定账号"}", isError = true)
             }
             _uiState.update { it.copy(isSyncing = false) }
         }
@@ -559,6 +757,11 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun dismissBanner() {
-        _uiState.update { it.copy(statusBanner = null) }
+        _uiState.update { it.copy(statusBanner = null, isErrorBanner = false) }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        pairingPollJob?.cancel()
     }
 }

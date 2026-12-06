@@ -48,6 +48,27 @@ enum class AppSortMode(val label: String) {
     RECENT("按最近游玩")
 }
 
+data class GameAlias(
+    val packageName: String,
+    val canonicalId: String,
+    val displayName: String
+)
+
+data class AccountProfile(
+    val userId: String,
+    val username: String,
+    val email: String = "",
+    val displayName: String = username,
+    val isLegacy: Boolean = false
+)
+
+data class PairingTicket(
+    val code: String,
+    val formattedCode: String,
+    val pollSecret: String,
+    val expiresAtMs: Long
+)
+
 data class PlaySession(
     val sessionId: String,
     val deviceId: String,
@@ -86,7 +107,9 @@ data class HeatmapDay(
 )
 
 data class AppStat(
+    val canonicalId: String,
     val packageName: String,
+    val packages: List<String>,
     val appName: String,
     val category: AppCategory,
     val exactMs: Long,
@@ -95,10 +118,13 @@ data class AppStat(
     val questMs: Long,
     val picoMs: Long,
     val pcvrMs: Long,
+    val androidMs: Long = 0L,
+    val platformCount: Int = 1,
     val sessionCount: Int,
     val lastDate: String,
     val recentSessions: List<PlaySession>,
-    val baselines: List<LegacyBaseline> = emptyList()
+    val baselines: List<LegacyBaseline> = emptyList(),
+    val isCustomMerged: Boolean = false
 )
 
 data class OverviewSummary(
@@ -118,14 +144,21 @@ data class OverviewSummary(
 data class SyncConfig(
     val serverUrl: String = "http://10.0.2.2:8787",
     val syncToken: String = "vrtime-demo-key",
+    val accountUserId: String = "",
+    val accountUsername: String = "",
+    val accountDisplayName: String = "",
     val deviceId: String = "",
     val deviceName: String = "我的 VR 头显",
     val platform: DevicePlatform = DevicePlatform.QUEST,
     val demoMode: Boolean = false,
     val lastSyncAtMs: Long = 0L,
     val lastPullCursorMs: Long = 0L,
-    val customStreamingPackages: Set<String> = emptySet()
-)
+    val customStreamingPackages: Set<String> = emptySet(),
+    val customGameAliases: Map<String, GameAlias> = emptyMap()
+) {
+    val isAccountLoggedIn: Boolean
+        get() = accountUserId.isNotBlank() && syncToken.startsWith("vrt_")
+}
 
 data class SyncResult(
     val pushed: Int,

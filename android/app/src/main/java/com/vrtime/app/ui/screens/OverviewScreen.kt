@@ -300,7 +300,7 @@ private fun TopAppsPanel(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(6.dp))
-                                .clickable { onOpenApp(app.packageName) }
+                                .clickable { onOpenApp(app.canonicalId) }
                                 .padding(vertical = 2.dp),
                             verticalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
@@ -322,6 +322,16 @@ private fun TopAppsPanel(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    if (app.platformCount > 1) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(VRColors.EmeraldDimBg)
+                                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                                        ) {
+                                            Text("跨${app.platformCount}端", fontSize = 10.sp, color = VRColors.Emerald)
+                                        }
+                                    }
                                     if (app.category == AppCategory.STREAMING) {
                                         StreamingBadge()
                                     }
@@ -334,6 +344,7 @@ private fun TopAppsPanel(
                                     modifier = Modifier.padding(start = 8.dp)
                                 )
                             }
+                            // Stacked multi-platform bar when played on >1 platform
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -341,16 +352,31 @@ private fun TopAppsPanel(
                                     .clip(RoundedCornerShape(99.dp))
                                     .background(VRColors.Heat0)
                             ) {
-                                Box(
+                                val totalF = app.totalMs.coerceAtLeast(1L).toFloat()
+                                Row(
                                     modifier = Modifier
                                         .fillMaxWidth(ratio)
                                         .height(6.dp)
                                         .clip(RoundedCornerShape(99.dp))
-                                        .background(
-                                            if (app.category == AppCategory.STREAMING) VRColors.StreamBar
-                                            else VRColors.Heat3
+                                ) {
+                                    if (app.questMs > 0L) {
+                                        Box(Modifier.weight(app.questMs / totalF).height(6.dp).background(VRColors.QuestBlue))
+                                    }
+                                    if (app.picoMs > 0L) {
+                                        Box(Modifier.weight(app.picoMs / totalF).height(6.dp).background(VRColors.PicoAmber))
+                                    }
+                                    if (app.pcvrMs > 0L) {
+                                        Box(Modifier.weight(app.pcvrMs / totalF).height(6.dp).background(VRColors.StreamBar))
+                                    }
+                                    if (app.androidMs > 0L || (app.questMs == 0L && app.picoMs == 0L && app.pcvrMs == 0L)) {
+                                        val w = (app.androidMs.takeIf { it > 0L } ?: app.totalMs.coerceAtLeast(1L)) / totalF
+                                        Box(
+                                            Modifier.weight(w).height(6.dp).background(
+                                                if (app.category == AppCategory.STREAMING) VRColors.StreamBar else VRColors.Heat3
+                                            )
                                         )
-                                )
+                                    }
+                                }
                             }
                         }
                     }
