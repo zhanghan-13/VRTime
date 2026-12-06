@@ -488,7 +488,7 @@ private fun AppDetailPane(
                     if (app.questMs > 0L) add(Triple("Meta Quest", app.questMs, VRColors.QuestBlue))
                     if (app.picoMs > 0L) add(Triple("PICO", app.picoMs, VRColors.PicoAmber))
                     if (app.pcvrMs > 0L) add(Triple("PCVR / Steam 串流", app.pcvrMs, VRColors.StreamBar))
-                    if (app.androidMs > 0L) add(Triple("Android / 其他", app.androidMs, VRColors.Emerald))
+                    if (app.androidMs > 0L) add(Triple("其他 VR 设备", app.androidMs, VRColors.Emerald))
                 }
                 if (platformRows.isNotEmpty()) {
                     Text(

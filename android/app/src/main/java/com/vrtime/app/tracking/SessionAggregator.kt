@@ -542,6 +542,38 @@ object SessionAggregator {
         return out
     }
 
+    /**
+     * Deducts concrete PCVR game totals (exact + baseline) from headset streaming-transport
+     * historical baselines (e.g. PICO 互联 22h) so the streaming transport pipe is never
+     * double-counted or shown above the real SteamVR games played through it.
+     */
+    fun effectiveBaselinesForTotals(
+        sessions: List<PlaySession>,
+        baselines: List<LegacyBaseline>
+    ): List<LegacyBaseline> {
+        val pcvrGameTotalMs = sessions
+            .filter { it.platform == DevicePlatform.PCVR }
+            .sumOf { it.durationMs } +
+            baselines.filter { it.platform == DevicePlatform.PCVR }.sumOf { it.durationMs }
+        if (pcvrGameTotalMs <= 0L) return baselines
+
+        var remainingCreditMs = pcvrGameTotalMs
+        val out = mutableListOf<LegacyBaseline>()
+        for (b in baselines.sortedByDescending { it.durationMs }) {
+            if (!isStreamingTransportBaseline(b)) {
+                out += b
+            } else {
+                val deducted = minOf(b.durationMs, remainingCreditMs)
+                remainingCreditMs -= deducted
+                val left = b.durationMs - deducted
+                if (left >= MIN_HISTORICAL_BASELINE_MS) {
+                    out += b.copy(durationMs = left)
+                }
+            }
+        }
+        return out
+    }
+
     fun filterSessions(sessions: List<PlaySession>, filter: FilterMode): List<PlaySession> {
         return when (filter) {
             FilterMode.ALL -> sessions
@@ -663,6 +695,8 @@ object SessionAggregator {
         baselines: List<LegacyBaseline> = emptyList(),
         customAliases: Map<String, GameAlias> = emptyMap()
     ): List<AppStat> {
+        val effectiveSessions = effectiveSessionsForTotals(sessions)
+        val effectiveBaselines = effectiveBaselinesForTotals(effectiveSessions, baselines)
         val titleToCanonical = mutableMapOf<String, Pair<String, String>>()
         val sessionsByCanonical = linkedMapOf<String, MutableList<PlaySession>>()
         val baselinesByCanonical = linkedMapOf<String, MutableList<LegacyBaseline>>()
@@ -692,11 +726,11 @@ object SessionAggregator {
             return cid
         }
 
-        for (s in sessions) {
+        for (s in effectiveSessions) {
             val cid = resolveGroup(s.packageName, s.appName)
             sessionsByCanonical.getOrPut(cid) { mutableListOf() }.add(s)
         }
-        for (b in baselines) {
+        for (b in effectiveBaselines) {
             val cid = resolveGroup(b.packageName, b.appName)
             baselinesByCanonical.getOrPut(cid) { mutableListOf() }.add(b)
         }

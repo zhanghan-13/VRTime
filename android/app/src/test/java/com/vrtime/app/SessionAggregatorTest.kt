@@ -564,5 +564,12 @@ class SessionAggregatorTest {
         assertEquals(120 * 60_000L, summary.todayMs)
         assertEquals(14L * 3_600_000L, summary.totalMs)
         assertEquals(100, summary.streamingSharePct)
+
+        // Top apps ranking must ALSO suppress the superseded PICO 互联 10h transport baseline!
+        val apps = SessionAggregator.computeAppStats(
+            sessions = listOf(picoTransport, pcvrGame),
+            baselines = listOf(picoTransportBaseline, pcvrLegacyGame)
+        )
+        assertEquals(listOf("Half-Life: Alyx", "Arizona Sunshine 2"), apps.map { it.appName })
     }
 }

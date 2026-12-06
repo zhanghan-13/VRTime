@@ -362,7 +362,7 @@ fun SyncSetupScreen(
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("设备平台", fontSize = 11.sp, color = VRColors.TextSecondary)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf(DevicePlatform.QUEST, DevicePlatform.PICO, DevicePlatform.ANDROID).forEach { p ->
+                            listOf(DevicePlatform.QUEST, DevicePlatform.PICO).forEach { p ->
                                 val selected = p == platform
                                 Box(
                                     modifier = Modifier

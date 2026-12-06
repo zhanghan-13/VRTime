@@ -717,7 +717,7 @@
         { label: "Meta Quest", ms: a.questMs || 0, color: "var(--quest)" },
         { label: "PICO", ms: a.picoMs || 0, color: "var(--pico)" },
         { label: "PCVR / Steam 串流", ms: a.pcvrMs || 0, color: "var(--stream)" },
-        { label: "Android / 其他", ms: a.androidMs || 0, color: "#39d353" }
+        { label: "其他 VR 设备", ms: a.androidMs || 0, color: "#39d353" }
       ].filter(p => p.ms > 0);
 
       const others = allAppsCache.filter(x => x.canonicalId !== a.canonicalId);

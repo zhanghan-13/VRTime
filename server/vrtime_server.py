@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 DISCOVERY_MAGIC = b"VRTIME_DISCOVER_V1"
 DEFAULT_DISCOVERY_PORT = 8788
 BASE_DIR = Path(__file__).resolve().parent
@@ -1200,6 +1200,38 @@ class VRTimeStore:
                     out.append(adj)
         return out
 
+    @classmethod
+    def _effective_baselines_for_totals(
+        cls, sessions: list[dict[str, Any]], baselines: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """
+        Mirrors Android `SessionAggregator.effectiveBaselinesForTotals`:
+        Deducts concrete PCVR game totals (exact + baseline) from headset streaming-transport
+        baselines (e.g. PICO 互联 22h) so the streaming transport pipe never dominates the top-apps
+        ranking above the actual SteamVR games played through it.
+        """
+        pcvr_game_total_ms = sum(
+            int(s["durationMs"]) for s in sessions if s.get("platform") == "pcvr"
+        ) + sum(int(b["durationMs"]) for b in baselines if b.get("platform") == "pcvr")
+        if pcvr_game_total_ms <= 0:
+            return baselines
+
+        remaining_credit = pcvr_game_total_ms
+        out: list[dict[str, Any]] = []
+        for b in sorted(baselines, key=lambda x: int(x["durationMs"]), reverse=True):
+            if not cls._is_streaming_transport(b):
+                out.append(b)
+            else:
+                dur = int(b["durationMs"])
+                deducted = min(dur, remaining_credit)
+                remaining_credit -= deducted
+                left = dur - deducted
+                if left >= 60_000:
+                    adj = dict(b)
+                    adj["durationMs"] = left
+                    out.append(adj)
+        return out
+
     def get_overview(
         self,
         platform: str = "all",
@@ -1389,25 +1421,20 @@ class VRTimeStore:
                 params,
             ).fetchall()
 
-            baseline_rows = conn.execute(
+            raw_baseline_rows = conn.execute(
                 f"""
-                SELECT package_name,
-                       MAX(app_name) AS app_name,
-                       MAX(category) AS category,
-                       SUM(duration_ms) AS legacy_ms,
-                       SUM(CASE WHEN platform = 'quest' THEN duration_ms ELSE 0 END) AS quest_ms,
-                       SUM(CASE WHEN platform = 'pico' THEN duration_ms ELSE 0 END) AS pico_ms,
-                       SUM(CASE WHEN platform = 'pcvr' THEN duration_ms ELSE 0 END) AS pcvr_ms,
-                       SUM(CASE WHEN platform = 'android' THEN duration_ms ELSE 0 END) AS android_ms
-                FROM legacy_baselines
+                SELECT * FROM legacy_baselines
                 WHERE {where_sql}
-                GROUP BY package_name
                 """,
                 params,
             ).fetchall()
 
         effective_sessions = self._effective_sessions_for_totals(
             [self._row_to_session(r) for r in raw_session_rows]
+        )
+        effective_baselines = self._effective_baselines_for_totals(
+            effective_sessions,
+            [self._row_to_baseline(r) for r in raw_baseline_rows],
         )
 
         # First pass: resolve canonical key per package & index by normalized title for fallback merging
@@ -1481,18 +1508,23 @@ class VRTimeStore:
             if d_str and (not cur["lastDate"] or d_str > cur["lastDate"]):
                 cur["lastDate"] = d_str
 
-        for r in baseline_rows:
-            pkg = r["package_name"]
-            cid, cname, is_custom = resolve_group(pkg, r["app_name"])
-            cat = r["category"]
+        for b in effective_baselines:
+            pkg = b["packageName"]
+            cid, cname, is_custom = resolve_group(pkg, b["appName"])
+            cat = b["category"]
             cur = ensure_bucket(cid, pkg, cname, cat, is_custom)
-            legacy_ms = int(r["legacy_ms"] or 0)
+            legacy_ms = int(b["durationMs"])
             cur["legacyMs"] += legacy_ms
             cur["totalMs"] += legacy_ms
-            cur["questMs"] += int(r["quest_ms"] or 0)
-            cur["picoMs"] += int(r["pico_ms"] or 0)
-            cur["pcvrMs"] += int(r["pcvr_ms"] or 0)
-            cur["androidMs"] += int(r["android_ms"] or 0)
+            plat = b["platform"]
+            if plat == "quest":
+                cur["questMs"] += legacy_ms
+            elif plat == "pico":
+                cur["picoMs"] += legacy_ms
+            elif plat == "pcvr":
+                cur["pcvrMs"] += legacy_ms
+            else:
+                cur["androidMs"] += legacy_ms
             if cat == "streaming":
                 cur["streamingMs"] += legacy_ms
             else:

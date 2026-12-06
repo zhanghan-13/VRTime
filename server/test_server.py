@@ -458,6 +458,11 @@ class VRTimeServerTest(unittest.TestCase):
         self.assertEqual(len(day["sessions"]), 1)
         self.assertEqual(day["sessions"][0]["appName"], "Arizona Sunshine 2")
 
+        # Top apps list must ALSO hide the superseded PICO 互联 10h streaming-transport baseline
+        st_apps, apps_res = self._req("/api/v1/stats/apps", token=tok)
+        self.assertEqual(st_apps, 200)
+        self.assertEqual([a["appName"] for a in apps_res["apps"]], ["Half-Life: Alyx", "Arizona Sunshine 2"])
+
     def test_lan_discovery_udp_beacon_and_watcher_api(self) -> None:
         import socket
 

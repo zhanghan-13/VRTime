@@ -4,7 +4,7 @@ enum class DevicePlatform(val apiValue: String, val displayName: String) {
     QUEST("quest", "Meta Quest"),
     PICO("pico", "PICO"),
     PCVR("pcvr", "PCVR"),
-    ANDROID("android", "Android");
+    ANDROID("android", "其他 VR");
 
     companion object {
         fun fromApi(value: String?): DevicePlatform =
