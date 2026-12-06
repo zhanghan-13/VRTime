@@ -4,9 +4,11 @@ from pathlib import Path
 
 from vrtime_recover import (
     parse_vdf_apps_playtime,
+    parse_vrmonitor_standby_intervals,
     recover_apple_health_xml,
     recover_meta_archive,
     recover_srum_csv,
+    recover_steam_gameprocess_logs,
     recover_steam_local,
     recover_vrchat_logs,
 )
@@ -114,6 +116,58 @@ class VRTimeRecoveryTests(unittest.TestCase):
             self.assertEqual(len(srum_sessions), 1)
             self.assertEqual(srum_sessions[0]["packageName"], "com.VirtualDesktop.Android")
             self.assertEqual(srum_sessions[0]["durationMs"], 2_400_000)
+
+    def test_steam_gameprocess_and_standby_deduction_filters_2d_games(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "logs").mkdir()
+            (root / "config" / "vrappconfig").mkdir(parents=True)
+            (root / "steamapps").mkdir()
+
+            # Register Arizona Sunshine 2 (1540210) & Red Matter 2 (2081470) as real VR apps, NOT RDR2 (1174180)
+            (root / "config" / "vrappconfig" / "steam.app.1540210.vrappconfig").write_text("{}", encoding="utf-8")
+            (root / "config" / "vrappconfig" / "steam.app.2081470.vrappconfig").write_text("{}", encoding="utf-8")
+            (root / "steamapps" / "appmanifest_1540210.acf").write_text(
+                '"AppState" { "appid" "1540210" "name" "Arizona Sunshine 2" }', encoding="utf-8"
+            )
+
+            # Simulate 60m Arizona Sunshine 2 with a 10m headset standby break + accidental RDR2 overlap
+            (root / "logs" / "gameprocess_log.txt").write_text(
+                "[2026-12-06 17:00:00] AppID 1540210 adding PID 100 as a tracked process\n"
+                "[2026-12-06 17:00:05] AppID 1540210 start in VR mode with 'Pico' 'PICO 4S' 1\n"
+                "[2026-12-06 17:10:00] AppID 1174180 adding PID 200 as a tracked process\n"
+                "[2026-12-06 17:10:01] AppID 1174180 start in VR mode with 'Pico' 'PICO 4S' 1\n"
+                "[2026-12-06 17:12:00] Remove 1174180 from running list\n"
+                "[2026-12-06 18:00:00] Remove 1540210 from running list\n",
+                encoding="utf-8",
+            )
+            (root / "logs" / "vrmonitor.txt").write_text(
+                "Sun Dec 06 2026 17:20:00.000 [Info] - [System] Unknown Transition from 'SteamVRSystemState_Ready' to 'SteamVRSystemState_Standby'.\n"
+                "Sun Dec 06 2026 17:30:00.000 [Info] - [System] Unknown Transition from 'SteamVRSystemState_Standby' to 'SteamVRSystemState_Ready'.\n",
+                encoding="utf-8",
+            )
+
+            standby = parse_vrmonitor_standby_intervals(root / "logs")
+            self.assertEqual(len(standby), 1)
+
+            sessions = recover_steam_gameprocess_logs([root])
+            self.assertEqual(len(sessions), 1)  # RDR2 cleanly filtered out!
+            s = sessions[0]
+            self.assertEqual(s["packageName"], "steam:1540210")
+            self.assertEqual(s["appName"], "Arizona Sunshine 2")
+            self.assertEqual(s["deviceName"], "PCVR · PICO 4 Ultra")
+            self.assertEqual(s["durationMs"], 50 * 60_000)  # 60m wall - 10m standby = exact 50m!
+            self.assertEqual(s["localDate"], "2026-12-06")
+
+            # Verify localconfig.vdf baseline deducts already-recovered 50m from 120m total -> 70m remainder
+            vdf = root / "localconfig.vdf"
+            vdf.write_text(
+                '"UserLocalConfigStore" { "Software" { "Valve" { "Steam" { "apps" { "1540210" { "Playtime" "120" } } } } } }',
+                encoding="utf-8",
+            )
+            baselines = recover_steam_local([vdf], recovered_sessions=sessions)
+            self.assertEqual(len(baselines), 1)
+            self.assertEqual(baselines[0]["durationMs"], 70 * 60_000)
 
 
 if __name__ == "__main__":

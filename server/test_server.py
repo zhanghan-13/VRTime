@@ -390,6 +390,84 @@ class VRTimeServerTest(unittest.TestCase):
         self.assertEqual(apps_migrated[0]["appName"], "VRChat")
         self.assertEqual(apps_migrated[0]["totalMs"], 3600000)
 
+    def test_streaming_transport_vs_pcvr_game_no_double_counting(self) -> None:
+        _, reg = self._req(
+            "/api/v1/auth/register",
+            method="POST",
+            token=None,
+            body={"username": "pcvrdedup", "password": "secret123"},
+        )
+        tok = reg["token"]
+
+        base = 1796545800000  # 2026-12-06 16:30 UTC+8
+        # Push overlapping PICO 互联 (2h) + Arizona Sunshine 2 (PCVR, 2h) + baselines
+        self._req(
+            "/api/v1/sync/push",
+            method="POST",
+            token=tok,
+            body={
+                "device": {"deviceId": "pico4u", "deviceName": "PICO 4 Ultra", "platform": "pico"},
+                "sessions": [{
+                    "sessionId": "pico:stream:1",
+                    "packageName": "com.picovr.picostreamassistant",
+                    "appName": "PICO 互联",
+                    "category": "streaming",
+                    "startTimeMs": base,
+                    "endTimeMs": base + 7_200_000,
+                    "durationMs": 7_200_000,
+                    "localDate": "2026-12-06",
+                    "streamingClient": "PICO 互联",
+                }],
+                "baselines": [{
+                    "baselineId": "headset:pico4u:stream",
+                    "platform": "pico",
+                    "packageName": "com.picovr.picostreamassistant",
+                    "appName": "PICO 互联",
+                    "category": "streaming",
+                    "durationMs": 10 * 3_600_000,
+                    "source": "headset_usage_stats",
+                }],
+            },
+        )
+        self._req(
+            "/api/v1/sync/push",
+            method="POST",
+            token=tok,
+            body={
+                "device": {"deviceId": "pc-steamvr", "deviceName": "PCVR · PICO 4 Ultra", "platform": "pcvr"},
+                "sessions": [{
+                    "sessionId": "steamvr:steam:1540210:1",
+                    "packageName": "steam:1540210",
+                    "appName": "Arizona Sunshine 2",
+                    "category": "streaming",
+                    "startTimeMs": base,
+                    "endTimeMs": base + 7_200_000,
+                    "durationMs": 7_200_000,
+                    "localDate": "2026-12-06",
+                    "streamingClient": "PICO 互联 / SteamVR",
+                }],
+                "baselines": [{
+                    "baselineId": "steam_import:pcvr:steam:546560",
+                    "platform": "pcvr",
+                    "packageName": "steam:546560",
+                    "appName": "Half-Life: Alyx",
+                    "category": "streaming",
+                    "durationMs": 12 * 3_600_000,
+                    "source": "steam_import",
+                }],
+            },
+        )
+
+        st_ov, ov = self._req("/api/v1/stats/overview?days=30", token=tok)
+        self.assertEqual(st_ov, 200)
+        # Lifetime total must be 2h exact + 12h Alyx = 14h (NOT 4h + 22h!)
+        self.assertEqual(ov["summary"]["totalMs"], 14 * 3_600_000)
+        st_day, day = self._req("/api/v1/stats/day?date=2026-12-06", token=tok)
+        self.assertEqual(st_day, 200)
+        self.assertEqual(day["totalMs"], 7_200_000)
+        self.assertEqual(len(day["sessions"]), 1)
+        self.assertEqual(day["sessions"][0]["appName"], "Arizona Sunshine 2")
+
 
 if __name__ == "__main__":
     unittest.main()

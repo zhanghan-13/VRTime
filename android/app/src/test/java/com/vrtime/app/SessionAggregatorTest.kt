@@ -455,4 +455,114 @@ class SessionAggregatorTest {
         assertEquals(AppCategory.STREAMING, sessions[0].category)
         assertEquals(40 * 60_000L + 8_500L, sessions[0].durationMs)
     }
+
+    @Test
+    fun coalescesBriefVisorLiftBreaksWithoutInflatingActiveDurationAndSelfHealsFragments() {
+        // Real PICO 4 Ultra pattern: user plays 10m -> lifts headset 2m (SCREEN_OFF) -> plays 20m.
+        // Should coalesce into ONE continuous session spanning 32m wall-clock with EXACT 30m active duration.
+        val base = LocalDate.of(2026, 12, 6).atTime(17, 0, 0).atZone(shanghai).toInstant().toEpochMilli()
+        val pkg = "com.picovr.picostreamassistant"
+        val game = "com.picoxr.streaming.deviceservice.StreamingGameActivity"
+        val events = listOf(
+            RawUsageEvent(pkg, base, RawEventType.FOREGROUND, game),
+            RawUsageEvent("android", base + 10 * 60_000L, RawEventType.SCREEN_OFF),
+            RawUsageEvent(pkg, base + 10 * 60_000L, RawEventType.BACKGROUND, game),
+            RawUsageEvent(pkg, base + 12 * 60_000L, RawEventType.FOREGROUND, game),
+            RawUsageEvent("android", base + 32 * 60_000L, RawEventType.SCREEN_OFF),
+            RawUsageEvent(pkg, base + 32 * 60_000L, RawEventType.BACKGROUND, game)
+        )
+
+        val coalesced = SessionAggregator.buildSessionsFromEvents(
+            events = events,
+            deviceId = "pico4u",
+            deviceName = "PICO 4 Ultra",
+            platform = DevicePlatform.PICO,
+            appNameResolver = { it },
+            zoneId = shanghai
+        )
+        assertEquals(1, coalesced.size)
+        assertEquals(base, coalesced[0].startTimeMs)
+        assertEquals(base + 32 * 60_000L, coalesced[0].endTimeMs)
+        assertEquals(30 * 60_000L, coalesced[0].durationMs) // Exact active wearing time, 2m break excluded!
+
+        // Verify upgrading from old fragmented rows absorbs & deletes old sub-fragments automatically
+        val oldFrag1 = coalesced[0].copy(
+            sessionId = "pico4u:$pkg:$base",
+            endTimeMs = base + 10 * 60_000L,
+            durationMs = 10 * 60_000L
+        )
+        val oldFrag2 = coalesced[0].copy(
+            sessionId = "pico4u:$pkg:${base + 12 * 60_000L}",
+            startTimeMs = base + 12 * 60_000L,
+            endTimeMs = base + 32 * 60_000L,
+            durationMs = 20 * 60_000L
+        )
+        val (toUpsert, toDelete) = SessionAggregator.reconcileWithExisting(
+            existing = listOf(oldFrag1, oldFrag2),
+            incoming = coalesced
+        )
+        assertEquals(listOf(oldFrag2.sessionId), toDelete)
+        assertEquals(1, toUpsert.size)
+        assertEquals(30 * 60_000L, toUpsert[0].durationMs)
+    }
+
+    @Test
+    fun avoidsDoubleCountingStreamingTransportAndConcretePcvrGameSessions() {
+        val base = LocalDate.of(2026, 12, 6).atTime(16, 30, 0).atZone(shanghai).toInstant().toEpochMilli()
+        val picoTransport = PlaySession(
+            sessionId = "pico:stream:1",
+            deviceId = "pico4u",
+            deviceName = "PICO 4 Ultra",
+            platform = DevicePlatform.PICO,
+            packageName = "com.picovr.picostreamassistant",
+            appName = "PICO 互联",
+            category = AppCategory.STREAMING,
+            startTimeMs = base,
+            endTimeMs = base + 120 * 60_000L,
+            durationMs = 120 * 60_000L,
+            localDate = "2026-12-06",
+            streamingClient = "PICO 互联"
+        )
+        val pcvrGame = PlaySession(
+            sessionId = "steamvr:steam:1540210:$base",
+            deviceId = "pc-steamvr",
+            deviceName = "PCVR · PICO 4 Ultra",
+            platform = DevicePlatform.PCVR,
+            packageName = "steam:1540210",
+            appName = "Arizona Sunshine 2",
+            category = AppCategory.STREAMING,
+            startTimeMs = base,
+            endTimeMs = base + 120 * 60_000L,
+            durationMs = 120 * 60_000L,
+            localDate = "2026-12-06",
+            streamingClient = "PICO 互联 / SteamVR"
+        )
+        val picoTransportBaseline = LegacyBaseline(
+            baselineId = "headset:pico4u:com.picovr.picostreamassistant",
+            platform = DevicePlatform.PICO,
+            packageName = "com.picovr.picostreamassistant",
+            appName = "PICO 互联",
+            category = AppCategory.STREAMING,
+            durationMs = 10L * 3_600_000L
+        )
+        val pcvrLegacyGame = LegacyBaseline(
+            baselineId = "steam_import:pcvr:steam:546560",
+            platform = DevicePlatform.PCVR,
+            packageName = "steam:546560",
+            appName = "Half-Life: Alyx",
+            category = AppCategory.STREAMING,
+            durationMs = 12L * 3_600_000L
+        )
+
+        val summary = SessionAggregator.computeSummary(
+            sessions = listOf(picoTransport, pcvrGame),
+            baselines = listOf(picoTransportBaseline, pcvrLegacyGame),
+            today = LocalDate.of(2026, 12, 6),
+            windowDays = 30
+        )
+        // Today should be 2h (not 4h!), lifetime should be 14h (2h exact + 12h Alyx, transport 10h superseded)
+        assertEquals(120 * 60_000L, summary.todayMs)
+        assertEquals(14L * 3_600_000L, summary.totalMs)
+        assertEquals(100, summary.streamingSharePct)
+    }
 }

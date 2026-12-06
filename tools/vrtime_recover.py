@@ -39,6 +39,10 @@ KNOWN_STEAMVR_APPS: dict[str, str] = {
     "629730": "Blade & Sorcery",
     "823500": "BONEWORKS",
     "1592190": "BONELAB",
+    "1540210": "Arizona Sunshine 2",
+    "2081470": "Red Matter 2",
+    "1286880": "Red Matter 2",
+    "749960": "Red Matter",
     "1012790": "Into the Radius VR",
     "2307350": "Into the Radius 2",
     "667970": "VTOL VR",
@@ -51,6 +55,7 @@ KNOWN_STEAMVR_APPS: dict[str, str] = {
     "450390": "The Lab",
     "739630": "Phasmophobia",
     "275850": "No Man's Sky",
+    "264710": "Subnautica",
     "244210": "Assetto Corsa",
     "1250410": "Microsoft Flight Simulator",
     "223750": "DCS World",
@@ -72,8 +77,6 @@ KNOWN_STEAMVR_APPS: dict[str, str] = {
     "964150": "Contractor$",
     "496240": "Onward",
     "973230": "We Are One",
-    "1286880": "Red Matter 2",
-    "749960": "Red Matter",
     "1063580": "After the Fall",
     "1387640": "Green Hell VR",
     "1541250": "Hubris",
@@ -166,6 +169,143 @@ def parse_vdf_apps_playtime(vdf_text: str) -> dict[str, dict[str, int]]:
     return results
 
 
+def discover_steam_roots(explicit_path: str | None = None) -> list[Path]:
+    """Locate Steam installation root(s) via explicit path, Windows Registry, and standard folders."""
+    roots: list[Path] = []
+    seen: set[str] = set()
+
+    def add_root(p: Path) -> None:
+        try:
+            resolved = p.resolve()
+        except OSError:
+            resolved = p
+        key = str(resolved).lower()
+        if key not in seen and resolved.exists() and resolved.is_dir():
+            seen.add(key)
+            roots.append(resolved)
+
+    if explicit_path:
+        p = Path(explicit_path)
+        if p.is_file():
+            # Allow passing localconfig.vdf or gameprocess_log.txt directly
+            for anc in p.parents:
+                if (anc / "steamapps").exists() or (anc / "logs").exists():
+                    add_root(anc)
+                    break
+        elif p.is_dir():
+            add_root(p)
+        return roots
+
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            for hive, sub, key_name in (
+                (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
+            ):
+                try:
+                    with winreg.OpenKey(hive, sub) as k:
+                        val, _ = winreg.QueryValueEx(k, key_name)
+                        if val:
+                            add_root(Path(str(val)))
+                except OSError:
+                    pass
+        except ImportError:
+            pass
+
+    for cand in (
+        Path(r"C:\Program Files (x86)\Steam"),
+        Path(r"C:\Program Files\Steam"),
+        Path(r"D:\Program Files (x86)\Steam"),
+        Path(r"D:\Program Files\Steam"),
+        Path(r"D:\Steam"),
+        Path(r"E:\Steam"),
+        Path.home() / ".local" / "share" / "Steam",
+        Path.home() / "Library" / "Application Support" / "Steam",
+    ):
+        add_root(cand)
+    return roots
+
+
+def discover_steam_vr_catalog(steam_roots: list[Path]) -> tuple[dict[str, str], set[str]]:
+    """
+    Inspect Steam library manifests, SteamVR `steamapps.vrmanifest`, and `vrappconfig`
+    to discover exact game names and confirmed VR AppIDs without hardcoding.
+    Returns (appid_to_name, confirmed_vr_appids).
+    """
+    names: dict[str, str] = dict(KNOWN_STEAMVR_APPS)
+    confirmed_vr: set[str] = set()
+
+    lib_roots: list[Path] = []
+    seen_libs: set[str] = set()
+    for root in steam_roots:
+        for cand in [root]:
+            key = str(cand).lower()
+            if key not in seen_libs:
+                seen_libs.add(key)
+                lib_roots.append(cand)
+        lib_vdf = root / "steamapps" / "libraryfolders.vdf"
+        if lib_vdf.exists():
+            try:
+                txt = lib_vdf.read_text(encoding="utf-8", errors="ignore")
+                for m in re.finditer(r'"path"\s+"([^"]+)"', txt):
+                    lp = Path(m.group(1).replace("\\\\", "\\"))
+                    key = str(lp).lower()
+                    if key not in seen_libs and lp.exists():
+                        seen_libs.add(key)
+                        lib_roots.append(lp)
+            except OSError:
+                pass
+
+    for lib in lib_roots:
+        sa = lib / "steamapps"
+        if not sa.exists():
+            continue
+        for acf in sa.glob("appmanifest_*.acf"):
+            try:
+                txt = acf.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            m_id = re.search(r'"appid"\s+"(\d+)"', txt)
+            m_name = re.search(r'"name"\s+"([^"]+)"', txt)
+            if m_id and m_name:
+                names[m_id.group(1)] = m_name.group(1).strip()
+
+    for root in steam_roots:
+        cfg = root / "config"
+        vrmanifest = cfg / "steamapps.vrmanifest"
+        if vrmanifest.exists():
+            try:
+                data = json.loads(vrmanifest.read_text(encoding="utf-8", errors="ignore"))
+                for app in data.get("applications") or []:
+                    key = str(app.get("app_key") or "")
+                    m = re.search(r"steam\.app\.(\d+)", key)
+                    if not m:
+                        continue
+                    aid = m.group(1)
+                    confirmed_vr.add(aid)
+                    nm = (
+                        app.get("strings", {}).get("en_us", {}).get("name")
+                        or app.get("strings", {}).get("zh_cn", {}).get("name")
+                        or ""
+                    ).strip()
+                    if nm and aid not in names:
+                        names[aid] = nm
+            except Exception:
+                pass
+
+        vrapp_dir = cfg / "vrappconfig"
+        if vrapp_dir.exists():
+            for p in vrapp_dir.glob("steam.app.*.vrappconfig"):
+                m = re.search(r"steam\.app\.(\d+)\.vrappconfig", p.name)
+                if m:
+                    confirmed_vr.add(m.group(1))
+
+    return names, confirmed_vr
+
+
 def discover_steam_vdfs(explicit_path: str | None = None) -> list[Path]:
     if explicit_path:
         p = Path(explicit_path)
@@ -174,17 +314,16 @@ def discover_steam_vdfs(explicit_path: str | None = None) -> list[Path]:
         if p.is_dir():
             return sorted(p.rglob("localconfig.vdf"))
         return []
-    candidates = [
-        Path(r"C:\Program Files (x86)\Steam\userdata"),
-        Path(r"C:\Program Files\Steam\userdata"),
-        Path(r"D:\Steam\userdata"),
-        Path(r"E:\Steam\userdata"),
-        Path.home() / ".local" / "share" / "Steam" / "userdata",
-    ]
     found: list[Path] = []
-    for base in candidates:
-        if base.exists():
-            found.extend(sorted(base.glob("*/config/localconfig.vdf")))
+    seen: set[str] = set()
+    for root in discover_steam_roots():
+        ud = root / "userdata"
+        if ud.exists():
+            for p in sorted(ud.glob("*/config/localconfig.vdf")):
+                k = str(p).lower()
+                if k not in seen:
+                    seen.add(k)
+                    found.append(p)
     return found
 
 
@@ -192,8 +331,15 @@ def recover_steam_local(
     vdf_paths: list[Path],
     extra_appids: set[str] | None = None,
     include_all: bool = False,
+    recovered_sessions: list[dict[str, Any]] | None = None,
+    app_names: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    allowed = set(KNOWN_STEAMVR_APPS.keys()) | (extra_appids or set())
+    allowed = (set(KNOWN_STEAMVR_APPS.keys()) - {"250820"}) | (extra_appids or set())
+    exact_ms_by_pkg: dict[str, int] = {}
+    for s in recovered_sessions or []:
+        pkg = str(s.get("packageName") or "")
+        exact_ms_by_pkg[pkg] = exact_ms_by_pkg.get(pkg, 0) + int(s.get("durationMs") or 0)
+
     merged: dict[str, int] = {}
     for p in vdf_paths:
         try:
@@ -202,6 +348,8 @@ def recover_steam_local(
             continue
         parsed = parse_vdf_apps_playtime(text)
         for appid, info in parsed.items():
+            if appid == "250820":
+                continue
             mins = info.get("playtime_min", 0)
             if mins <= 0:
                 continue
@@ -211,22 +359,343 @@ def recover_steam_local(
 
     baselines: list[dict[str, Any]] = []
     now = int(time.time() * 1000)
+    names_map = app_names or KNOWN_STEAMVR_APPS
     for appid, mins in sorted(merged.items(), key=lambda kv: kv[1], reverse=True):
-        name = KNOWN_STEAMVR_APPS.get(appid, f"Steam App {appid}")
+        pkg = f"steam:{appid}"
+        total_ms = mins * 60_000
+        already_ms = exact_ms_by_pkg.get(pkg, 0)
+        remainder_ms = total_ms - already_ms
+        if remainder_ms < 60_000:
+            continue
+        name = names_map.get(appid, KNOWN_STEAMVR_APPS.get(appid, f"Steam App {appid}"))
+        note = (
+            f"Steam 本地记录导入（累计 {mins / 60.0:.1f}h，已自动扣除精确日志 {already_ms / 3_600_000.0:.1f}h 防重复）"
+            if already_ms > 0
+            else f"Steam 本地记录导入 ({mins / 60.0:.1f}h)"
+        )
         baselines.append(
             {
                 "baselineId": f"steam_import:pcvr:steam:{appid}",
                 "platform": "pcvr",
-                "packageName": f"steam:{appid}",
+                "packageName": pkg,
                 "appName": name,
                 "category": "streaming",
-                "durationMs": mins * 60_000,
+                "durationMs": remainder_ms,
                 "source": "steam_import",
-                "note": f"Steam 本地记录导入 ({mins / 60.0:.1f}h)",
+                "note": note,
                 "updatedAtMs": now,
             }
         )
     return baselines
+
+
+# ---------------------------------------------------------------------------
+# 1b. SteamVR gameprocess_log.txt + vrmonitor.txt -> Exact per-day PCVR games!
+# ---------------------------------------------------------------------------
+
+GAMEPROC_TS_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\s+(.*)$")
+GAMEPROC_ADD_RE = re.compile(r"AppID (\d+) adding PID \d+ as a tracked process")
+GAMEPROC_VR_RE = re.compile(r"AppID (\d+) start in VR mode with '([^']*)' '([^']*)'")
+GAMEPROC_REM_RE = re.compile(r"Remove (\d+) from running list")
+
+VRMON_TS_RE = re.compile(
+    r"^[A-Z][a-z]{2} ([A-Z][a-z]{2} \d{2} \d{4} \d{2}:\d{2}:\d{2})(?:\.\d+)?\s+\[.*?\]\s+-\s+(.*)$"
+)
+
+
+def parse_vrmonitor_standby_intervals(logs_dir: Path, tz: dt.timezone = DEFAULT_TZ) -> list[tuple[int, int]]:
+    """
+    Parse SteamVR `vrmonitor.previous.txt` & `vrmonitor.txt` to extract headset standby
+    intervals `[standby_start_ms, standby_end_ms]` so headset-off AFK time is deducted
+    accurately from PCVR game sessions.
+    """
+    intervals: list[tuple[int, int]] = []
+    standby_start: int | None = None
+    for fname in ("vrmonitor.previous.txt", "vrmonitor.txt"):
+        fp = logs_dir / fname
+        if not fp.exists():
+            continue
+        try:
+            lines = fp.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+        for ln in lines:
+            m = VRMON_TS_RE.match(ln.strip())
+            if not m:
+                continue
+            body = m.group(2)
+            if "SteamVRSystemState_" not in body:
+                continue
+            try:
+                ts_dt = dt.datetime.strptime(m.group(1), "%b %d %Y %H:%M:%S").replace(tzinfo=tz)
+                ts_ms = int(ts_dt.timestamp() * 1000)
+            except ValueError:
+                continue
+            if "to 'SteamVRSystemState_Standby'" in body:
+                if standby_start is None:
+                    standby_start = ts_ms
+            elif "from 'SteamVRSystemState_Standby' to 'SteamVRSystemState_Ready'" in body or (
+                "from 'SteamVRSystemState_Standby' to 'SteamVRSystemState_Shutdown" in body
+            ) or "from 'SteamVRSystemState_Standby' to 'SteamVRSystemState_NotReady'" in body:
+                if standby_start is not None and ts_ms > standby_start:
+                    intervals.append((standby_start, ts_ms))
+                standby_start = None
+    intervals.sort()
+    merged: list[tuple[int, int]] = []
+    for s, e in intervals:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _subtract_intervals(
+    start_ms: int, end_ms: int, exclusions: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """Return active sub-intervals of [start_ms, end_ms] after removing standby exclusions."""
+    if end_ms <= start_ms:
+        return []
+    if not exclusions:
+        return [(start_ms, end_ms)]
+    active: list[tuple[int, int]] = []
+    cur = start_ms
+    for ex_s, ex_e in exclusions:
+        if ex_e <= cur:
+            continue
+        if ex_s >= end_ms:
+            break
+        if ex_s > cur:
+            active.append((cur, min(ex_s, end_ms)))
+        cur = max(cur, ex_e)
+        if cur >= end_ms:
+            break
+    if cur < end_ms:
+        active.append((cur, end_ms))
+    return active
+
+
+def _friendly_hmd_descriptor(vendor: str, model: str) -> tuple[str, str]:
+    """Map SteamVR vendor/model strings to (deviceName, streamingClient)."""
+    combo = f"{vendor} {model}".strip().lower()
+    if "pico" in combo:
+        if "4s" in combo or "921" in combo or "ultra" in combo:
+            return "PCVR · PICO 4 Ultra", "PICO 互联 / SteamVR"
+        return "PCVR · PICO", "PICO 互联 / SteamVR"
+    if "virtualdesktop" in combo or "vd" == vendor.lower():
+        return "PCVR · Virtual Desktop", "Virtual Desktop / SteamVR"
+    if "quest 3s" in combo or "panther" in combo:
+        return "PCVR · Meta Quest 3S", "Meta Link / SteamVR"
+    if "quest 3" in combo or "eureka" in combo:
+        return "PCVR · Meta Quest 3", "Meta Link / SteamVR"
+    if "oculus" in combo or "meta" in combo or "quest" in combo:
+        return "PCVR · Meta Quest", "Meta Link / SteamVR"
+    if model.strip():
+        return f"PCVR · {model.strip()}", "SteamVR 串流"
+    return "PCVR (SteamVR)", "SteamVR 串流"
+
+
+def _split_active_segments_by_day(
+    segments: list[tuple[int, int]], tz: dt.timezone = DEFAULT_TZ
+) -> list[tuple[int, int, int, str]]:
+    """Split active intervals across midnight -> list of (startMs, endMs, activeMs, localDate)."""
+    by_date: dict[str, list[tuple[int, int]]] = {}
+    for seg_s, seg_e in segments:
+        cur = seg_s
+        while cur < seg_e:
+            cur_dt = dt.datetime.fromtimestamp(cur / 1000.0, tz=tz)
+            next_day = dt.datetime(
+                cur_dt.year, cur_dt.month, cur_dt.day, tzinfo=tz
+            ) + dt.timedelta(days=1)
+            next_mid_ms = int(next_day.timestamp() * 1000)
+            chunk_e = min(seg_e, next_mid_ms)
+            d_str = cur_dt.strftime("%Y-%m-%d")
+            by_date.setdefault(d_str, []).append((cur, chunk_e))
+            cur = chunk_e
+    out: list[tuple[int, int, int, str]] = []
+    for d_str, chunks in sorted(by_date.items()):
+        s_ms = min(c[0] for c in chunks)
+        e_ms = max(c[1] for c in chunks)
+        act_ms = sum(max(0, c[1] - c[0]) for c in chunks)
+        out.append((s_ms, e_ms, act_ms, d_str))
+    return out
+
+
+def recover_steam_gameprocess_logs(
+    steam_roots: list[Path],
+    extra_appids: set[str] | None = None,
+    tz: dt.timezone = DEFAULT_TZ,
+    min_duration_ms: int = 30_000,
+) -> list[dict[str, Any]]:
+    """
+    Recover exact per-day, per-game PCVR streaming sessions from Steam's
+    `logs/gameprocess_log.txt` (often retaining 4~6+ months of exact launches!),
+    cross-checked against SteamVR `steamapps.vrmanifest` / `vrappconfig` to prevent
+    2D games from leaking in, with automatic headset standby deduction from `vrmonitor.txt`.
+    """
+    names_map, confirmed_vr = discover_steam_vr_catalog(steam_roots)
+    allowed_vr = confirmed_vr | (set(KNOWN_STEAMVR_APPS.keys()) - {"250820"}) | (extra_appids or set())
+
+    sessions: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for root in steam_roots:
+        logs_dir = root / "logs"
+        if not logs_dir.exists():
+            continue
+        standby_intervals = parse_vrmonitor_standby_intervals(logs_dir, tz=tz)
+
+        raw_lines: list[str] = []
+        for fname in ("gameprocess_log.previous.txt", "gameprocess_log.txt"):
+            fp = logs_dir / fname
+            if fp.exists():
+                try:
+                    raw_lines.extend(fp.read_text(encoding="utf-8", errors="ignore").splitlines())
+                except OSError:
+                    continue
+        if not raw_lines:
+            continue
+
+        active: dict[str, dict[str, Any]] = {}
+        completed: list[tuple[str, int, int, str, str]] = []
+
+        for ln in raw_lines:
+            m = GAMEPROC_TS_RE.match(ln.strip())
+            if not m:
+                continue
+            try:
+                ts_dt = dt.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=tz)
+                ts_ms = int(ts_dt.timestamp() * 1000)
+            except ValueError:
+                continue
+            body = m.group(2)
+
+            m_add = GAMEPROC_ADD_RE.search(body)
+            if m_add:
+                aid = m_add.group(1)
+                if aid != "250820" and aid not in active:
+                    active[aid] = {"start_ms": ts_ms, "is_vr": False, "vendor": "", "model": ""}
+                continue
+
+            m_vr = GAMEPROC_VR_RE.search(body)
+            if m_vr:
+                aid, vend, mod = m_vr.group(1), m_vr.group(2), m_vr.group(3)
+                if aid != "250820":
+                    if aid not in active:
+                        active[aid] = {"start_ms": ts_ms, "is_vr": True, "vendor": vend, "model": mod}
+                    else:
+                        active[aid]["is_vr"] = True
+                        if vend:
+                            active[aid]["vendor"] = vend
+                        if mod:
+                            active[aid]["model"] = mod
+                continue
+
+            m_rem = GAMEPROC_REM_RE.search(body)
+            if m_rem:
+                aid = m_rem.group(1)
+                info = active.pop(aid, None)
+                if not info:
+                    continue
+                if info["is_vr"] and aid in allowed_vr and ts_ms > info["start_ms"]:
+                    completed.append((aid, info["start_ms"], ts_ms, info["vendor"], info["model"]))
+
+        # Coalesce rapid restarts / crash-relaunch of the same VR game within 5 minutes
+        completed.sort(key=lambda x: x[1])
+        grouped_by_app: dict[str, list[tuple[int, int, str, str]]] = {}
+        for aid, s_ms, e_ms, vend, mod in completed:
+            lst = grouped_by_app.setdefault(aid, [])
+            if lst and s_ms - lst[-1][1] <= 5 * 60_000:
+                prev_s, prev_e, prev_v, prev_m = lst[-1]
+                lst[-1] = (prev_s, max(prev_e, e_ms), prev_v or vend, prev_m or mod)
+            else:
+                lst.append((s_ms, e_ms, vend, mod))
+
+        for aid, spans in grouped_by_app.items():
+            app_name = names_map.get(aid, KNOWN_STEAMVR_APPS.get(aid, f"Steam App {aid}"))
+            pkg = f"steam:{aid}"
+            for s_ms, e_ms, vend, mod in spans:
+                active_segs = _subtract_intervals(s_ms, e_ms, standby_intervals)
+                if not active_segs:
+                    continue
+                device_name, stream_client = _friendly_hmd_descriptor(vend, mod)
+                for p_start, p_end, act_ms, d_str in _split_active_segments_by_day(active_segs, tz=tz):
+                    if act_ms < min_duration_ms:
+                        continue
+                    sid = f"steamvr:{pkg}:{p_start}"
+                    if sid in seen_ids:
+                        continue
+                    seen_ids.add(sid)
+                    sessions.append(
+                        {
+                            "sessionId": sid,
+                            "deviceId": "pc-steamvr",
+                            "deviceName": device_name,
+                            "platform": "pcvr",
+                            "packageName": pkg,
+                            "appName": app_name,
+                            "category": "streaming",
+                            "startTimeMs": p_start,
+                            "endTimeMs": p_end,
+                            "durationMs": act_ms,
+                            "localDate": d_str,
+                            "streamingClient": stream_client,
+                        }
+                    )
+
+    sessions.sort(key=lambda x: x["startTimeMs"])
+    return sessions
+
+
+def recover_all_local_pcvr(
+    explicit_steam_path: str | None = None,
+    extra_appids: set[str] | None = None,
+    include_all_steam: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """
+    One-shot local PCVR recovery:
+    1. Exact per-day PCVR game sessions from Steam `gameprocess_log.txt` (+ `vrmonitor.txt` standby deduction)
+    2. VRChat local `output_log_*.txt` sessions (for older days before Steam log rotation)
+    3. Steam `localconfig.vdf` lifetime baselines (with exact recovered hours subtracted to prevent double counting)
+    """
+    roots = discover_steam_roots(explicit_steam_path)
+    app_names, confirmed_vr = discover_steam_vr_catalog(roots)
+    all_extra = (extra_appids or set()) | confirmed_vr
+
+    steam_sessions = recover_steam_gameprocess_logs(roots, extra_appids=all_extra)
+    vrchat_sessions = recover_vrchat_logs(None)
+
+    # Deduplicate VRChat output_log sessions that already overlap with Steam gameprocess_log VRChat sessions
+    steam_vrc_spans = [
+        (s["startTimeMs"], s["endTimeMs"])
+        for s in steam_sessions
+        if s["packageName"] == "steam:438100"
+    ]
+    extra_vrc: list[dict[str, Any]] = []
+    for vs in vrchat_sessions:
+        overlapped = any(
+            min(vs["endTimeMs"], e) - max(vs["startTimeMs"], s) > 60_000
+            for s, e in steam_vrc_spans
+        )
+        if not overlapped:
+            extra_vrc.append(vs)
+
+    all_sessions = sorted(steam_sessions + extra_vrc, key=lambda x: x["startTimeMs"])
+    vdfs = discover_steam_vdfs(explicit_steam_path)
+    baselines = recover_steam_local(
+        vdfs,
+        extra_appids=all_extra,
+        include_all=include_all_steam,
+        recovered_sessions=all_sessions,
+        app_names=app_names,
+    )
+    meta = {
+        "steamRoots": [str(r) for r in roots],
+        "steamSessionCount": len(steam_sessions),
+        "vrchatExtraSessionCount": len(extra_vrc),
+        "baselineCount": len(baselines),
+    }
+    return all_sessions, baselines, meta
 
 
 def recover_steam_web_api(
@@ -557,9 +1026,39 @@ def push_bundle(push_url: str, sync_key: str, bundle: dict[str, Any]) -> dict[st
         return json.loads(resp.read().decode("utf-8"))
 
 
+def login_and_get_token(push_url: str, account: str, password: str) -> str:
+    login_url = push_url.rstrip("/") + "/api/v1/auth/login"
+    login_req = urllib.request.Request(
+        login_url,
+        data=json.dumps(
+            {"account": account, "password": password, "clientType": "cli"},
+            ensure_ascii=False,
+        ).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json; charset=utf-8"},
+    )
+    with urllib.request.urlopen(login_req, timeout=15) as resp:
+        auth_data = json.loads(resp.read().decode("utf-8"))
+        print(f"[账号登录成功] {auth_data['user']['username']}")
+        return auth_data["token"]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="VRTime 历史存量与逐天游玩记录抢救工具 (输出标准 VRTime v2 JSON)"
+        description="VRTime PCVR 真实游戏采集与历史逐天记录抢救工具 (输出标准 VRTime v2 JSON)"
+    )
+    parser.add_argument(
+        "--steam-vr-auto",
+        nargs="?",
+        const="AUTO",
+        help="一键全量扫描本机 SteamVR 逐天精确游戏日志 + 待机扣除 + 存量基线（推荐！）",
+    )
+    parser.add_argument(
+        "--watch",
+        nargs="?",
+        type=int,
+        const=30,
+        help="后台持续监听 SteamVR 串流游戏日志（默认每 30 秒检查一次并自动推送到云端）",
     )
     parser.add_argument("--steam-local", nargs="?", const="AUTO", help="扫描本机 Steam localconfig.vdf（可选指定目录或文件）")
     parser.add_argument("--steam-id", help="SteamID64（配合 --steam-api-key 从 Steam Web API 拉取）")
@@ -579,74 +1078,100 @@ def main() -> None:
     args = parser.parse_args()
     extra_appids = {s.strip() for s in (args.steam_appids or "").split(",") if s.strip()}
 
-    sessions: list[dict[str, Any]] = []
-    baselines: list[dict[str, Any]] = []
+    def run_once(cached_token: str | None = None) -> str | None:
+        sessions: list[dict[str, Any]] = []
+        baselines: list[dict[str, Any]] = []
 
-    if args.steam_local:
-        vdfs = discover_steam_vdfs(None if args.steam_local == "AUTO" else args.steam_local)
-        found = recover_steam_local(vdfs, extra_appids=extra_appids, include_all=args.all_steam)
-        print(f"[Steam 本地] 扫描 {len(vdfs)} 个 VDF -> 抢救 {len(found)} 款游戏历史存量")
-        baselines.extend(found)
-
-    if args.steam_id and args.steam_api_key:
-        found = recover_steam_web_api(args.steam_id, args.steam_api_key, extra_appids=extra_appids, include_all=args.all_steam)
-        print(f"[Steam Web API] 抢救 {len(found)} 款游戏历史存量")
-        baselines.extend(found)
-
-    if args.vrchat_logs:
-        vrc_dir = None if args.vrchat_logs == "AUTO" else Path(args.vrchat_logs)
-        found = recover_vrchat_logs(vrc_dir)
-        print(f"[VRChat 日志] 抢救 {len(found)} 条逐天精确会话")
-        sessions.extend(found)
-
-    if args.apple_health:
-        found = recover_apple_health_xml(Path(args.apple_health))
-        print(f"[Apple Health / PICO 运动中心] 抢救 {len(found)} 条逐天精确会话")
-        sessions.extend(found)
-
-    if args.meta_archive:
-        found = recover_meta_archive(Path(args.meta_archive))
-        print(f"[Meta 官方归档] 抢救 {len(found)} 条历史活动记录")
-        sessions.extend(found)
-
-    if args.srum_csv:
-        found = recover_srum_csv(Path(args.srum_csv))
-        print(f"[Windows SRUM 60天] 抢救 {len(found)} 条逐小时/逐天串流记录")
-        sessions.extend(found)
-
-    bundle = {
-        "app": "VRTime",
-        "schemaVersion": 2,
-        "exportedAtMs": int(time.time() * 1000),
-        "sessionCount": len(sessions),
-        "baselineCount": len(baselines),
-        "sessions": sessions,
-        "baselines": baselines,
-    }
-
-    out_path = Path(args.output)
-    out_path.write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"[完成] 已保存 {len(sessions)} 条精确会话 + {len(baselines)} 条历史存量 -> {out_path.resolve()}")
-
-    if args.push_url:
-        token = args.sync_key
-        if args.account and args.password:
-            login_url = args.push_url.rstrip("/") + "/api/v1/auth/login"
-            login_req = urllib.request.Request(
-                login_url,
-                data=json.dumps(
-                    {"account": args.account, "password": args.password, "clientType": "cli"},
-                    ensure_ascii=False,
-                ).encode("utf-8"),
-                method="POST",
-                headers={"Content-Type": "application/json; charset=utf-8"},
+        if args.steam_vr_auto or args.watch:
+            explicit = None if (not args.steam_vr_auto or args.steam_vr_auto == "AUTO") else args.steam_vr_auto
+            s_found, b_found, meta = recover_all_local_pcvr(
+                explicit_steam_path=explicit,
+                extra_appids=extra_appids,
+                include_all_steam=args.all_steam,
             )
-            with urllib.request.urlopen(login_req, timeout=15) as resp:
-                auth_data = json.loads(resp.read().decode("utf-8"))
-                token = auth_data["token"]
-                print(f"[账号登录成功] {auth_data['user']['username']}")
-        res = push_bundle(args.push_url, token, bundle)
-        print(f"[云端推送成功] 服务端已入库: {res}")
+            print(
+                f"[SteamVR 真实游戏] 精确逐天会话 {meta['steamSessionCount']} 条"
+                f"（+ VRChat 日志 {meta['vrchatExtraSessionCount']} 条），剩余存量基线 {meta['baselineCount']} 项"
+            )
+            sessions.extend(s_found)
+            baselines.extend(b_found)
+        elif args.steam_local:
+            vdfs = discover_steam_vdfs(None if args.steam_local == "AUTO" else args.steam_local)
+            found = recover_steam_local(vdfs, extra_appids=extra_appids, include_all=args.all_steam)
+            print(f"[Steam 本地] 扫描 {len(vdfs)} 个 VDF -> 抢救 {len(found)} 款游戏历史存量")
+            baselines.extend(found)
+
+        if args.steam_id and args.steam_api_key:
+            found = recover_steam_web_api(args.steam_id, args.steam_api_key, extra_appids=extra_appids, include_all=args.all_steam)
+            print(f"[Steam Web API] 抢救 {len(found)} 款游戏历史存量")
+            baselines.extend(found)
+
+        if args.vrchat_logs and not (args.steam_vr_auto or args.watch):
+            vrc_dir = None if args.vrchat_logs == "AUTO" else Path(args.vrchat_logs)
+            found = recover_vrchat_logs(vrc_dir)
+            print(f"[VRChat 日志] 抢救 {len(found)} 条逐天精确会话")
+            sessions.extend(found)
+
+        if args.apple_health:
+            found = recover_apple_health_xml(Path(args.apple_health))
+            print(f"[Apple Health / PICO 运动中心] 抢救 {len(found)} 条逐天精确会话")
+            sessions.extend(found)
+
+        if args.meta_archive:
+            found = recover_meta_archive(Path(args.meta_archive))
+            print(f"[Meta 官方归档] 抢救 {len(found)} 条历史活动记录")
+            sessions.extend(found)
+
+        if args.srum_csv:
+            found = recover_srum_csv(Path(args.srum_csv))
+            print(f"[Windows SRUM 60天] 抢救 {len(found)} 条逐小时/逐天串流记录")
+            sessions.extend(found)
+
+        bundle = {
+            "app": "VRTime",
+            "schemaVersion": 2,
+            "exportedAtMs": int(time.time() * 1000),
+            "sessionCount": len(sessions),
+            "baselineCount": len(baselines),
+            "sessions": sessions,
+            "baselines": baselines,
+        }
+
+        out_path = Path(args.output)
+        out_path.write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"[完成] 已保存 {len(sessions)} 条精确会话 + {len(baselines)} 条历史存量 -> {out_path.resolve()}")
+
+        token = cached_token or args.sync_key
+        if args.push_url:
+            if not cached_token and args.account and args.password:
+                token = login_and_get_token(args.push_url, args.account, args.password)
+            res = push_bundle(args.push_url, token, bundle)
+            print(f"[云端推送成功] 服务端已入库: {res}")
+        return token
+
+    if args.watch:
+        interval = max(10, int(args.watch))
+        print(f"[PCVR 守护模式] 已启动，每 {interval}s 检查 SteamVR 游戏日志变更并自动同步（Ctrl+C 退出）")
+        roots = discover_steam_roots(
+            None if (not args.steam_vr_auto or args.steam_vr_auto == "AUTO") else args.steam_vr_auto
+        )
+        token = run_once(None)
+        last_sig: tuple[float, ...] = ()
+        try:
+            while True:
+                time.sleep(interval)
+                sig = tuple(
+                    (r / "logs" / "gameprocess_log.txt").stat().st_mtime
+                    for r in roots
+                    if (r / "logs" / "gameprocess_log.txt").exists()
+                )
+                if sig != last_sig:
+                    last_sig = sig
+                    token = run_once(token)
+        except KeyboardInterrupt:
+            print("\n[PCVR 守护模式] 已安全停止。")
+    else:
+        run_once(None)
 
 
 if __name__ == "__main__":

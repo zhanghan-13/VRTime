@@ -227,6 +227,7 @@
         <span id="status-msg" class="status-msg"></span>
       </div>
       <div class="account-right">
+        <button class="btn btn-pair" id="btn-scan-pcvr" style="display:none;">扫描本机 SteamVR 游戏</button>
         <button class="btn btn-pair" id="btn-open-pair" style="display:none;">绑定头显（6 位配对码）</button>
         <button class="btn btn-primary" id="btn-open-auth">登录 / 注册账号</button>
         <button class="btn" id="btn-seed">注入示例数据</button>
@@ -900,6 +901,28 @@
         setStatus(e.message, true);
       }
     };
+
+    const isLocalHost = ["127.0.0.1", "localhost", "::1"].includes(window.location.hostname);
+    if (isLocalHost) {
+      const scanBtn = document.getElementById("btn-scan-pcvr");
+      scanBtn.style.display = "inline-block";
+      scanBtn.onclick = async () => {
+        scanBtn.disabled = true;
+        scanBtn.textContent = "正在扫描 SteamVR 日志...";
+        try {
+          const res = await api("/api/v1/pcvr/scan-local", { method: "POST", body: "{}" });
+          setStatus(
+            `本机 SteamVR 扫描完成：入库 ${res.acceptedSessions} 条真实逐天游戏会话（覆盖 ${res.activeDays} 个活跃日）+ ${res.acceptedBaselines} 项历史存量`
+          );
+          await loadOverview();
+        } catch (e) {
+          setStatus(`扫描失败：${e.message}`, true);
+        } finally {
+          scanBtn.disabled = false;
+          scanBtn.textContent = "扫描本机 SteamVR 游戏";
+        }
+      };
+    }
 
     fetch("/api/v1/emulator/status").then(r => r.json()).then(st => {
       if (st && st.enabled) {

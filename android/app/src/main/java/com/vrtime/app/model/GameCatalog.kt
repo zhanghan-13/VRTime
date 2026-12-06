@@ -49,6 +49,34 @@ object GameCatalog {
             listOf("steam:546560")
         ),
         CatalogEntry(
+            "game:arizona_sunshine_2", "Arizona Sunshine 2",
+            listOf("com.vertigogames.arizonasunshine2", "steam:1540210")
+        ),
+        CatalogEntry(
+            "game:red_matter_2", "Red Matter 2",
+            listOf("com.verticalrobot.redmatter2", "steam:2081470", "steam:1286880")
+        ),
+        CatalogEntry(
+            "game:skyrim_vr", "The Elder Scrolls V: Skyrim VR",
+            listOf("steam:611670")
+        ),
+        CatalogEntry(
+            "game:fallout_4_vr", "Fallout 4 VR",
+            listOf("steam:611660")
+        ),
+        CatalogEntry(
+            "game:no_mans_sky", "No Man's Sky",
+            listOf("steam:275850")
+        ),
+        CatalogEntry(
+            "game:subnautica", "Subnautica",
+            listOf("steam:264710")
+        ),
+        CatalogEntry(
+            "game:the_lab", "The Lab",
+            listOf("steam:450390")
+        ),
+        CatalogEntry(
             "game:asgards_wrath_2", "Asgard's Wrath 2",
             listOf("com.sanzaru.wrath2")
         ),

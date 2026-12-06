@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.2"
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
 
@@ -73,6 +73,27 @@ CROSS_PLATFORM_GAMES: list[tuple[str, str, list[str]]] = [
     ]),
     ("game:half_life_alyx", "Half-Life: Alyx", [
         "steam:546560",
+    ]),
+    ("game:arizona_sunshine_2", "Arizona Sunshine 2", [
+        "com.vertigogames.arizonasunshine2", "steam:1540210",
+    ]),
+    ("game:red_matter_2", "Red Matter 2", [
+        "com.verticalrobot.redmatter2", "steam:2081470", "steam:1286880",
+    ]),
+    ("game:skyrim_vr", "The Elder Scrolls V: Skyrim VR", [
+        "steam:611670",
+    ]),
+    ("game:fallout_4_vr", "Fallout 4 VR", [
+        "steam:611660",
+    ]),
+    ("game:no_mans_sky", "No Man's Sky", [
+        "steam:275850",
+    ]),
+    ("game:subnautica", "Subnautica", [
+        "steam:264710",
+    ]),
+    ("game:the_lab", "The Lab", [
+        "steam:450390",
     ]),
     ("game:asgards_wrath_2", "Asgard's Wrath 2", [
         "com.sanzaru.wrath2",
@@ -1215,6 +1236,58 @@ class VRTimeStore:
             result.append(item)
         return result
 
+    @staticmethod
+    def _is_streaming_transport(item: dict[str, Any]) -> bool:
+        return item.get("category") == "streaming" and item.get("platform") != "pcvr"
+
+    @classmethod
+    def _effective_sessions_for_totals(cls, sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """
+        Mirrors Android `SessionAggregator.effectiveSessionsForTotals`:
+        When headset streaming-transport sessions (e.g. PICO 互联, Virtual Desktop) overlap
+        with concrete PCVR game sessions (`platform == 'pcvr'`), deduct the overlapped time
+        from the transport session so total VR duration is never double-counted.
+        """
+        pcvr_ivs = sorted(
+            (int(s["startTimeMs"]), int(s["endTimeMs"]))
+            for s in sessions
+            if s.get("platform") == "pcvr" and int(s["endTimeMs"]) > int(s["startTimeMs"])
+        )
+        if not pcvr_ivs:
+            return sessions
+        merged_pcvr: list[tuple[int, int]] = []
+        for iv_s, iv_e in pcvr_ivs:
+            if merged_pcvr and iv_s <= merged_pcvr[-1][1]:
+                merged_pcvr[-1] = (merged_pcvr[-1][0], max(merged_pcvr[-1][1], iv_e))
+            else:
+                merged_pcvr.append((iv_s, iv_e))
+
+        out: list[dict[str, Any]] = []
+        for s in sessions:
+            if not cls._is_streaming_transport(s):
+                out.append(s)
+                continue
+            s_start = int(s["startTimeMs"])
+            s_end = int(s["endTimeMs"])
+            span_ms = max(1, s_end - s_start)
+            overlap_ms = 0
+            for p_start, p_end in merged_pcvr:
+                if p_end <= s_start:
+                    continue
+                if p_start >= s_end:
+                    break
+                overlap_ms += max(0, min(s_end, p_end) - max(s_start, p_start))
+            if overlap_ms <= 0:
+                out.append(s)
+            else:
+                uncovered_ratio = max(0.0, min(1.0, 1.0 - overlap_ms / float(span_ms)))
+                rem_ms = int(int(s["durationMs"]) * uncovered_ratio)
+                if rem_ms >= 60_000 and uncovered_ratio >= 0.25:
+                    adj = dict(s)
+                    adj["durationMs"] = rem_ms
+                    out.append(adj)
+        return out
+
     def get_overview(
         self,
         platform: str = "all",
@@ -1233,61 +1306,53 @@ class VRTimeStore:
         where_sql, params = self._build_filter_sql(user_id, platform, category)
 
         with self._lock, self._connect() as conn:
-            daily_rows = conn.execute(
+            raw_session_rows = conn.execute(
                 f"""
-                SELECT local_date,
-                       SUM(duration_ms) AS total_ms,
-                       SUM(CASE WHEN category = 'streaming' THEN duration_ms ELSE 0 END) AS streaming_ms,
-                       SUM(CASE WHEN category != 'streaming' THEN duration_ms ELSE 0 END) AS standalone_ms,
-                       COUNT(*) AS session_count
-                FROM play_sessions
-                WHERE {where_sql} AND local_date >= ? AND local_date <= ?
-                GROUP BY local_date
-                ORDER BY local_date ASC
+                SELECT * FROM play_sessions
+                WHERE {where_sql}
+                ORDER BY start_time_ms ASC
                 """,
-                [*params, start_str, today_str],
+                params,
+            ).fetchall()
+            raw_baseline_rows = conn.execute(
+                f"""
+                SELECT * FROM legacy_baselines
+                WHERE {where_sql}
+                """,
+                params,
             ).fetchall()
 
-            all_exact_row = conn.execute(
-                f"""
-                SELECT COALESCE(SUM(duration_ms), 0) AS exact_ms,
-                       COALESCE(SUM(CASE WHEN category = 'streaming' THEN duration_ms ELSE 0 END), 0) AS exact_stream_ms
-                FROM play_sessions
-                WHERE {where_sql}
-                """,
-                params,
-            ).fetchone()
-
-            legacy_row = conn.execute(
-                f"""
-                SELECT COALESCE(SUM(duration_ms), 0) AS legacy_ms,
-                       COALESCE(SUM(CASE WHEN category = 'streaming' THEN duration_ms ELSE 0 END), 0) AS legacy_stream_ms,
-                       COUNT(*) AS legacy_count
-                FROM legacy_baselines
-                WHERE {where_sql}
-                """,
-                params,
-            ).fetchone()
+        all_sessions = self._effective_sessions_for_totals(
+            [self._row_to_session(r) for r in raw_session_rows]
+        )
+        all_baselines = [self._row_to_baseline(r) for r in raw_baseline_rows]
 
         day_map: dict[str, dict[str, Any]] = {}
         window_ms = 0
         last7_ms = 0
-        for r in daily_rows:
-            d_str = r["local_date"]
-            t_ms = int(r["total_ms"] or 0)
-            st_ms = int(r["streaming_ms"] or 0)
-            sa_ms = int(r["standalone_ms"] or 0)
-            cnt = int(r["session_count"] or 0)
-            day_map[d_str] = {
-                "date": d_str,
-                "totalMs": t_ms,
-                "standaloneMs": sa_ms,
-                "streamingMs": st_ms,
-                "sessionCount": cnt,
-            }
-            window_ms += t_ms
-            if d_str >= week_start_str:
-                last7_ms += t_ms
+        exact_all_ms = 0
+        exact_stream_ms = 0
+        for s in all_sessions:
+            dur = int(s["durationMs"])
+            is_st = s["category"] == "streaming"
+            exact_all_ms += dur
+            if is_st:
+                exact_stream_ms += dur
+            d_str = s["localDate"]
+            if start_str <= d_str <= today_str:
+                b = day_map.setdefault(
+                    d_str,
+                    {"date": d_str, "totalMs": 0, "standaloneMs": 0, "streamingMs": 0, "sessionCount": 0},
+                )
+                b["totalMs"] += dur
+                if is_st:
+                    b["streamingMs"] += dur
+                else:
+                    b["standaloneMs"] += dur
+                b["sessionCount"] += 1
+                window_ms += dur
+                if d_str >= week_start_str:
+                    last7_ms += dur
 
         today_bucket = day_map.get(
             today_str,
@@ -1314,12 +1379,24 @@ class VRTimeStore:
                     break
             current_streak = y_running
 
-        exact_all_ms = int(all_exact_row["exact_ms"] or 0)
-        exact_stream_ms = int(all_exact_row["exact_stream_ms"] or 0)
-        legacy_ms = int(legacy_row["legacy_ms"] or 0)
-        legacy_stream_ms = int(legacy_row["legacy_stream_ms"] or 0)
+        pcvr_game_total_ms = sum(
+            int(s["durationMs"]) for s in all_sessions if s["platform"] == "pcvr"
+        ) + sum(int(b["durationMs"]) for b in all_baselines if b["platform"] == "pcvr")
+        transport_legacy_ms = sum(
+            int(b["durationMs"]) for b in all_baselines if self._is_streaming_transport(b)
+        )
+        non_transport_legacy_ms = sum(
+            int(b["durationMs"]) for b in all_baselines if not self._is_streaming_transport(b)
+        )
+        effective_transport_legacy_ms = max(0, transport_legacy_ms - pcvr_game_total_ms)
+        legacy_ms = non_transport_legacy_ms + effective_transport_legacy_ms
+        non_transport_legacy_stream_ms = sum(
+            int(b["durationMs"])
+            for b in all_baselines
+            if not self._is_streaming_transport(b) and b["category"] == "streaming"
+        )
         lifetime_ms = exact_all_ms + legacy_ms
-        lifetime_stream_ms = exact_stream_ms + legacy_stream_ms
+        lifetime_stream_ms = exact_stream_ms + non_transport_legacy_stream_ms + effective_transport_legacy_ms
         streaming_share = round((lifetime_stream_ms / lifetime_ms) * 100) if lifetime_ms > 0 else 0
 
         top_apps = self.get_apps(platform=platform, category=category, user_id=user_id)[:8]
@@ -1334,7 +1411,7 @@ class VRTimeStore:
                 "last7DaysMs": last7_ms,
                 "windowMs": window_ms,
                 "legacyMs": legacy_ms,
-                "legacyCount": int(legacy_row["legacy_count"] or 0),
+                "legacyCount": len(all_baselines),
                 "totalMs": lifetime_ms,
                 "streamingMs": lifetime_stream_ms,
                 "standaloneMs": lifetime_ms - lifetime_stream_ms,
@@ -1343,7 +1420,7 @@ class VRTimeStore:
                 "currentStreak": current_streak,
                 "longestStreak": longest_streak,
             },
-            "heatmap": list(day_map.values()),
+            "heatmap": [day_map[k] for k in sorted(day_map.keys())],
             "topApps": top_apps,
             "devices": self.list_devices(user_id=user_id),
         }
@@ -1365,7 +1442,7 @@ class VRTimeStore:
                 """,
                 [*params, date_str],
             ).fetchall()
-        sessions = [self._row_to_session(r) for r in rows]
+        sessions = self._effective_sessions_for_totals([self._row_to_session(r) for r in rows])
         total_ms = sum(s["durationMs"] for s in sessions)
         streaming_ms = sum(s["durationMs"] for s in sessions if s["category"] == "streaming")
         return {
@@ -1385,27 +1462,17 @@ class VRTimeStore:
         """
         Return cross-platform unified app stats:
         Merges identical games across Quest, PICO, and PCVR/Steam via custom aliases,
-        built-in cross-platform catalog, and normalized title matching.
+        built-in cross-platform catalog, and normalized title matching, and avoids double-counting
+        streaming transport sessions already covered by concrete PCVR games.
         """
         where_sql, params = self._build_filter_sql(user_id, platform, category)
         with self._lock, self._connect() as conn:
             custom_aliases = self._get_alias_map(conn, user_id)
-            session_rows = conn.execute(
+            raw_session_rows = conn.execute(
                 f"""
-                SELECT package_name,
-                       MAX(app_name) AS app_name,
-                       MAX(category) AS category,
-                       SUM(duration_ms) AS exact_ms,
-                       SUM(CASE WHEN platform = 'quest' THEN duration_ms ELSE 0 END) AS quest_ms,
-                       SUM(CASE WHEN platform = 'pico' THEN duration_ms ELSE 0 END) AS pico_ms,
-                       SUM(CASE WHEN platform = 'pcvr' THEN duration_ms ELSE 0 END) AS pcvr_ms,
-                       SUM(CASE WHEN platform = 'android' THEN duration_ms ELSE 0 END) AS android_ms,
-                       COUNT(*) AS session_count,
-                       MIN(local_date) AS first_date,
-                       MAX(local_date) AS last_date
-                FROM play_sessions
+                SELECT * FROM play_sessions
                 WHERE {where_sql}
-                GROUP BY package_name
+                ORDER BY start_time_ms ASC
                 """,
                 params,
             ).fetchall()
@@ -1426,6 +1493,10 @@ class VRTimeStore:
                 """,
                 params,
             ).fetchall()
+
+        effective_sessions = self._effective_sessions_for_totals(
+            [self._row_to_session(r) for r in raw_session_rows]
+        )
 
         # First pass: resolve canonical key per package & index by normalized title for fallback merging
         title_to_cid: dict[str, str] = {}
@@ -1470,29 +1541,33 @@ class VRTimeStore:
                 cur["isCustomMerged"] = True
             return cur
 
-        for r in session_rows:
-            pkg = r["package_name"]
-            cid, cname, is_custom = resolve_group(pkg, r["app_name"])
-            cat = r["category"]
+        for s in effective_sessions:
+            pkg = s["packageName"]
+            cid, cname, is_custom = resolve_group(pkg, s["appName"])
+            cat = s["category"]
             cur = ensure_bucket(cid, pkg, cname, cat, is_custom)
-            exact_ms = int(r["exact_ms"] or 0)
+            exact_ms = int(s["durationMs"])
             cur["exactMs"] += exact_ms
             cur["totalMs"] += exact_ms
-            cur["questMs"] += int(r["quest_ms"] or 0)
-            cur["picoMs"] += int(r["pico_ms"] or 0)
-            cur["pcvrMs"] += int(r["pcvr_ms"] or 0)
-            cur["androidMs"] += int(r["android_ms"] or 0)
+            plat = s["platform"]
+            if plat == "quest":
+                cur["questMs"] += exact_ms
+            elif plat == "pico":
+                cur["picoMs"] += exact_ms
+            elif plat == "pcvr":
+                cur["pcvrMs"] += exact_ms
+            else:
+                cur["androidMs"] += exact_ms
             if cat == "streaming":
                 cur["streamingMs"] += exact_ms
             else:
                 cur["standaloneMs"] += exact_ms
-            cur["sessionCount"] += int(r["session_count"] or 0)
-            f_date = r["first_date"] or ""
-            l_date = r["last_date"] or ""
-            if f_date and (not cur["firstDate"] or f_date < cur["firstDate"]):
-                cur["firstDate"] = f_date
-            if l_date and (not cur["lastDate"] or l_date > cur["lastDate"]):
-                cur["lastDate"] = l_date
+            cur["sessionCount"] += 1
+            d_str = s["localDate"]
+            if d_str and (not cur["firstDate"] or d_str < cur["firstDate"]):
+                cur["firstDate"] = d_str
+            if d_str and (not cur["lastDate"] or d_str > cur["lastDate"]):
+                cur["lastDate"] = d_str
 
         for r in baseline_rows:
             pkg = r["package_name"]
@@ -2123,6 +2198,41 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
                 }
                 result = self.server.store.push_sync(import_payload, user_id=uid)
                 self._send_json(HTTPStatus.OK, result)
+            elif path == "/api/v1/pcvr/scan-local":
+                # Restrict local SteamVR filesystem scan strictly to loopback requests
+                client_ip = (self.client_address[0] if self.client_address else "")
+                if client_ip not in {"127.0.0.1", "::1"}:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "仅允许本机回环请求扫描本地 SteamVR 日志"})
+                    return
+                tools_dir = str((BASE_DIR.parent / "tools").resolve())
+                if tools_dir not in sys.path:
+                    sys.path.insert(0, tools_dir)
+                import vrtime_recover  # type: ignore
+
+                pcvr_sessions, pcvr_baselines, meta = vrtime_recover.recover_all_local_pcvr()
+                import_payload = {
+                    "device": {
+                        "deviceId": "pc-steamvr",
+                        "deviceName": "PCVR (SteamVR)",
+                        "platform": "pcvr",
+                        "appVersion": APP_VERSION,
+                    },
+                    "sessions": pcvr_sessions,
+                    "baselines": pcvr_baselines,
+                }
+                sync_res = self.server.store.push_sync(import_payload, user_id=uid)
+                active_days = len({s["localDate"] for s in pcvr_sessions})
+                games = sorted({s["appName"] for s in pcvr_sessions} | {b["appName"] for b in pcvr_baselines})
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "acceptedSessions": sync_res["accepted"],
+                        "acceptedBaselines": sync_res["acceptedBaselines"],
+                        "activeDays": active_days,
+                        "games": games,
+                        "meta": meta,
+                    },
+                )
             elif path == "/api/v1/demo/seed":
                 days = int(body.get("days") or 182)
                 result = self.server.store.seed_demo_data(days=days, user_id=uid)

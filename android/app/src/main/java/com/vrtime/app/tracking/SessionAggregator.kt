@@ -49,6 +49,7 @@ data class RawAggregateTotal(
 object SessionAggregator {
 
     const val DEFAULT_MERGE_GAP_MS = 45_000L
+    const val DEFAULT_REST_MERGE_GAP_MS = 5 * 60_000L
     const val MIN_SESSION_DURATION_MS = 10_000L
     const val MIN_HISTORICAL_BASELINE_MS = 60_000L
     const val MAX_LIVE_SESSION_MS = 12L * 3_600_000L
@@ -58,7 +59,8 @@ object SessionAggregator {
         val startMs: Long,
         val endMs: Long,
         val activeDurationMs: Long = endMs - startMs,
-        val wakeEpoch: Int = 0
+        val wakeEpoch: Int = 0,
+        val segments: List<Pair<Long, Long>> = listOf(startMs to endMs)
     )
 
     fun buildSessionsFromEvents(
@@ -70,6 +72,7 @@ object SessionAggregator {
         customStreamingPackages: Set<String> = emptySet(),
         zoneId: ZoneId = ZoneId.systemDefault(),
         mergeGapMs: Long = DEFAULT_MERGE_GAP_MS,
+        restMergeGapMs: Long = DEFAULT_REST_MERGE_GAP_MS,
         minDurationMs: Long = MIN_SESSION_DURATION_MS,
         closeActiveAtMs: Long? = null
     ): List<PlaySession> {
@@ -174,20 +177,38 @@ object SessionAggregator {
 
         if (spans.isEmpty()) return emptyList()
 
-        // Merge brief Guardian / system menu gaps per package within the SAME wakeEpoch only.
+        // Merge brief interruptions per package:
+        // 1. Same wakeEpoch with gap <= mergeGapMs (45s): Guardian/system menu blip -> bridge seamlessly.
+        // 2. Across SCREEN_OFF with gap <= restMergeGapMs (5m) when BOTH sides are genuine spans
+        //    (>= minDurationMs): brief visor-lift/rest break -> coalesce into one continuous session
+        //    while keeping exact active segments so screen-off rest time is NEVER added to durationMs!
         val merged = mutableListOf<RawSpan>()
         for ((_, pkgSpans) in spans.groupBy { it.packageName }) {
             val sortedPkgSpans = pkgSpans.sortedBy { it.startMs }
             val pkgMerged = mutableListOf<RawSpan>()
             for (span in sortedPkgSpans) {
                 val prev = pkgMerged.lastOrNull()
-                if (prev != null &&
-                    prev.wakeEpoch == span.wakeEpoch &&
-                    span.startMs - prev.endMs <= mergeGapMs
+                val gap = if (prev != null) span.startMs - prev.endMs else Long.MAX_VALUE
+                if (prev != null && prev.wakeEpoch == span.wakeEpoch && gap <= mergeGapMs) {
+                    val prevSegs = prev.segments.toMutableList()
+                    val lastSeg = prevSegs.removeAt(prevSegs.lastIndex)
+                    prevSegs += lastSeg.first to maxOf(lastSeg.second, span.endMs)
+                    val newEnd = maxOf(prev.endMs, span.endMs)
+                    pkgMerged[pkgMerged.lastIndex] = prev.copy(
+                        endMs = newEnd,
+                        activeDurationMs = prev.activeDurationMs + span.activeDurationMs,
+                        segments = prevSegs
+                    )
+                } else if (prev != null &&
+                    gap in 0L..restMergeGapMs &&
+                    prev.activeDurationMs >= minDurationMs &&
+                    span.activeDurationMs >= minDurationMs
                 ) {
                     pkgMerged[pkgMerged.lastIndex] = prev.copy(
                         endMs = maxOf(prev.endMs, span.endMs),
-                        activeDurationMs = prev.activeDurationMs + span.activeDurationMs
+                        activeDurationMs = prev.activeDurationMs + span.activeDurationMs,
+                        wakeEpoch = span.wakeEpoch,
+                        segments = prev.segments + span.segments
                     )
                 } else {
                     pkgMerged += span
@@ -212,22 +233,21 @@ object SessionAggregator {
             val category = if (isStreaming) AppCategory.STREAMING else AppCategory.STANDALONE
             val streamClient = if (isStreaming) displayName else ""
 
-            val splitParts = splitAcrossMidnight(span.startMs, span.endMs, zoneId)
-            for ((partStart, partEnd, dateStr) in splitParts) {
-                val dur = partEnd - partStart
-                if (dur < minDurationMs) continue
+            val splitParts = splitSegmentsAcrossMidnight(span.segments, zoneId)
+            for (part in splitParts) {
+                if (part.activeMs < minDurationMs) continue
                 sessions += PlaySession(
-                    sessionId = "$deviceId:${span.packageName}:$partStart",
+                    sessionId = "$deviceId:${span.packageName}:${part.startMs}",
                     deviceId = deviceId,
                     deviceName = deviceName,
                     platform = platform,
                     packageName = span.packageName,
                     appName = displayName,
                     category = category,
-                    startTimeMs = partStart,
-                    endTimeMs = partEnd,
-                    durationMs = dur,
-                    localDate = dateStr,
+                    startTimeMs = part.startMs,
+                    endTimeMs = part.endMs,
+                    durationMs = part.activeMs,
+                    localDate = part.localDate,
                     streamingClient = streamClient,
                     synced = false
                 )
@@ -266,26 +286,37 @@ object SessionAggregator {
         }
 
         // 2. Match incoming sessions against kept sessions so drifted timestamps reuse the existing sessionId
+        // and newly coalesced continuous sessions automatically absorb & remove old fragmented sub-sessions.
         val toUpsert = mutableListOf<PlaySession>()
         for (inc in incoming) {
             val groupKey = "${inc.deviceId}|${inc.packageName}"
             val group = keptByGroup.getOrPut(groupKey) { mutableListOf() }
-            val matchIdx = group.indexOfFirst { isSamePhysicalSession(it, inc, driftToleranceMs) }
-            if (matchIdx >= 0) {
-                val cur = group[matchIdx]
-                // Update when duration grows meaningfully or device/app display metadata improves;
-                // preserve original sessionId to prevent duplicates.
+            val matchedIndices = group.indices.filter { isSamePhysicalSession(group[it], inc, driftToleranceMs) }
+            if (matchedIndices.isNotEmpty()) {
+                // Prefer exact sessionId match, otherwise earliest startTimeMs
+                val primaryIdx = matchedIndices.firstOrNull { group[it].sessionId == inc.sessionId }
+                    ?: matchedIndices.minBy { group[it].startTimeMs }
+                val cur = group[primaryIdx]
+                val extraIndices = matchedIndices.filter { it != primaryIdx }.sortedDescending()
+                for (ei in extraIndices) {
+                    toDelete += group[ei].sessionId
+                    group.removeAt(ei)
+                }
+                val newPrimaryIdx = group.indexOfFirst { it.sessionId == cur.sessionId }
                 val durationGrew = inc.durationMs > cur.durationMs + 1_000L
+                val endGrew = inc.endTimeMs > cur.endTimeMs + 1_000L
                 val metadataChanged = cur.deviceName != inc.deviceName || cur.appName != inc.appName
-                if (durationGrew || metadataChanged) {
+                if (durationGrew || endGrew || metadataChanged || extraIndices.isNotEmpty()) {
                     val updated = cur.copy(
                         endTimeMs = maxOf(cur.endTimeMs, inc.endTimeMs),
-                        durationMs = if (durationGrew) inc.durationMs else cur.durationMs,
+                        durationMs = if (durationGrew || extraIndices.isNotEmpty()) inc.durationMs else cur.durationMs,
                         appName = inc.appName,
                         deviceName = inc.deviceName,
                         synced = false
                     )
-                    group[matchIdx] = updated
+                    if (newPrimaryIdx >= 0) {
+                        group[newPrimaryIdx] = updated
+                    }
                     toUpsert += updated
                 }
             } else {
@@ -304,8 +335,8 @@ object SessionAggregator {
         val durDiff = kotlin.math.abs(a.durationMs - b.durationMs)
         if (startDiff <= driftToleranceMs && durDiff <= driftToleranceMs) return true
         val overlap = minOf(a.endTimeMs, b.endTimeMs) - maxOf(a.startTimeMs, b.startTimeMs)
-        val minDur = minOf(a.durationMs, b.durationMs).coerceAtLeast(1L)
-        return overlap > 0L && overlap.toDouble() / minDur.toDouble() >= 0.65
+        val minSpan = minOf(a.endTimeMs - a.startTimeMs, b.endTimeMs - b.startTimeMs).coerceAtLeast(1L)
+        return overlap > 0L && overlap.toDouble() / minSpan.toDouble() >= 0.65
     }
 
     /**
@@ -418,22 +449,97 @@ object SessionAggregator {
         return baselines.sortedByDescending { it.durationMs }
     }
 
-    private fun splitAcrossMidnight(
-        startMs: Long,
-        endMs: Long,
+    private data class DaySplitPart(
+        val startMs: Long,
+        val endMs: Long,
+        val activeMs: Long,
+        val localDate: String
+    )
+
+    private fun splitSegmentsAcrossMidnight(
+        segments: List<Pair<Long, Long>>,
         zoneId: ZoneId
-    ): List<Triple<Long, Long, String>> {
-        val result = mutableListOf<Triple<Long, Long, String>>()
-        var cursorStart = startMs
-        while (cursorStart < endMs) {
-            val zdt = Instant.ofEpochMilli(cursorStart).atZone(zoneId)
-            val localDate = zdt.toLocalDate()
-            val nextMidnightMs = localDate.plusDays(1).atStartOfDay(zoneId).toInstant().toEpochMilli()
-            val chunkEnd = minOf(endMs, nextMidnightMs)
-            result += Triple(cursorStart, chunkEnd, localDate.toString())
-            cursorStart = chunkEnd
+    ): List<DaySplitPart> {
+        val byDate = linkedMapOf<String, MutableList<Pair<Long, Long>>>()
+        for ((segStart, segEnd) in segments) {
+            var cursorStart = segStart
+            while (cursorStart < segEnd) {
+                val zdt = Instant.ofEpochMilli(cursorStart).atZone(zoneId)
+                val localDate = zdt.toLocalDate()
+                val nextMidnightMs = localDate.plusDays(1).atStartOfDay(zoneId).toInstant().toEpochMilli()
+                val chunkEnd = minOf(segEnd, nextMidnightMs)
+                byDate.getOrPut(localDate.toString()) { mutableListOf() }.add(cursorStart to chunkEnd)
+                cursorStart = chunkEnd
+            }
         }
-        return result
+        return byDate.map { (dateStr, chunks) ->
+            DaySplitPart(
+                startMs = chunks.minOf { it.first },
+                endMs = chunks.maxOf { it.second },
+                activeMs = chunks.sumOf { (it.second - it.first).coerceAtLeast(0L) },
+                localDate = dateStr
+            )
+        }
+    }
+
+    /**
+     * Identifies headset-side streaming transport sessions (e.g. PICO 互联, Virtual Desktop, Air Link)
+     * as opposed to concrete PCVR game sessions imported from SteamVR/PC companion (`platform == PCVR`).
+     */
+    fun isStreamingTransport(session: PlaySession): Boolean =
+        session.category == AppCategory.STREAMING && session.platform != DevicePlatform.PCVR
+
+    fun isStreamingTransportBaseline(baseline: LegacyBaseline): Boolean =
+        baseline.category == AppCategory.STREAMING && baseline.platform != DevicePlatform.PCVR
+
+    /**
+     * When BOTH headset streaming-transport sessions (e.g. PICO 互联) AND concrete PCVR game sessions
+     * (e.g. Arizona Sunshine 2, Red Matter 2 from SteamVR) exist for overlapping time ranges,
+     * subtracts the overlapping intervals from the transport session so total VR duration is NEVER
+     * double-counted, while preserving any uncovered streaming time (e.g. desktop / non-Steam apps).
+     */
+    fun effectiveSessionsForTotals(sessions: List<PlaySession>): List<PlaySession> {
+        val pcvrIntervals = sessions
+            .filter { it.platform == DevicePlatform.PCVR && it.endTimeMs > it.startTimeMs }
+            .map { it.startTimeMs to it.endTimeMs }
+            .sortedBy { it.first }
+        if (pcvrIntervals.isEmpty()) return sessions
+
+        val mergedPcvr = mutableListOf<Pair<Long, Long>>()
+        for (iv in pcvrIntervals) {
+            val prev = mergedPcvr.lastOrNull()
+            if (prev != null && iv.first <= prev.second) {
+                mergedPcvr[mergedPcvr.lastIndex] = prev.first to maxOf(prev.second, iv.second)
+            } else {
+                mergedPcvr += iv
+            }
+        }
+
+        val out = mutableListOf<PlaySession>()
+        for (s in sessions) {
+            if (!isStreamingTransport(s)) {
+                out += s
+                continue
+            }
+            val spanMs = (s.endTimeMs - s.startTimeMs).coerceAtLeast(1L)
+            var overlapMs = 0L
+            for ((pStart, pEnd) in mergedPcvr) {
+                if (pEnd <= s.startTimeMs) continue
+                if (pStart >= s.endTimeMs) break
+                overlapMs += (minOf(s.endTimeMs, pEnd) - maxOf(s.startTimeMs, pStart)).coerceAtLeast(0L)
+            }
+            if (overlapMs <= 0L) {
+                out += s
+            } else {
+                val uncoveredRatio = (1.0 - overlapMs.toDouble() / spanMs.toDouble()).coerceIn(0.0, 1.0)
+                val remainingMs = (s.durationMs * uncoveredRatio).toLong()
+                // Only keep residual streaming tunnel time if meaningful (>= 60s and >= 25% uncovered)
+                if (remainingMs >= 60_000L && uncoveredRatio >= 0.25) {
+                    out += s.copy(durationMs = remainingMs)
+                }
+            }
+        }
+        return out
     }
 
     fun filterSessions(sessions: List<PlaySession>, filter: FilterMode): List<PlaySession> {
@@ -455,7 +561,8 @@ object SessionAggregator {
     }
 
     fun computeHeatmapMap(sessions: List<PlaySession>): Map<String, HeatmapDay> {
-        return sessions.groupBy { it.localDate }.mapValues { (date, list) ->
+        val effective = effectiveSessionsForTotals(sessions)
+        return effective.groupBy { it.localDate }.mapValues { (date, list) ->
             val total = list.sumOf { it.durationMs }
             val streaming = list.filter { it.category == AppCategory.STREAMING }.sumOf { it.durationMs }
             HeatmapDay(
@@ -479,7 +586,8 @@ object SessionAggregator {
         val todayStr = today.toString()
         val weekStartStr = today.minusDays(6).toString()
 
-        val inWindow = sessions.filter { it.localDate >= startStr && it.localDate <= todayStr }
+        val effectiveSessions = effectiveSessionsForTotals(sessions)
+        val inWindow = effectiveSessions.filter { it.localDate >= startStr && it.localDate <= todayStr }
         val heatmap = computeHeatmapMap(inWindow)
 
         val todayBucket = heatmap[todayStr]
@@ -487,17 +595,31 @@ object SessionAggregator {
             .filter { it.date >= weekStartStr && it.date <= todayStr }
             .sumOf { it.totalMs }
         val exactWindowMs = inWindow.sumOf { it.durationMs }
-        val allExactMs = sessions.sumOf { it.durationMs }
-        val legacyMs = baselines.sumOf { it.durationMs }
+        val allExactMs = effectiveSessions.sumOf { it.durationMs }
+
+        // Avoid double-counting headset streaming-transport historical baselines (e.g. PICO 互联 22h)
+        // on top of concrete PCVR game totals (SteamVR games played through that streaming client).
+        val pcvrGameTotalMs = effectiveSessions
+            .filter { it.platform == DevicePlatform.PCVR }
+            .sumOf { it.durationMs } +
+            baselines.filter { it.platform == DevicePlatform.PCVR }.sumOf { it.durationMs }
+        val transportBaselineMs = baselines
+            .filter { isStreamingTransportBaseline(it) }
+            .sumOf { it.durationMs }
+        val nonTransportBaselineMs = baselines
+            .filterNot { isStreamingTransportBaseline(it) }
+            .sumOf { it.durationMs }
+        val effectiveTransportBaselineMs = (transportBaselineMs - pcvrGameTotalMs).coerceAtLeast(0L)
+        val legacyMs = nonTransportBaselineMs + effectiveTransportBaselineMs
         val lifetimeTotalMs = allExactMs + legacyMs
 
-        val exactStreamMs = sessions
+        val exactStreamMs = effectiveSessions
             .filter { it.category == AppCategory.STREAMING }
             .sumOf { it.durationMs }
-        val legacyStreamMs = baselines
-            .filter { it.category == AppCategory.STREAMING }
+        val nonTransportLegacyStreamMs = baselines
+            .filter { !isStreamingTransportBaseline(it) && it.category == AppCategory.STREAMING }
             .sumOf { it.durationMs }
-        val streamingMs = exactStreamMs + legacyStreamMs
+        val streamingMs = exactStreamMs + nonTransportLegacyStreamMs + effectiveTransportBaselineMs
         val streamingPct = if (lifetimeTotalMs > 0) ((streamingMs * 100.0) / lifetimeTotalMs).toInt() else 0
 
         var longestStreak = 0

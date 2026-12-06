@@ -166,11 +166,11 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                     windowDays = 182
                 )
                 val heatmap = SessionAggregator.computeHeatmapMap(filteredSessions)
-                val daySessions = filteredSessions
-                    .filter { it.localDate == selDate }
-                    .sortedBy { it.startTimeMs }
+                val daySessions = SessionAggregator.effectiveSessionsForTotals(
+                    filteredSessions.filter { it.localDate == selDate }
+                ).sortedBy { it.startTimeMs }
                 val apps = SessionAggregator.computeAppStats(
-                    sessions = filteredSessions,
+                    sessions = SessionAggregator.effectiveSessionsForTotals(filteredSessions),
                     baselines = filteredBaselines,
                     customAliases = cfg.customGameAliases
                 )
