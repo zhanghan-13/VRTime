@@ -7,7 +7,6 @@ import com.vrtime.app.model.DevicePlatform
 import com.vrtime.app.model.GameAlias
 import com.vrtime.app.model.LegacyBaseline
 import com.vrtime.app.model.LegacySource
-import com.vrtime.app.model.PairingTicket
 import com.vrtime.app.model.PlaySession
 import com.vrtime.app.model.SyncConfig
 import com.vrtime.app.model.SyncResult
@@ -28,12 +27,6 @@ data class AuthSession(
     val user: AccountProfile
 )
 
-data class PairingPollResult(
-    val status: String, // pending | approved | consumed | expired
-    val token: String? = null,
-    val user: AccountProfile? = null
-)
-
 data class SyncPayloadBundle(
     val result: SyncResult,
     val pulledSessions: List<PlaySession>,
@@ -44,7 +37,7 @@ data class SyncPayloadBundle(
 /**
  * Zero-dependency HTTP/JSON client supporting:
  * - Multi-user account auth (register, login, logout)
- * - TV/VR-style 6-digit headset pairing (startPairing -> pollPairing)
+ * - Automatic Wi-Fi LAN discovery failover (UDP :8788)
  * - Bidirectional sync of sessions, legacy baselines, and custom cross-platform game aliases
  */
 class CloudSyncClient {
@@ -115,55 +108,6 @@ class CloudSyncClient {
             Unit
         }
     }
-
-    suspend fun startPairing(
-        serverUrl: String,
-        deviceId: String,
-        deviceName: String,
-        platform: DevicePlatform,
-        cachedLanUrl: String = "",
-        onLanServerDiscovered: ((String) -> Unit)? = null
-    ): Result<PairingTicket> = withContext(Dispatchers.IO) {
-        runCatching {
-            val body = JSONObject().apply {
-                put("deviceId", deviceId)
-                put("deviceName", deviceName)
-                put("platform", platform.apiValue)
-            }.toString()
-            executeWithLanFallback(serverUrl, cachedLanUrl, onLanServerDiscovered) { base ->
-                val resp = requestJson("$base/api/v1/auth/pair/start", "POST", "", body)
-                PairingTicket(
-                    code = resp.getString("code"),
-                    formattedCode = resp.optString("formattedCode", resp.getString("code")),
-                    pollSecret = resp.getString("pollSecret"),
-                    expiresAtMs = resp.optLong("expiresAtMs", System.currentTimeMillis() + 600_000L)
-                )
-            }
-        }
-    }
-
-    suspend fun pollPairing(
-        serverUrl: String,
-        pollSecret: String,
-        cachedLanUrl: String = "",
-        onLanServerDiscovered: ((String) -> Unit)? = null
-    ): Result<PairingPollResult> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val enc = URLEncoder.encode(pollSecret, "UTF-8")
-                executeWithLanFallback(serverUrl, cachedLanUrl, onLanServerDiscovered) { base ->
-                    val resp = requestJson("$base/api/v1/auth/pair/poll?secret=$enc", "GET", "", null)
-                    val status = resp.optString("status", "expired")
-                    val token = resp.optString("token", "").ifBlank { null }
-                    val userObj = resp.optJSONObject("user")
-                    PairingPollResult(
-                        status = status,
-                        token = token,
-                        user = userObj?.let(::parseUser)
-                    )
-                }
-            }
-        }
 
     suspend fun syncBidirectional(
         config: SyncConfig,

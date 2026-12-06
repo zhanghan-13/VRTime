@@ -431,8 +431,6 @@ private fun MainWorkspace(
                 onCollectNow = { viewModel.collectUsageNow(silent = false) },
                 onScanHeadsetHistory = viewModel::scanHeadsetHistoryNow,
                 onToggleDemoMode = viewModel::toggleDemoMode,
-                onStartPairing = viewModel::startHeadsetPairing,
-                onCancelPairing = viewModel::cancelHeadsetPairing,
                 onLogin = viewModel::loginWithPassword,
                 onRegister = viewModel::registerAccount,
                 onLogout = viewModel::logoutAccount,

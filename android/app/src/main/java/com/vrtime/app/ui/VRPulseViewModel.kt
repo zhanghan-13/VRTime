@@ -23,7 +23,6 @@ import com.vrtime.app.model.HeatmapDay
 import com.vrtime.app.model.LegacyBaseline
 import com.vrtime.app.model.LegacySource
 import com.vrtime.app.model.OverviewSummary
-import com.vrtime.app.model.PairingTicket
 import com.vrtime.app.model.PlaySession
 import com.vrtime.app.model.SyncConfig
 import com.vrtime.app.sync.AutoSyncScheduler
@@ -68,8 +67,6 @@ data class VRPulseUiState(
     val heatmap: Map<String, HeatmapDay> = emptyMap(),
     val selectedDaySessions: List<PlaySession> = emptyList(),
     val allApps: List<AppStat> = emptyList(),
-    val pairingTicket: PairingTicket? = null,
-    val isStartingPair: Boolean = false,
     val isAuthenticating: Boolean = false,
     val isSyncing: Boolean = false,
     val isCollecting: Boolean = false,
@@ -89,7 +86,6 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     private val collector = UsageStatsCollector(application)
     private val syncClient = CloudSyncClient()
 
-    private var pairingPollJob: Job? = null
     private var liveAutoSyncJob: Job? = null
     private var lastObservedDate: String = LocalDate.now().toString()
     private var lastCollectAtMs: Long = 0L
@@ -115,18 +111,24 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             if (configFlow.value.demoMode) {
                 ensureDemoSeeded()
-            } else if (collector.hasUsageStatsPermission()) {
-                val hasBaselines = withContext(Dispatchers.IO) {
-                    baselineDao.getAllBaselines().any { !it.baselineId.startsWith("demo:") }
-                }
-                if (!hasBaselines) {
-                    scanHeadsetHistoryNow()
-                } else {
-                    collectUsageNow(silent = true)
-                }
-                maybeAutoSyncInBackground(force = true)
             } else {
-                maybeAutoSyncInBackground(force = true)
+                withContext(Dispatchers.IO) {
+                    dao.clearDemoSessions()
+                    baselineDao.clearDemoBaselines()
+                }
+                if (collector.hasUsageStatsPermission()) {
+                    val hasBaselines = withContext(Dispatchers.IO) {
+                        baselineDao.getAllBaselines().any { !it.baselineId.startsWith("demo:") }
+                    }
+                    if (!hasBaselines) {
+                        scanHeadsetHistoryNow()
+                    } else {
+                        collectUsageNow(silent = true)
+                    }
+                    maybeAutoSyncInBackground(force = true)
+                } else {
+                    maybeAutoSyncInBackground(force = true)
+                }
             }
         }
     }
@@ -399,75 +401,8 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     }
 
     // ------------------------------------------------------------------
-    // Account Auth & 6-Digit VR Headset Pairing (Scheme A)
+    // Account Auth (Direct Password Login & Registration)
     // ------------------------------------------------------------------
-    fun startHeadsetPairing() {
-        pairingPollJob?.cancel()
-        viewModelScope.launch {
-            _uiState.update { it.copy(isStartingPair = true, pairingTicket = null) }
-            val cfg = configFlow.value
-            val result = syncClient.startPairing(
-                serverUrl = cfg.serverUrl,
-                deviceId = cfg.deviceId,
-                deviceName = cfg.deviceName,
-                platform = cfg.platform,
-                cachedLanUrl = cfg.discoveredLanUrl,
-                onLanServerDiscovered = ::rememberDiscoveredLanUrl
-            )
-            _uiState.update { it.copy(isStartingPair = false) }
-            result.onSuccess { ticket ->
-                _uiState.update { it.copy(pairingTicket = ticket) }
-                showBanner("已生成 6 位配对码 ${ticket.formattedCode}，请在电脑/手机网页端确认绑定")
-                startPairingPolling(ticket)
-            }.onFailure { err ->
-                showBanner("获取配对码失败：${err.message ?: "请检查网络连接"}", isError = true)
-            }
-        }
-    }
-
-    fun cancelHeadsetPairing() {
-        pairingPollJob?.cancel()
-        pairingPollJob = null
-        _uiState.update { it.copy(pairingTicket = null) }
-    }
-
-    private fun startPairingPolling(ticket: PairingTicket) {
-        pairingPollJob?.cancel()
-        pairingPollJob = viewModelScope.launch {
-            val serverUrl = configFlow.value.serverUrl
-            while (isActive) {
-                delay(2_500L)
-                if (System.currentTimeMillis() > ticket.expiresAtMs) {
-                    _uiState.update { it.copy(pairingTicket = null) }
-                    showBanner("配对码已过期，请重新获取", isError = true)
-                    break
-                }
-                val cfg = configFlow.value
-                val poll = syncClient.pollPairing(
-                    serverUrl = cfg.serverUrl,
-                    pollSecret = ticket.pollSecret,
-                    cachedLanUrl = cfg.discoveredLanUrl,
-                    onLanServerDiscovered = ::rememberDiscoveredLanUrl
-                ).getOrNull() ?: continue
-                when (poll.status) {
-                    "approved" -> {
-                        val token = poll.token
-                        val user = poll.user
-                        if (!token.isNullOrBlank() && user != null) {
-                            completeAccountBinding(token, user)
-                        }
-                        break
-                    }
-                    "expired", "consumed" -> {
-                        _uiState.update { it.copy(pairingTicket = null) }
-                        showBanner("配对码已失效，请重新获取", isError = true)
-                        break
-                    }
-                }
-            }
-        }
-    }
-
     fun loginWithPassword(account: String, password: String) {
         if (account.isBlank() || password.isBlank()) {
             showBanner("请输入用户名/邮箱与密码", isError = true)
@@ -523,9 +458,9 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private suspend fun completeAccountBinding(token: String, user: AccountProfile) {
-        pairingPollJob?.cancel()
-        pairingPollJob = null
         withContext(Dispatchers.IO) {
+            dao.clearDemoSessions()
+            baselineDao.clearDemoBaselines()
             dao.markAllRealUnsynced()
             baselineDao.markAllRealUnsynced()
         }
@@ -539,14 +474,11 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         settingsStore.save(nextCfg)
         configFlow.value = nextCfg
         updateBackgroundSyncSchedule(nextCfg)
-        _uiState.update { it.copy(pairingTicket = null) }
-        showBanner("已绑定账号：${nextCfg.accountDisplayName} (@${nextCfg.accountUsername})，已开启无感自动同步")
+        showBanner("登录成功：${nextCfg.accountDisplayName} (@${nextCfg.accountUsername})，已开启无感自动同步")
         syncNow(silent = false)
     }
 
     fun logoutAccount() {
-        pairingPollJob?.cancel()
-        pairingPollJob = null
         val oldToken = configFlow.value.syncToken
         val serverUrl = configFlow.value.serverUrl
         val cachedLan = configFlow.value.discoveredLanUrl
@@ -554,7 +486,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
             if (oldToken.startsWith("vrt_")) {
                 syncClient.logout(serverUrl, oldToken, cachedLan)
             }
-            val fallbackToken = if (configFlow.value.demoMode || BuildConfig.DEBUG) "vrtime-demo-key" else ""
+            val fallbackToken = if (configFlow.value.demoMode) "vrtime-demo-key" else ""
             val cleared = configFlow.value.copy(
                 syncToken = fallbackToken,
                 accountUserId = "",
@@ -565,7 +497,6 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
             settingsStore.save(cleared)
             configFlow.value = cleared
             updateBackgroundSyncSchedule(cleared)
-            _uiState.update { it.copy(pairingTicket = null) }
             showBanner("已退出当前账号")
         }
     }
@@ -818,7 +749,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         if (currentCfg.syncToken.isBlank()) {
             if (!silent) {
                 selectTab(NavTab.SYNC)
-                showBanner("请先绑定账号（推荐使用 6 位配对码免打字绑定）后再同步", isError = true)
+                showBanner("请先登录账号后再同步", isError = true)
             }
             return
         }
@@ -923,7 +854,6 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
-        pairingPollJob?.cancel()
         liveAutoSyncJob?.cancel()
     }
 }

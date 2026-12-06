@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 DISCOVERY_MAGIC = b"VRTIME_DISCOVER_V1"
 DEFAULT_DISCOVERY_PORT = 8788
 BASE_DIR = Path(__file__).resolve().parent
@@ -46,7 +46,6 @@ WEB_DIR = BASE_DIR / "web"
 
 LEGACY_USER_ID = "legacy-default"
 PBKDF2_ITERATIONS = 200_000
-PAIRING_TTL_MS = 10 * 60 * 1000  # 10 minutes
 WEB_TOKEN_TTL_MS = 90 * 24 * 3600 * 1000
 HEADSET_TOKEN_TTL_MS = 365 * 24 * 3600 * 1000
 
@@ -252,11 +251,17 @@ def hash_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
-def format_pairing_code(code: str) -> str:
-    digits = re.sub(r"\D", "", code)
-    if len(digits) == 6:
-        return f"{digits[:3]}-{digits[3:]}"
-    return digits
+def is_local_or_lan_ip(ip: str) -> bool:
+    s = (ip or "").strip()
+    if s in {"127.0.0.1", "::1"}:
+        return True
+    if s.startswith("192.168.") or s.startswith("10."):
+        return True
+    if s.startswith("172."):
+        parts = s.split(".")
+        if len(parts) == 4 and parts[1].isdigit() and 16 <= int(parts[1]) <= 31:
+            return True
+    return False
 
 
 class VRTimeStore:
@@ -642,146 +647,6 @@ class VRTimeStore:
         t_hash = hash_token(raw_token)
         with self._lock, self._connect() as conn:
             conn.execute("UPDATE auth_tokens SET revoked = 1 WHERE token_hash = ?", (t_hash,))
-
-    # ------------------------------------------------------------------
-    # 6-Digit VR Headset Pairing Flow (Scheme A)
-    # ------------------------------------------------------------------
-    def start_pairing(self, device_id: str, device_name: str, platform: str) -> dict[str, Any]:
-        dev_id = device_id.strip()[:80]
-        if not dev_id:
-            raise ValueError("Missing deviceId")
-        dev_name = (device_name.strip() or dev_id)[:80]
-        plat = platform.strip().lower()
-        if plat not in {"quest", "pico", "pcvr", "android"}:
-            plat = "android"
-
-        ts = now_ms()
-        expires = ts + PAIRING_TTL_MS
-        poll_secret = secrets.token_urlsafe(24)
-
-        with self._lock, self._connect() as conn:
-            # Clean expired codes
-            conn.execute("DELETE FROM pairing_codes WHERE expires_at_ms < ?", (ts,))
-            # Also clear any previous pending code from the same device
-            conn.execute("DELETE FROM pairing_codes WHERE device_id = ? AND status = 'pending'", (dev_id,))
-
-            code = ""
-            for _ in range(20):
-                candidate = f"{secrets.randbelow(900000) + 100000:06d}"
-                exists = conn.execute("SELECT 1 FROM pairing_codes WHERE code = ?", (candidate,)).fetchone()
-                if not exists:
-                    code = candidate
-                    break
-            if not code:
-                raise RuntimeError("无法生成配对码，请重试")
-
-            conn.execute(
-                """
-                INSERT INTO pairing_codes (
-                    code, poll_secret, device_id, device_name, platform,
-                    status, approved_user_id, issued_token, created_at_ms, expires_at_ms
-                ) VALUES (?, ?, ?, ?, ?, 'pending', '', '', ?, ?)
-                """,
-                (code, poll_secret, dev_id, dev_name, plat, ts, expires),
-            )
-
-        return {
-            "code": code,
-            "formattedCode": format_pairing_code(code),
-            "pollSecret": poll_secret,
-            "expiresAtMs": expires,
-            "expiresInSec": PAIRING_TTL_MS // 1000,
-        }
-
-    def confirm_pairing(self, user_id: str, raw_code: str) -> dict[str, Any]:
-        code = re.sub(r"\D", "", raw_code or "")
-        if len(code) != 6:
-            raise ValueError("请输入头显上显示的 6 位数字配对码")
-
-        ts = now_ms()
-        with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT * FROM pairing_codes WHERE code = ?", (code,)).fetchone()
-            if not row:
-                raise ValueError("配对码无效或不存在，请检查后重试")
-            if row["expires_at_ms"] < ts:
-                conn.execute("UPDATE pairing_codes SET status = 'expired' WHERE code = ?", (code,))
-                raise ValueError("配对码已过期，请在头显上重新获取")
-            if row["status"] != "pending":
-                raise ValueError("该配对码已被使用")
-
-            token = self._issue_token(
-                conn,
-                user_id=user_id,
-                client_type="headset",
-                device_id=row["device_id"],
-                device_name=row["device_name"],
-            )
-            conn.execute(
-                """
-                UPDATE pairing_codes
-                SET status = 'approved', approved_user_id = ?, issued_token = ?
-                WHERE code = ?
-                """,
-                (user_id, token, code),
-            )
-            # Register device immediately under this account
-            conn.execute(
-                """
-                INSERT INTO devices (user_id, device_id, device_name, platform, app_version, last_sync_at_ms, created_at_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(user_id, device_id) DO UPDATE SET
-                    device_name = excluded.device_name,
-                    platform = excluded.platform,
-                    last_sync_at_ms = excluded.last_sync_at_ms
-                """,
-                (user_id, row["device_id"], row["device_name"], row["platform"], APP_VERSION, ts, ts),
-            )
-
-        return {
-            "ok": True,
-            "device": {
-                "deviceId": row["device_id"],
-                "deviceName": row["device_name"],
-                "platform": row["platform"],
-            },
-        }
-
-    def poll_pairing(self, poll_secret: str) -> dict[str, Any]:
-        secret = (poll_secret or "").strip()
-        if not secret:
-            raise ValueError("Missing poll secret")
-
-        ts = now_ms()
-        with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT * FROM pairing_codes WHERE poll_secret = ?", (secret,)).fetchone()
-            if not row:
-                return {"status": "expired"}
-            if row["expires_at_ms"] < ts and row["status"] == "pending":
-                conn.execute("UPDATE pairing_codes SET status = 'expired' WHERE poll_secret = ?", (secret,))
-                return {"status": "expired"}
-            if row["status"] == "pending":
-                return {
-                    "status": "pending",
-                    "code": row["code"],
-                    "formattedCode": format_pairing_code(row["code"]),
-                    "expiresAtMs": row["expires_at_ms"],
-                }
-            if row["status"] == "approved" and row["issued_token"]:
-                token = row["issued_token"]
-                user_row = conn.execute(
-                    "SELECT * FROM users WHERE user_id = ?", (row["approved_user_id"],)
-                ).fetchone()
-                # One-time token pickup: wipe plaintext token from pairing table immediately
-                conn.execute(
-                    "UPDATE pairing_codes SET status = 'consumed', issued_token = '' WHERE poll_secret = ?",
-                    (secret,),
-                )
-                return {
-                    "status": "approved",
-                    "token": token,
-                    "user": self._row_to_user(user_row) if user_row else None,
-                }
-            return {"status": row["status"]}
 
     # ------------------------------------------------------------------
     # Custom Cross-Platform Game Aliases (per user)
@@ -2287,19 +2152,10 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
                     "status": "ok",
                     "app": "VRTime",
                     "version": APP_VERSION,
-                    "authModes": ["account", "pairing_code"],
+                    "authModes": ["account"],
                     "serverTimeMs": now_ms(),
                 },
             )
-            return
-
-        # Public headset pairing poll endpoint (protected by unguessable pollSecret)
-        if path == "/api/v1/auth/pair/poll":
-            try:
-                secret = (qs.get("secret") or [""])[0]
-                self._send_json(HTTPStatus.OK, self.server.store.poll_pairing(secret))
-            except ValueError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
 
         if not path.startswith("/api/v1/"):
@@ -2413,10 +2269,11 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
 
-        # Public Auth & Pairing Start endpoints
-        if path in {"/api/v1/auth/register", "/api/v1/auth/login", "/api/v1/auth/pair/start"}:
+        # Public Auth endpoints (direct account register / login)
+        if path in {"/api/v1/auth/register", "/api/v1/auth/login"}:
             try:
                 body = self._read_json_body()
+                client_ip = self.client_address[0] if self.client_address else ""
                 if path == "/api/v1/auth/register":
                     res = self.server.store.register_user(
                         username=str(body.get("username") or ""),
@@ -2427,10 +2284,7 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
                         device_id=str(body.get("deviceId") or ""),
                         device_name=str(body.get("deviceName") or ""),
                     )
-                    if self.server.pcvr_watcher and (self.client_address and self.client_address[0] in {"127.0.0.1", "::1"}):
-                        self.server.pcvr_watcher.bind_user(res["user"]["userId"], enable=True)
-                    self._send_json(HTTPStatus.OK, res)
-                elif path == "/api/v1/auth/login":
+                else:
                     res = self.server.store.login_user(
                         account=str(body.get("account") or body.get("username") or ""),
                         password=str(body.get("password") or ""),
@@ -2438,16 +2292,12 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
                         device_id=str(body.get("deviceId") or ""),
                         device_name=str(body.get("deviceName") or ""),
                     )
-                    if self.server.pcvr_watcher and (self.client_address and self.client_address[0] in {"127.0.0.1", "::1"}):
-                        self.server.pcvr_watcher.bind_user(res["user"]["userId"], enable=True)
-                    self._send_json(HTTPStatus.OK, res)
-                else:
-                    res = self.server.store.start_pairing(
-                        device_id=str(body.get("deviceId") or ""),
-                        device_name=str(body.get("deviceName") or ""),
-                        platform=str(body.get("platform") or "android"),
-                    )
-                    self._send_json(HTTPStatus.OK, res)
+                if self.server.pcvr_watcher and is_local_or_lan_ip(client_ip):
+                    self.server.pcvr_watcher.bind_user(res["user"]["userId"], enable=True)
+                    # Run an immediate quick scan so a headset logging in over Wi-Fi/USB pulls
+                    # all PCVR SteamVR games in its very first post-login sync!
+                    self.server.pcvr_watcher.run_tick(force=True)
+                self._send_json(HTTPStatus.OK, res)
             except (ValueError, json.JSONDecodeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             except Exception as exc:
@@ -2465,11 +2315,6 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/v1/auth/logout":
                 self.server.store.revoke_token(self._extract_bearer())
                 self._send_json(HTTPStatus.OK, {"ok": True})
-            elif path == "/api/v1/auth/pair/confirm":
-                if user.get("isLegacy"):
-                    raise ValueError("请先注册或登录正式账号后再绑定头显")
-                res = self.server.store.confirm_pairing(uid, str(body.get("code") or ""))
-                self._send_json(HTTPStatus.OK, res)
             elif path == "/api/v1/games/aliases":
                 items = body.get("aliases")
                 if not isinstance(items, list):

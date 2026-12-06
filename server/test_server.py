@@ -69,7 +69,7 @@ class VRTimeServerTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(data["status"], "ok")
         self.assertEqual(data["app"], "VRTime")
-        self.assertIn("pairing_code", data["authModes"])
+        self.assertEqual(data["authModes"], ["account"])
 
         status, _ = self._req("/api/v1/devices", token="wrong-token")
         self.assertEqual(status, 401)
@@ -151,7 +151,7 @@ class VRTimeServerTest(unittest.TestCase):
         st_after, _ = self._req("/api/v1/auth/me", token=token_a)
         self.assertEqual(st_after, 401)
 
-    def test_six_digit_headset_pairing_flow(self) -> None:
+    def test_direct_headset_account_login_and_sync_flow(self) -> None:
         # 1. User registers on Web
         _, reg = self._req(
             "/api/v1/auth/register",
@@ -161,50 +161,34 @@ class VRTimeServerTest(unittest.TestCase):
         )
         web_token = reg["token"]
 
-        # 2. Headset starts pairing (unauthenticated)
-        st_start, start = self._req(
-            "/api/v1/auth/pair/start",
+        # 2. Headset logs in directly with username + password (Scheme A: no pairing code!)
+        st_login, login = self._req(
+            "/api/v1/auth/login",
             method="POST",
             token=None,
-            body={"deviceId": "pico4u-01", "deviceName": "PICO 4 Ultra", "platform": "pico"},
+            body={
+                "account": "vrplayer",
+                "password": "secret123",
+                "clientType": "headset",
+                "deviceId": "pico4u-01",
+                "deviceName": "PICO 4 Ultra",
+            },
         )
-        self.assertEqual(st_start, 200)
-        code = start["code"]
-        secret = start["pollSecret"]
-        self.assertEqual(len(code), 6)
-        self.assertTrue(code.isdigit())
+        self.assertEqual(st_login, 200)
+        headset_token = login["token"]
+        self.assertTrue(headset_token.startswith("vrt_"))
+        self.assertEqual(login["user"]["username"], "vrplayer")
 
-        # 3. Headset polls before confirmation -> pending
-        st_poll1, poll1 = self._req(f"/api/v1/auth/pair/poll?secret={secret}", token=None)
-        self.assertEqual(st_poll1, 200)
-        self.assertEqual(poll1["status"], "pending")
-
-        # 4. Web confirms the 6-digit code (with hyphen formatting)
-        st_conf, conf = self._req(
-            "/api/v1/auth/pair/confirm",
+        # 3. Verify legacy pairing endpoint is removed (404 even when authenticated)
+        st_pair, _ = self._req(
+            "/api/v1/auth/pair/start",
             method="POST",
             token=web_token,
-            body={"code": f"{code[:3]}-{code[3:]}"},
+            body={"deviceId": "pico4u-01", "deviceName": "PICO 4 Ultra", "platform": "pico"},
         )
-        self.assertEqual(st_conf, 200)
-        self.assertTrue(conf["ok"])
-        self.assertEqual(conf["device"]["deviceName"], "PICO 4 Ultra")
+        self.assertEqual(st_pair, 404)
 
-        # 5. Headset polls -> approved + receives headset bearer token
-        st_poll2, poll2 = self._req(f"/api/v1/auth/pair/poll?secret={secret}", token=None)
-        self.assertEqual(st_poll2, 200)
-        self.assertEqual(poll2["status"], "approved")
-        headset_token = poll2["token"]
-        self.assertTrue(headset_token.startswith("vrt_"))
-        self.assertEqual(poll2["user"]["username"], "vrplayer")
-
-        # 6. Second poll cannot steal token again (one-time pickup!)
-        st_poll3, poll3 = self._req(f"/api/v1/auth/pair/poll?secret={secret}", token=None)
-        self.assertEqual(st_poll3, 200)
-        self.assertEqual(poll3["status"], "consumed")
-        self.assertNotIn("token", poll3)
-
-        # 7. Headset pushes data using issued token -> visible on Web dashboard!
+        # 4. Headset pushes data using issued token -> visible on Web dashboard!
         st_push, _ = self._req(
             "/api/v1/sync/push",
             method="POST",

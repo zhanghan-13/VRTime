@@ -21,7 +21,16 @@ class SettingsStore(context: Context) {
         val platformApi = prefs.getString(KEY_PLATFORM, detected.apiValue)
         val defaultName = StreamingCatalog.defaultDeviceName()
         val defaultDemo = detected == DevicePlatform.ANDROID
-        val defaultToken = if (defaultDemo || BuildConfig.DEBUG) "vrtime-demo-key" else ""
+        val savedDemo = prefs.getBoolean(KEY_DEMO_MODE, defaultDemo)
+        val defaultToken = if (savedDemo) "vrtime-demo-key" else ""
+        val savedUserId = prefs.getString(KEY_ACCOUNT_USER_ID, "") ?: ""
+        val rawToken = prefs.getString(KEY_SYNC_TOKEN, defaultToken) ?: defaultToken
+        // Never allow real headsets outside demo mode to accidentally sync against the demo token
+        val effectiveToken = if (!savedDemo && savedUserId.isBlank() && rawToken == "vrtime-demo-key") {
+            ""
+        } else {
+            rawToken
+        }
 
         val rawSavedName = prefs.getString(KEY_DEVICE_NAME, defaultName) ?: defaultName
         val normalizedDeviceName = if (
@@ -37,14 +46,14 @@ class SettingsStore(context: Context) {
             serverUrl = BuildConfig.CLOUD_API_BASE_URL,
             discoveredLanUrl = prefs.getString(KEY_DISCOVERED_LAN_URL, "") ?: "",
             autoSyncEnabled = prefs.getBoolean(KEY_AUTO_SYNC_ENABLED, true),
-            syncToken = prefs.getString(KEY_SYNC_TOKEN, defaultToken) ?: defaultToken,
-            accountUserId = prefs.getString(KEY_ACCOUNT_USER_ID, "") ?: "",
+            syncToken = effectiveToken,
+            accountUserId = savedUserId,
             accountUsername = prefs.getString(KEY_ACCOUNT_USERNAME, "") ?: "",
             accountDisplayName = prefs.getString(KEY_ACCOUNT_DISPLAY_NAME, "") ?: "",
             deviceId = deviceId,
             deviceName = normalizedDeviceName,
             platform = DevicePlatform.fromApi(platformApi),
-            demoMode = prefs.getBoolean(KEY_DEMO_MODE, defaultDemo),
+            demoMode = savedDemo,
             lastSyncAtMs = prefs.getLong(KEY_LAST_SYNC_AT, 0L),
             lastPullCursorMs = prefs.getLong(KEY_PULL_CURSOR, 0L),
             customStreamingPackages = prefs.getStringSet(KEY_CUSTOM_STREAMING, emptySet())?.toSet() ?: emptySet(),

@@ -229,7 +229,6 @@
       <div class="account-right">
         <button class="btn" id="btn-pcvr-watch" style="display:none;"></button>
         <button class="btn btn-pair" id="btn-scan-pcvr" style="display:none;">扫描本机 SteamVR 游戏</button>
-        <button class="btn btn-pair" id="btn-open-pair" style="display:none;">绑定头显（6 位配对码）</button>
         <button class="btn btn-primary" id="btn-open-auth">登录 / 注册账号</button>
         <button class="btn" id="btn-seed">注入示例数据</button>
         <button class="btn" id="btn-logout" style="display:none;">退出登录</button>
@@ -355,29 +354,6 @@
     </div>
   </div>
 
-  <!-- 6-Digit Headset Pairing Modal -->
-  <div class="modal-backdrop" id="pair-modal">
-    <div class="modal">
-      <div class="modal-head">
-        <h3>绑定 VR 头显（6 位配对码）</h3>
-        <button class="close-btn" onclick="closeModal('pair-modal')">&times;</button>
-      </div>
-      <p class="muted" style="margin-top:0;">
-        在 Meta Quest 或 PICO 中打开 <strong>VRTime → 数据与同步 → 获取 6 位配对码</strong>，在下方输入头显显示的 6 位数字即可免打字完成绑定。
-      </p>
-      <div class="field">
-        <label>头显 6 位配对码</label>
-        <input id="pair-code-input" class="code-input" type="text" maxlength="7" placeholder="482-915" />
-      </div>
-      <div class="err-text" id="pair-err"></div>
-      <div class="ok-text" id="pair-ok"></div>
-      <div style="display:flex;justify-content:flex-end;gap:8px;">
-        <button class="btn" onclick="closeModal('pair-modal')">取消</button>
-        <button class="btn btn-primary" id="btn-pair-confirm" onclick="confirmPairCode()">确认绑定头显</button>
-      </div>
-    </div>
-  </div>
-
   <!-- Cross-Platform Game Detail & Merge Modal -->
   <div class="modal-backdrop" id="game-modal">
     <div class="modal" style="max-width:520px;">
@@ -454,7 +430,6 @@
     function updateAccountUI() {
       const dot = document.getElementById("avatar-dot");
       const label = document.getElementById("account-label");
-      const btnPair = document.getElementById("btn-open-pair");
       const btnAuth = document.getElementById("btn-open-auth");
       const btnLogout = document.getElementById("btn-logout");
 
@@ -462,14 +437,12 @@
         const name = currentUser.displayName || currentUser.username;
         dot.textContent = name.slice(0, 1).toUpperCase();
         label.textContent = `${name} (@${currentUser.username})`;
-        btnPair.style.display = "inline-block";
         btnLogout.style.display = "inline-block";
         btnAuth.textContent = "切换账号";
         btnAuth.className = "btn";
       } else {
         dot.textContent = "演";
         label.textContent = "本地演示空间（未登录正式账号）";
-        btnPair.style.display = "none";
         btnLogout.style.display = "none";
         btnAuth.textContent = "登录 / 注册账号";
         btnAuth.className = "btn btn-primary";
@@ -544,26 +517,6 @@
       closeModal("auth-modal");
       await checkSession();
       await loadOverview();
-    }
-
-    async function confirmPairCode() {
-      const errEl = document.getElementById("pair-err");
-      const okEl = document.getElementById("pair-ok");
-      errEl.textContent = "";
-      okEl.textContent = "";
-      const raw = document.getElementById("pair-code-input").value.trim();
-      try {
-        const res = await api("/api/v1/auth/pair/confirm", {
-          method: "POST",
-          body: JSON.stringify({ code: raw })
-        });
-        okEl.textContent = `已成功绑定头显：${res.device.deviceName}（${res.device.platform.toUpperCase()}）！头显将在数秒内自动完成登录与首次同步。`;
-        document.getElementById("pair-code-input").value = "";
-        setStatus(`头显 ${res.device.deviceName} 绑定成功`);
-        setTimeout(() => loadOverview(), 1200);
-      } catch (e) {
-        errEl.textContent = e.message;
-      }
     }
 
     async function downloadExport(fmt) {
@@ -853,19 +806,6 @@
       };
     });
     document.getElementById("btn-open-auth").onclick = () => { switchAuthTab("login"); openModal("auth-modal"); };
-    document.getElementById("btn-open-pair").onclick = () => {
-      document.getElementById("pair-err").textContent = "";
-      document.getElementById("pair-ok").textContent = "";
-      openModal("pair-modal");
-      setTimeout(() => document.getElementById("pair-code-input").focus(), 60);
-    };
-    document.getElementById("pair-code-input").addEventListener("input", (e) => {
-      const digits = e.target.value.replace(/\D/g, "").slice(0, 6);
-      e.target.value = digits.length > 3 ? `${digits.slice(0, 3)}-${digits.slice(3)}` : digits;
-    });
-    document.getElementById("pair-code-input").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") confirmPairCode();
-    });
     document.getElementById("btn-logout").onclick = async () => {
       try { await api("/api/v1/auth/logout", { method: "POST" }); } catch (_) {}
       token = "vrtime-demo-key";

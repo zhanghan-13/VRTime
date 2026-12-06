@@ -62,13 +62,6 @@ data class AccountProfile(
     val isLegacy: Boolean = false
 )
 
-data class PairingTicket(
-    val code: String,
-    val formattedCode: String,
-    val pollSecret: String,
-    val expiresAtMs: Long
-)
-
 data class PlaySession(
     val sessionId: String,
     val deviceId: String,
