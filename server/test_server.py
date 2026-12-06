@@ -7,7 +7,13 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from vrtime_server import VRTimeHTTPServer, VRTimeStore
+from vrtime_server import (
+    DISCOVERY_MAGIC,
+    LanDiscoveryResponder,
+    PCVRAutoWatcher,
+    VRTimeHTTPServer,
+    VRTimeStore,
+)
 
 
 class VRTimeServerTest(unittest.TestCase):
@@ -467,6 +473,52 @@ class VRTimeServerTest(unittest.TestCase):
         self.assertEqual(day["totalMs"], 7_200_000)
         self.assertEqual(len(day["sessions"]), 1)
         self.assertEqual(day["sessions"][0]["appName"], "Arizona Sunshine 2")
+
+    def test_lan_discovery_udp_beacon_and_watcher_api(self) -> None:
+        import socket
+
+        # 1. Verify UDP LAN beacon responds with HTTP port on an ephemeral UDP port
+        probe_port = 18788
+        responder = LanDiscoveryResponder(http_port=8787, discovery_port=probe_port)
+        self.assertTrue(responder.start())
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(2.0)
+            try:
+                sock.sendto(DISCOVERY_MAGIC, ("127.0.0.1", probe_port))
+                data, _ = sock.recvfrom(512)
+                info = json.loads(data.decode("utf-8"))
+                self.assertEqual(info["app"], "VRTime")
+                self.assertEqual(info["port"], 8787)
+            finally:
+                sock.close()
+        finally:
+            responder.stop()
+
+        # 2. Verify PCVRAutoWatcher binds single formal user and toggles cleanly via HTTP API
+        watcher = PCVRAutoWatcher(store=self.store, interval_sec=60, enabled=True)
+        self.server.pcvr_watcher = watcher
+        try:
+            _, reg = self._req(
+                "/api/v1/auth/register",
+                method="POST",
+                token=None,
+                body={"username": "autosync_user", "password": "secret123"},
+            )
+            tok = reg["token"]
+            st_get, ws = self._req("/api/v1/pcvr/watcher", token=tok)
+            self.assertEqual(st_get, 200)
+            self.assertTrue(ws["enabled"])
+            self.assertEqual(ws["boundUser"]["username"], "autosync_user")
+
+            st_off, ws_off = self._req(
+                "/api/v1/pcvr/watcher", method="POST", token=tok, body={"enabled": False}
+            )
+            self.assertEqual(st_off, 200)
+            self.assertFalse(ws_off["enabled"])
+        finally:
+            watcher.stop()
+            self.server.pcvr_watcher = None
 
 
 if __name__ == "__main__":

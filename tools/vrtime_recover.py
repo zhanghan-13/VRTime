@@ -394,7 +394,8 @@ def recover_steam_local(
 # ---------------------------------------------------------------------------
 
 GAMEPROC_TS_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\s+(.*)$")
-GAMEPROC_ADD_RE = re.compile(r"AppID (\d+) adding PID \d+ as a tracked process")
+GAMEPROC_ADD_RE = re.compile(r"AppID (\d+) adding PID (\d+) as a tracked process")
+GAMEPROC_UNTRACK_RE = re.compile(r"AppID (\d+) no longer tracking PID (\d+)")
 GAMEPROC_VR_RE = re.compile(r"AppID (\d+) start in VR mode with '([^']*)' '([^']*)'")
 GAMEPROC_REM_RE = re.compile(r"Remove (\d+) from running list")
 
@@ -402,12 +403,49 @@ VRMON_TS_RE = re.compile(
     r"^[A-Z][a-z]{2} ([A-Z][a-z]{2} \d{2} \d{4} \d{2}:\d{2}:\d{2})(?:\.\d+)?\s+\[.*?\]\s+-\s+(.*)$"
 )
 
+MAX_LIVE_PCVR_MS = 12 * 3_600_000
 
-def parse_vrmonitor_standby_intervals(logs_dir: Path, tz: dt.timezone = DEFAULT_TZ) -> list[tuple[int, int]]:
+
+def _is_pid_running(pid: int) -> bool:
+    """Zero-dependency OS process liveness check (Windows ctypes / POSIX os.kill)."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            SYNCHRONIZE = 0x00100000
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def parse_vrmonitor_standby_intervals(
+    logs_dir: Path,
+    tz: dt.timezone = DEFAULT_TZ,
+    close_open_at_ms: int | None = None,
+) -> list[tuple[int, int]]:
     """
     Parse SteamVR `vrmonitor.previous.txt` & `vrmonitor.txt` to extract headset standby
     intervals `[standby_start_ms, standby_end_ms]` so headset-off AFK time is deducted
-    accurately from PCVR game sessions.
+    accurately from PCVR game sessions (including ongoing standby if `close_open_at_ms` is set).
     """
     intervals: list[tuple[int, int]] = []
     standby_start: int | None = None
@@ -440,6 +478,8 @@ def parse_vrmonitor_standby_intervals(logs_dir: Path, tz: dt.timezone = DEFAULT_
                 if standby_start is not None and ts_ms > standby_start:
                     intervals.append((standby_start, ts_ms))
                 standby_start = None
+    if standby_start is not None and close_open_at_ms is not None and close_open_at_ms > standby_start:
+        intervals.append((standby_start, close_open_at_ms))
     intervals.sort()
     merged: list[tuple[int, int]] = []
     for s, e in intervals:
@@ -526,15 +566,23 @@ def recover_steam_gameprocess_logs(
     extra_appids: set[str] | None = None,
     tz: dt.timezone = DEFAULT_TZ,
     min_duration_ms: int = 30_000,
+    include_live: bool = True,
+    live_now_ms: int | None = None,
+    pid_checker: Any = None,
+    live_games_out: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Recover exact per-day, per-game PCVR streaming sessions from Steam's
     `logs/gameprocess_log.txt` (often retaining 4~6+ months of exact launches!),
     cross-checked against SteamVR `steamapps.vrmanifest` / `vrappconfig` to prevent
     2D games from leaking in, with automatic headset standby deduction from `vrmonitor.txt`.
+    When `include_live=True`, also captures any currently-running VR game in real time so
+    auto-sync works *while* streaming.
     """
     names_map, confirmed_vr = discover_steam_vr_catalog(steam_roots)
     allowed_vr = confirmed_vr | (set(KNOWN_STEAMVR_APPS.keys()) - {"250820"}) | (extra_appids or set())
+    now_ts_ms = live_now_ms if live_now_ms is not None else int(time.time() * 1000)
+    is_alive = pid_checker if pid_checker is not None else _is_pid_running
 
     sessions: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -543,7 +591,9 @@ def recover_steam_gameprocess_logs(
         logs_dir = root / "logs"
         if not logs_dir.exists():
             continue
-        standby_intervals = parse_vrmonitor_standby_intervals(logs_dir, tz=tz)
+        standby_intervals = parse_vrmonitor_standby_intervals(
+            logs_dir, tz=tz, close_open_at_ms=now_ts_ms if include_live else None
+        )
 
         raw_lines: list[str] = []
         for fname in ("gameprocess_log.previous.txt", "gameprocess_log.txt"):
@@ -572,9 +622,19 @@ def recover_steam_gameprocess_logs(
 
             m_add = GAMEPROC_ADD_RE.search(body)
             if m_add:
-                aid = m_add.group(1)
-                if aid != "250820" and aid not in active:
-                    active[aid] = {"start_ms": ts_ms, "is_vr": False, "vendor": "", "model": ""}
+                aid, pid = m_add.group(1), int(m_add.group(2))
+                if aid != "250820":
+                    if aid not in active:
+                        active[aid] = {"start_ms": ts_ms, "is_vr": False, "vendor": "", "model": "", "pids": {pid}}
+                    else:
+                        active[aid]["pids"].add(pid)
+                continue
+
+            m_untrack = GAMEPROC_UNTRACK_RE.search(body)
+            if m_untrack:
+                aid, pid = m_untrack.group(1), int(m_untrack.group(2))
+                if aid in active:
+                    active[aid]["pids"].discard(pid)
                 continue
 
             m_vr = GAMEPROC_VR_RE.search(body)
@@ -582,7 +642,7 @@ def recover_steam_gameprocess_logs(
                 aid, vend, mod = m_vr.group(1), m_vr.group(2), m_vr.group(3)
                 if aid != "250820":
                     if aid not in active:
-                        active[aid] = {"start_ms": ts_ms, "is_vr": True, "vendor": vend, "model": mod}
+                        active[aid] = {"start_ms": ts_ms, "is_vr": True, "vendor": vend, "model": mod, "pids": set()}
                     else:
                         active[aid]["is_vr"] = True
                         if vend:
@@ -599,6 +659,20 @@ def recover_steam_gameprocess_logs(
                     continue
                 if info["is_vr"] and aid in allowed_vr and ts_ms > info["start_ms"]:
                     completed.append((aid, info["start_ms"], ts_ms, info["vendor"], info["model"]))
+
+        # Capture genuinely live, still-running PCVR games while streaming!
+        if include_live and active:
+            for aid, info in active.items():
+                if not info["is_vr"] or aid not in allowed_vr:
+                    continue
+                elapsed = now_ts_ms - info["start_ms"]
+                if not (min_duration_ms <= elapsed <= MAX_LIVE_PCVR_MS):
+                    continue
+                pids = info.get("pids") or set()
+                if pids and any(is_alive(p) for p in pids):
+                    completed.append((aid, info["start_ms"], now_ts_ms, info["vendor"], info["model"]))
+                    if live_games_out is not None:
+                        live_games_out.append(names_map.get(aid, KNOWN_STEAMVR_APPS.get(aid, f"Steam App {aid}")))
 
         # Coalesce rapid restarts / crash-relaunch of the same VR game within 5 minutes
         completed.sort(key=lambda x: x[1])
@@ -651,10 +725,11 @@ def recover_all_local_pcvr(
     explicit_steam_path: str | None = None,
     extra_appids: set[str] | None = None,
     include_all_steam: bool = False,
+    include_live: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """
     One-shot local PCVR recovery:
-    1. Exact per-day PCVR game sessions from Steam `gameprocess_log.txt` (+ `vrmonitor.txt` standby deduction)
+    1. Exact per-day PCVR game sessions from Steam `gameprocess_log.txt` (+ `vrmonitor.txt` standby deduction + live ongoing VR games)
     2. VRChat local `output_log_*.txt` sessions (for older days before Steam log rotation)
     3. Steam `localconfig.vdf` lifetime baselines (with exact recovered hours subtracted to prevent double counting)
     """
@@ -662,7 +737,13 @@ def recover_all_local_pcvr(
     app_names, confirmed_vr = discover_steam_vr_catalog(roots)
     all_extra = (extra_appids or set()) | confirmed_vr
 
-    steam_sessions = recover_steam_gameprocess_logs(roots, extra_appids=all_extra)
+    live_games: list[str] = []
+    steam_sessions = recover_steam_gameprocess_logs(
+        roots,
+        extra_appids=all_extra,
+        include_live=include_live,
+        live_games_out=live_games,
+    )
     vrchat_sessions = recover_vrchat_logs(None)
 
     # Deduplicate VRChat output_log sessions that already overlap with Steam gameprocess_log VRChat sessions
@@ -694,6 +775,7 @@ def recover_all_local_pcvr(
         "steamSessionCount": len(steam_sessions),
         "vrchatExtraSessionCount": len(extra_vrc),
         "baselineCount": len(baselines),
+        "liveGames": sorted(set(live_games)),
     }
     return all_sessions, baselines, meta
 

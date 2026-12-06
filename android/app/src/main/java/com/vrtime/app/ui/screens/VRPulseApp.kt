@@ -66,7 +66,7 @@ fun VRPulseApp(viewModel: VRPulseViewModel) {
                 LeftNavRail(
                     state = state,
                     onSelectTab = viewModel::selectTab,
-                    onQuickSync = viewModel::syncNow
+                    onQuickSync = { viewModel.syncNow(silent = false) }
                 )
                 MainWorkspace(
                     state = state,
@@ -226,7 +226,8 @@ private fun LeftNavRail(
                     )
                     Text(
                         text = if (state.config.isAccountLoggedIn) {
-                            "账号：@${state.config.accountUsername}"
+                            val autoTag = if (state.config.autoSyncEnabled) " · 自动同步" else ""
+                            "@${state.config.accountUsername}$autoTag"
                         } else {
                             "未绑定正式账号"
                         },
@@ -436,7 +437,8 @@ private fun MainWorkspace(
                 onRegister = viewModel::registerAccount,
                 onLogout = viewModel::logoutAccount,
                 onSaveDeviceProfile = viewModel::updateDeviceProfile,
-                onSyncNow = viewModel::syncNow,
+                onToggleAutoSync = viewModel::toggleAutoSync,
+                onSyncNow = { viewModel.syncNow(silent = false) },
                 onExportDownloads = viewModel::exportToDownloads,
                 onExportCustomUri = viewModel::exportToCustomUri,
                 onImportBackupUri = viewModel::importBackupUri,

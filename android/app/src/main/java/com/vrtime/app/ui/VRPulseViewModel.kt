@@ -26,6 +26,7 @@ import com.vrtime.app.model.OverviewSummary
 import com.vrtime.app.model.PairingTicket
 import com.vrtime.app.model.PlaySession
 import com.vrtime.app.model.SyncConfig
+import com.vrtime.app.sync.AutoSyncScheduler
 import com.vrtime.app.sync.CloudSyncClient
 import com.vrtime.app.tracking.SessionAggregator
 import com.vrtime.app.tracking.UsageStatsCollector
@@ -89,8 +90,10 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     private val syncClient = CloudSyncClient()
 
     private var pairingPollJob: Job? = null
+    private var liveAutoSyncJob: Job? = null
     private var lastObservedDate: String = LocalDate.now().toString()
     private var lastCollectAtMs: Long = 0L
+    private var lastAutoSyncAtMs: Long = 0L
 
     private val _uiState = MutableStateFlow(
         VRPulseUiState(
@@ -107,6 +110,8 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
 
     init {
         observeData()
+        updateBackgroundSyncSchedule(configFlow.value)
+        startForegroundAutoSyncLoop()
         viewModelScope.launch {
             if (configFlow.value.demoMode) {
                 ensureDemoSeeded()
@@ -119,7 +124,62 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                 } else {
                     collectUsageNow(silent = true)
                 }
+                maybeAutoSyncInBackground(force = true)
+            } else {
+                maybeAutoSyncInBackground(force = true)
             }
+        }
+    }
+
+    private fun updateBackgroundSyncSchedule(cfg: SyncConfig) {
+        AutoSyncScheduler.updateSchedule(
+            context = appContext,
+            enabled = cfg.autoSyncEnabled && cfg.isAccountLoggedIn && !cfg.demoMode
+        )
+    }
+
+    private fun startForegroundAutoSyncLoop() {
+        liveAutoSyncJob?.cancel()
+        liveAutoSyncJob = viewModelScope.launch {
+            while (isActive) {
+                delay(60_000L)
+                val cfg = configFlow.value
+                if (!cfg.demoMode && cfg.autoSyncEnabled && cfg.isAccountLoggedIn) {
+                    maybeAutoSyncInBackground(force = false)
+                }
+            }
+        }
+    }
+
+    private fun rememberDiscoveredLanUrl(lanUrl: String) {
+        val clean = lanUrl.trim().trimEnd('/')
+        if (clean.isBlank() || clean == configFlow.value.discoveredLanUrl) return
+        val next = configFlow.value.copy(discoveredLanUrl = clean)
+        settingsStore.save(next)
+        configFlow.value = next
+    }
+
+    private fun maybeAutoSyncInBackground(force: Boolean = false) {
+        val cfg = configFlow.value
+        if (!cfg.autoSyncEnabled || !cfg.isAccountLoggedIn || cfg.demoMode) return
+        if (_uiState.value.isSyncing) return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastAutoSyncAtMs < 45_000L) return
+        lastAutoSyncAtMs = now
+        syncNow(silent = true)
+    }
+
+    fun toggleAutoSync(enabled: Boolean) {
+        val updated = configFlow.value.copy(autoSyncEnabled = enabled)
+        settingsStore.save(updated)
+        configFlow.value = updated
+        updateBackgroundSyncSchedule(updated)
+        showBanner(
+            if (enabled) "已开启无感自动同步（切回头显、串流中和后台每 15 分钟自动收发）"
+            else "已暂停自动同步（仍可随时手动点击同步）"
+        )
+        if (enabled) {
+            maybeAutoSyncInBackground(force = true)
         }
     }
 
@@ -234,10 +294,13 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                     } else {
                         collectUsageNow(silent = true)
                     }
+                    maybeAutoSyncInBackground(force = false)
                 }
             } else {
                 collectUsageNow(silent = true)
             }
+        } else {
+            maybeAutoSyncInBackground(force = false)
         }
     }
 
@@ -251,6 +314,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         if (granted && !configFlow.value.demoMode && !_uiState.value.isCollecting && now - lastCollectAtMs >= 5_000L) {
             collectUsageNow(silent = true)
         }
+        maybeAutoSyncInBackground(force = false)
     }
 
     fun selectTab(tab: NavTab) {
@@ -264,6 +328,9 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
             now - lastCollectAtMs >= 15_000L
         ) {
             collectUsageNow(silent = true)
+        }
+        if (tab == NavTab.OVERVIEW || tab == NavTab.APPS) {
+            maybeAutoSyncInBackground(force = false)
         }
     }
 
@@ -343,7 +410,9 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                 serverUrl = cfg.serverUrl,
                 deviceId = cfg.deviceId,
                 deviceName = cfg.deviceName,
-                platform = cfg.platform
+                platform = cfg.platform,
+                cachedLanUrl = cfg.discoveredLanUrl,
+                onLanServerDiscovered = ::rememberDiscoveredLanUrl
             )
             _uiState.update { it.copy(isStartingPair = false) }
             result.onSuccess { ticket ->
@@ -373,7 +442,13 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                     showBanner("配对码已过期，请重新获取", isError = true)
                     break
                 }
-                val poll = syncClient.pollPairing(serverUrl, ticket.pollSecret).getOrNull() ?: continue
+                val cfg = configFlow.value
+                val poll = syncClient.pollPairing(
+                    serverUrl = cfg.serverUrl,
+                    pollSecret = ticket.pollSecret,
+                    cachedLanUrl = cfg.discoveredLanUrl,
+                    onLanServerDiscovered = ::rememberDiscoveredLanUrl
+                ).getOrNull() ?: continue
                 when (poll.status) {
                     "approved" -> {
                         val token = poll.token
@@ -401,7 +476,15 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             _uiState.update { it.copy(isAuthenticating = true) }
             val cfg = configFlow.value
-            val result = syncClient.login(cfg.serverUrl, account, password, cfg.deviceId, cfg.deviceName)
+            val result = syncClient.login(
+                serverUrl = cfg.serverUrl,
+                account = account,
+                password = password,
+                deviceId = cfg.deviceId,
+                deviceName = cfg.deviceName,
+                cachedLanUrl = cfg.discoveredLanUrl,
+                onLanServerDiscovered = ::rememberDiscoveredLanUrl
+            )
             _uiState.update { it.copy(isAuthenticating = false) }
             result.onSuccess { auth ->
                 completeAccountBinding(auth.token, auth.user)
@@ -426,7 +509,9 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                 email = email,
                 displayName = displayName,
                 deviceId = cfg.deviceId,
-                deviceName = cfg.deviceName
+                deviceName = cfg.deviceName,
+                cachedLanUrl = cfg.discoveredLanUrl,
+                onLanServerDiscovered = ::rememberDiscoveredLanUrl
             )
             _uiState.update { it.copy(isAuthenticating = false) }
             result.onSuccess { auth ->
@@ -453,9 +538,10 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         )
         settingsStore.save(nextCfg)
         configFlow.value = nextCfg
+        updateBackgroundSyncSchedule(nextCfg)
         _uiState.update { it.copy(pairingTicket = null) }
-        showBanner("已绑定账号：${nextCfg.accountDisplayName} (@${nextCfg.accountUsername})，正在自动同步...")
-        syncNow()
+        showBanner("已绑定账号：${nextCfg.accountDisplayName} (@${nextCfg.accountUsername})，已开启无感自动同步")
+        syncNow(silent = false)
     }
 
     fun logoutAccount() {
@@ -463,9 +549,10 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         pairingPollJob = null
         val oldToken = configFlow.value.syncToken
         val serverUrl = configFlow.value.serverUrl
+        val cachedLan = configFlow.value.discoveredLanUrl
         viewModelScope.launch {
             if (oldToken.startsWith("vrt_")) {
-                syncClient.logout(serverUrl, oldToken)
+                syncClient.logout(serverUrl, oldToken, cachedLan)
             }
             val fallbackToken = if (configFlow.value.demoMode || BuildConfig.DEBUG) "vrtime-demo-key" else ""
             val cleared = configFlow.value.copy(
@@ -477,6 +564,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
             )
             settingsStore.save(cleared)
             configFlow.value = cleared
+            updateBackgroundSyncSchedule(cleared)
             _uiState.update { it.copy(pairingTicket = null) }
             showBanner("已退出当前账号")
         }
@@ -725,13 +813,17 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun syncNow() {
+    fun syncNow(silent: Boolean = false) {
         val currentCfg = configFlow.value
         if (currentCfg.syncToken.isBlank()) {
-            selectTab(NavTab.SYNC)
-            showBanner("请先绑定账号（推荐使用 6 位配对码免打字绑定）后再同步", isError = true)
+            if (!silent) {
+                selectTab(NavTab.SYNC)
+                showBanner("请先绑定账号（推荐使用 6 位配对码免打字绑定）后再同步", isError = true)
+            }
             return
         }
+        if (_uiState.value.isSyncing) return
+        lastAutoSyncAtMs = System.currentTimeMillis()
         viewModelScope.launch {
             _uiState.update { it.copy(isSyncing = true) }
             if (collector.hasUsageStatsPermission()) {
@@ -758,7 +850,15 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                 baselineDao.getUnsyncedBaselines().map { it.toDomain() }
             }
 
-            val result = syncClient.syncBidirectional(cfg, unsyncedSessions, unsyncedBaselines)
+            var discoveredLan = cfg.discoveredLanUrl
+            val result = syncClient.syncBidirectional(
+                config = cfg,
+                unsyncedSessions = unsyncedSessions,
+                unsyncedBaselines = unsyncedBaselines,
+                onLanServerDiscovered = { lanUrl ->
+                    discoveredLan = lanUrl
+                }
+            )
             result.onSuccess { bundle ->
                 withContext(Dispatchers.IO) {
                     val pushedSessionIds = unsyncedSessions
@@ -791,6 +891,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                     mergedAliases[a.packageName.lowercase()] = a
                 }
                 val nextCfg = cfg.copy(
+                    discoveredLanUrl = discoveredLan,
                     lastSyncAtMs = System.currentTimeMillis(),
                     lastPullCursorMs = bundle.result.serverTimeMs,
                     customGameAliases = mergedAliases
@@ -798,11 +899,15 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                 settingsStore.save(nextCfg)
                 configFlow.value = nextCfg
                 val r = bundle.result
-                showBanner(
-                    "云端同步完成：会话 上传${r.pushed}/拉取${r.pulled}，历史存量 上传${r.pushedBaselines}/拉取${r.pulledBaselines}"
-                )
+                if (!silent) {
+                    showBanner(
+                        "云端同步完成：会话 上传${r.pushed}/拉取${r.pulled}，历史存量 上传${r.pushedBaselines}/拉取${r.pulledBaselines}"
+                    )
+                }
             }.onFailure { err ->
-                showBanner("同步失败：${err.message ?: "请检查网络或重新绑定账号"}", isError = true)
+                if (!silent) {
+                    showBanner("同步失败：${err.message ?: "请检查网络或重新绑定账号"}", isError = true)
+                }
             }
             _uiState.update { it.copy(isSyncing = false) }
         }
@@ -819,5 +924,6 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     override fun onCleared() {
         super.onCleared()
         pairingPollJob?.cancel()
+        liveAutoSyncJob?.cancel()
     }
 }

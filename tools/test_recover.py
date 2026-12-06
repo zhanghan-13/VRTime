@@ -169,6 +169,48 @@ class VRTimeRecoveryTests(unittest.TestCase):
             self.assertEqual(len(baselines), 1)
             self.assertEqual(baselines[0]["durationMs"], 70 * 60_000)
 
+    def test_live_ongoing_pcvr_game_syncs_mid_stream(self) -> None:
+        import datetime as dt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "logs").mkdir()
+            (root / "config" / "vrappconfig").mkdir(parents=True)
+            (root / "config" / "vrappconfig" / "steam.app.1540210.vrappconfig").write_text("{}", encoding="utf-8")
+            # Ongoing game started at 20:00:00, still running (PID 7777 alive) at 20:25:00 with a 5m standby
+            (root / "logs" / "gameprocess_log.txt").write_text(
+                "[2026-12-06 20:00:00] AppID 1540210 adding PID 7777 as a tracked process\n"
+                "[2026-12-06 20:00:02] AppID 1540210 start in VR mode with 'Pico' 'PICO 4S' 1\n",
+                encoding="utf-8",
+            )
+            (root / "logs" / "vrmonitor.txt").write_text(
+                "Sun Dec 06 2026 20:10:00.000 [Info] - [System] Unknown Transition from 'SteamVRSystemState_Ready' to 'SteamVRSystemState_Standby'.\n"
+                "Sun Dec 06 2026 20:15:00.000 [Info] - [System] Unknown Transition from 'SteamVRSystemState_Standby' to 'SteamVRSystemState_Ready'.\n",
+                encoding="utf-8",
+            )
+            tz = dt.timezone(dt.timedelta(hours=8))
+            mid_ms = int(dt.datetime(2026, 12, 6, 20, 25, 0, tzinfo=tz).timestamp() * 1000)
+            live_names: list[str] = []
+            sessions = recover_steam_gameprocess_logs(
+                [root],
+                include_live=True,
+                live_now_ms=mid_ms,
+                pid_checker=lambda pid: pid == 7777,
+                live_games_out=live_names,
+            )
+            self.assertEqual(len(sessions), 1)
+            self.assertEqual(sessions[0]["durationMs"], 20 * 60_000)  # 25m elapsed - 5m standby = 20m live!
+            self.assertEqual(live_names, ["Arizona Sunshine 2"])
+
+            # Dead/crashed PID must NOT emit a ghost live session
+            sessions_dead = recover_steam_gameprocess_logs(
+                [root],
+                include_live=True,
+                live_now_ms=mid_ms,
+                pid_checker=lambda pid: False,
+            )
+            self.assertEqual(len(sessions_dead), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

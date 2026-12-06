@@ -16,6 +16,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -55,10 +56,11 @@ class CloudSyncClient {
         email: String,
         displayName: String,
         deviceId: String,
-        deviceName: String
+        deviceName: String,
+        cachedLanUrl: String = "",
+        onLanServerDiscovered: ((String) -> Unit)? = null
     ): Result<AuthSession> = withContext(Dispatchers.IO) {
         runCatching {
-            val base = cleanBaseUrl(serverUrl)
             val body = JSONObject().apply {
                 put("username", username.trim())
                 put("password", password)
@@ -67,9 +69,11 @@ class CloudSyncClient {
                 put("clientType", "headset")
                 put("deviceId", deviceId)
                 put("deviceName", deviceName)
+            }.toString()
+            executeWithLanFallback(serverUrl, cachedLanUrl, onLanServerDiscovered) { base ->
+                val resp = requestJson("$base/api/v1/auth/register", "POST", "", body)
+                parseAuthSession(resp)
             }
-            val resp = requestJson("$base/api/v1/auth/register", "POST", "", body.toString())
-            parseAuthSession(resp)
         }
     }
 
@@ -78,27 +82,35 @@ class CloudSyncClient {
         account: String,
         password: String,
         deviceId: String,
-        deviceName: String
+        deviceName: String,
+        cachedLanUrl: String = "",
+        onLanServerDiscovered: ((String) -> Unit)? = null
     ): Result<AuthSession> = withContext(Dispatchers.IO) {
         runCatching {
-            val base = cleanBaseUrl(serverUrl)
             val body = JSONObject().apply {
                 put("account", account.trim())
                 put("password", password)
                 put("clientType", "headset")
                 put("deviceId", deviceId)
                 put("deviceName", deviceName)
+            }.toString()
+            executeWithLanFallback(serverUrl, cachedLanUrl, onLanServerDiscovered) { base ->
+                val resp = requestJson("$base/api/v1/auth/login", "POST", "", body)
+                parseAuthSession(resp)
             }
-            val resp = requestJson("$base/api/v1/auth/login", "POST", "", body.toString())
-            parseAuthSession(resp)
         }
     }
 
-    suspend fun logout(serverUrl: String, token: String): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun logout(
+        serverUrl: String,
+        token: String,
+        cachedLanUrl: String = ""
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             if (token.isNotBlank()) {
-                val base = cleanBaseUrl(serverUrl)
-                requestJson("$base/api/v1/auth/logout", "POST", token, "{}")
+                executeWithLanFallback(serverUrl, cachedLanUrl, null) { base ->
+                    requestJson("$base/api/v1/auth/logout", "POST", token, "{}")
+                }
             }
             Unit
         }
@@ -108,49 +120,58 @@ class CloudSyncClient {
         serverUrl: String,
         deviceId: String,
         deviceName: String,
-        platform: DevicePlatform
+        platform: DevicePlatform,
+        cachedLanUrl: String = "",
+        onLanServerDiscovered: ((String) -> Unit)? = null
     ): Result<PairingTicket> = withContext(Dispatchers.IO) {
         runCatching {
-            val base = cleanBaseUrl(serverUrl)
             val body = JSONObject().apply {
                 put("deviceId", deviceId)
                 put("deviceName", deviceName)
                 put("platform", platform.apiValue)
+            }.toString()
+            executeWithLanFallback(serverUrl, cachedLanUrl, onLanServerDiscovered) { base ->
+                val resp = requestJson("$base/api/v1/auth/pair/start", "POST", "", body)
+                PairingTicket(
+                    code = resp.getString("code"),
+                    formattedCode = resp.optString("formattedCode", resp.getString("code")),
+                    pollSecret = resp.getString("pollSecret"),
+                    expiresAtMs = resp.optLong("expiresAtMs", System.currentTimeMillis() + 600_000L)
+                )
             }
-            val resp = requestJson("$base/api/v1/auth/pair/start", "POST", "", body.toString())
-            PairingTicket(
-                code = resp.getString("code"),
-                formattedCode = resp.optString("formattedCode", resp.getString("code")),
-                pollSecret = resp.getString("pollSecret"),
-                expiresAtMs = resp.optLong("expiresAtMs", System.currentTimeMillis() + 600_000L)
-            )
         }
     }
 
-    suspend fun pollPairing(serverUrl: String, pollSecret: String): Result<PairingPollResult> =
+    suspend fun pollPairing(
+        serverUrl: String,
+        pollSecret: String,
+        cachedLanUrl: String = "",
+        onLanServerDiscovered: ((String) -> Unit)? = null
+    ): Result<PairingPollResult> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val base = cleanBaseUrl(serverUrl)
                 val enc = URLEncoder.encode(pollSecret, "UTF-8")
-                val resp = requestJson("$base/api/v1/auth/pair/poll?secret=$enc", "GET", "", null)
-                val status = resp.optString("status", "expired")
-                val token = resp.optString("token", "").ifBlank { null }
-                val userObj = resp.optJSONObject("user")
-                PairingPollResult(
-                    status = status,
-                    token = token,
-                    user = userObj?.let(::parseUser)
-                )
+                executeWithLanFallback(serverUrl, cachedLanUrl, onLanServerDiscovered) { base ->
+                    val resp = requestJson("$base/api/v1/auth/pair/poll?secret=$enc", "GET", "", null)
+                    val status = resp.optString("status", "expired")
+                    val token = resp.optString("token", "").ifBlank { null }
+                    val userObj = resp.optJSONObject("user")
+                    PairingPollResult(
+                        status = status,
+                        token = token,
+                        user = userObj?.let(::parseUser)
+                    )
+                }
             }
         }
 
     suspend fun syncBidirectional(
         config: SyncConfig,
         unsyncedSessions: List<PlaySession>,
-        unsyncedBaselines: List<LegacyBaseline>
+        unsyncedBaselines: List<LegacyBaseline>,
+        onLanServerDiscovered: ((String) -> Unit)? = null
     ): Result<SyncPayloadBundle> = withContext(Dispatchers.IO) {
         runCatching {
-            val baseUrl = cleanBaseUrl(config.serverUrl)
             require(config.syncToken.isNotBlank()) { "请先绑定账号后再进行云端同步" }
             val start = System.currentTimeMillis()
 
@@ -206,25 +227,32 @@ class CloudSyncClient {
                         })
                     }
                 })
-            }
-
-            val pushResp = requestJson(
-                url = "$baseUrl/api/v1/sync/push",
-                method = "POST",
-                token = config.syncToken,
-                body = pushPayload.toString()
-            )
-            val accepted = pushResp.optInt("accepted", 0)
-            val acceptedBaselines = pushResp.optInt("acceptedBaselines", 0)
+            }.toString()
 
             val encodedDev = URLEncoder.encode(config.deviceId, "UTF-8")
-            val pullUrl = "$baseUrl/api/v1/sync/pull?since=${config.lastPullCursorMs}&exclude_device=$encodedDev"
-            val pullResp = requestJson(
-                url = pullUrl,
-                method = "GET",
-                token = config.syncToken,
-                body = null
-            )
+
+            val (pushResp, pullResp) = executeWithLanFallback(
+                primaryUrl = config.serverUrl,
+                cachedLanUrl = config.discoveredLanUrl,
+                onLanServerDiscovered = onLanServerDiscovered
+            ) { baseUrl ->
+                val pushR = requestJson(
+                    url = "$baseUrl/api/v1/sync/push",
+                    method = "POST",
+                    token = config.syncToken,
+                    body = pushPayload
+                )
+                val pullUrl = "$baseUrl/api/v1/sync/pull?since=${config.lastPullCursorMs}&exclude_device=$encodedDev"
+                val pullR = requestJson(
+                    url = pullUrl,
+                    method = "GET",
+                    token = config.syncToken,
+                    body = null
+                )
+                pushR to pullR
+            }
+            val accepted = pushResp.optInt("accepted", 0)
+            val acceptedBaselines = pushResp.optInt("acceptedBaselines", 0)
 
             val serverTimeMs = pullResp.optLong("serverTimeMs", System.currentTimeMillis())
 
@@ -298,6 +326,39 @@ class CloudSyncClient {
         }
     }
 
+    private fun <T> executeWithLanFallback(
+        primaryUrl: String,
+        cachedLanUrl: String,
+        onLanServerDiscovered: ((String) -> Unit)?,
+        block: (String) -> T
+    ): T {
+        val candidates = linkedSetOf<String>()
+        val cleanPrimary = cleanBaseUrl(primaryUrl)
+        candidates += cleanPrimary
+        val cleanCached = cachedLanUrl.trim().trimEnd('/')
+        if (cleanCached.startsWith("http://") || cleanCached.startsWith("https://")) {
+            candidates += cleanCached
+        }
+
+        var lastNetworkError: IOException? = null
+        for (base in candidates) {
+            try {
+                return block(base)
+            } catch (io: IOException) {
+                lastNetworkError = io
+            }
+        }
+
+        // All static/cached URLs failed (e.g. USB unplugged while streaming over Wi-Fi).
+        // Auto-discover the PC VRTime server over home Wi-Fi / Hotspot LAN via UDP :8788!
+        val discovered = LanDiscovery.discoverServerUrl()
+        if (!discovered.isNullOrBlank() && discovered !in candidates) {
+            onLanServerDiscovered?.invoke(discovered)
+            return block(discovered)
+        }
+        throw lastNetworkError ?: IOException("无法连接到 VRTime 同步服务，请确认电脑端服务已启动并在同一 Wi-Fi 下")
+    }
+
     private fun cleanBaseUrl(raw: String): String {
         val base = raw.trim().trimEnd('/')
         require(base.startsWith("http://") || base.startsWith("https://")) { "云端同步服务配置异常" }
@@ -319,9 +380,10 @@ class CloudSyncClient {
     )
 
     private fun requestJson(url: String, method: String, token: String, body: String?): JSONObject {
+        val isLocal = url.contains("://127.0.0.1") || url.contains("://10.0.2.2") || url.contains("://192.168.")
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = method
-            connectTimeout = 10_000
+            connectTimeout = if (isLocal) 2_500 else 8_000
             readTimeout = 15_000
             setRequestProperty("Accept", "application/json")
             if (token.isNotBlank()) {

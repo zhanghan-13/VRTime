@@ -25,6 +25,7 @@ import os
 import random
 import re
 import secrets
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -37,7 +38,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.3.0"
+DISCOVERY_MAGIC = b"VRTIME_DISCOVER_V1"
+DEFAULT_DISCOVERY_PORT = 8788
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
 
@@ -331,6 +334,11 @@ class VRTimeStore:
                     display_name TEXT NOT NULL,
                     updated_at_ms INTEGER NOT NULL,
                     PRIMARY KEY (user_id, package_name)
+                );
+
+                CREATE TABLE IF NOT EXISTS server_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
                 );
                 """
             )
@@ -800,6 +808,45 @@ class VRTimeStore:
             (user_id,),
         ).fetchall()
         return {r["package_name"].lower(): (r["canonical_id"], r["display_name"]) for r in rows}
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT value FROM server_settings WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO server_settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+
+    def resolve_auto_pcvr_user(self) -> dict[str, str] | None:
+        """
+        Resolve which local user receives automatic PCVR SteamVR background syncs:
+        1. Explicit `pcvr_auto_user_id` bound when the user logs in / pairs / scans on localhost.
+        2. Fallback: if this personal PC server has exactly ONE registered formal account, auto-bind it!
+        """
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM server_settings WHERE key = 'pcvr_auto_user_id'"
+            ).fetchone()
+            if row and row["value"]:
+                u = conn.execute(
+                    "SELECT user_id, username, display_name FROM users WHERE user_id = ?",
+                    (row["value"],),
+                ).fetchone()
+                if u:
+                    return {"userId": u["user_id"], "username": u["username"], "displayName": u["display_name"]}
+            formal_users = conn.execute(
+                "SELECT user_id, username, display_name FROM users WHERE user_id != ?",
+                (LEGACY_USER_ID,),
+            ).fetchall()
+            if len(formal_users) == 1:
+                u = formal_users[0]
+                return {"userId": u["user_id"], "username": u["username"], "displayName": u["display_name"]}
+        return None
 
     def upsert_aliases(self, user_id: str, items: list[dict[str, Any]]) -> int:
         ts = now_ms()
@@ -1878,6 +1925,237 @@ class EmulatorBridge:
         self.invalidate_cache()
 
 
+class LanDiscoveryResponder:
+    """
+    Lightweight UDP LAN beacon responder (default port 8788).
+    Allows Meta Quest / PICO headsets on the same Wi-Fi / Hotspot LAN to automatically
+    discover this PC server's reachable IPv4 address without typing any IP or plugging USB.
+    """
+
+    def __init__(self, http_port: int, discovery_port: int = DEFAULT_DISCOVERY_PORT) -> None:
+        self.http_port = http_port
+        self.discovery_port = discovery_port
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._sock: socket.socket | None = None
+
+    def start(self) -> bool:
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.settimeout(1.0)
+            sock.bind(("0.0.0.0", self.discovery_port))
+            self._sock = sock
+        except OSError as exc:
+            print(f"[VRTime] LAN discovery UDP:{self.discovery_port} unavailable ({exc})", file=sys.stderr)
+            return False
+
+        self._thread = threading.Thread(target=self._loop, name="vrtime-lan-discovery", daemon=True)
+        self._thread.start()
+        return True
+
+    def _loop(self) -> None:
+        assert self._sock is not None
+        payload = json.dumps(
+            {"app": "VRTime", "version": APP_VERSION, "port": self.http_port},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        while not self._stop.is_set():
+            try:
+                data, addr = self._sock.recvfrom(512)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if data and DISCOVERY_MAGIC in data:
+                try:
+                    self._sock.sendto(payload, addr)
+                except OSError:
+                    pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+
+class PCVRAutoWatcher:
+    """
+    Zero-config background daemon inside vrtime_server.py that watches SteamVR logs
+    (`gameprocess_log.txt` & `vrmonitor.txt`) every 20s and automatically syncs both
+    live ongoing streaming games and completed sessions into the bound local user account.
+    """
+
+    def __init__(self, store: VRTimeStore, interval_sec: int = 20, enabled: bool = True) -> None:
+        self.store = store
+        self.interval_sec = max(5, interval_sec)
+        self._enabled = enabled
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._lock = threading.RLock()
+        self._thread: threading.Thread | None = None
+        self._last_sync_at_ms: int = 0
+        self._last_log_sig: tuple[tuple[str, float, int], ...] = ()
+        self._last_session_sig: dict[tuple[str, str], tuple[int, int]] = {}
+        self._last_baseline_sig: dict[tuple[str, str], int] = {}
+        self._live_games: list[str] = []
+        self._last_error: str = ""
+        self._synced_total_sessions: int = 0
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._loop, name="vrtime-pcvr-watcher", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._wake.set()
+
+    def bind_user(self, user_id: str, enable: bool = True) -> None:
+        if not user_id or user_id == LEGACY_USER_ID:
+            return
+        self.store.set_setting("pcvr_auto_user_id", user_id)
+        if enable:
+            self.store.set_setting("pcvr_auto_enabled", "1")
+            with self._lock:
+                self._enabled = True
+        self.trigger_now()
+
+    def set_enabled(self, enabled: bool, user_id: str | None = None) -> None:
+        if user_id and user_id != LEGACY_USER_ID:
+            self.store.set_setting("pcvr_auto_user_id", user_id)
+        self.store.set_setting("pcvr_auto_enabled", "1" if enabled else "0")
+        with self._lock:
+            self._enabled = enabled
+        if enabled:
+            self.trigger_now()
+
+    def trigger_now(self) -> None:
+        with self._lock:
+            self._last_log_sig = ()
+        self._wake.set()
+
+    def is_enabled(self) -> bool:
+        stored = self.store.get_setting("pcvr_auto_enabled", "")
+        if stored in {"0", "1"}:
+            return stored == "1"
+        with self._lock:
+            return self._enabled
+
+    def status(self) -> dict[str, Any]:
+        target = self.store.resolve_auto_pcvr_user()
+        with self._lock:
+            return {
+                "enabled": self.is_enabled(),
+                "boundUser": target,
+                "liveGames": list(self._live_games),
+                "lastSyncAtMs": self._last_sync_at_ms,
+                "syncedSessionCount": self._synced_total_sessions,
+                "intervalSec": self.interval_sec,
+                "lastError": self._last_error,
+            }
+
+    def _load_recover_module(self):
+        tools_dir = str((BASE_DIR.parent / "tools").resolve())
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import vrtime_recover  # type: ignore
+
+        return vrtime_recover
+
+    def run_tick(self, force: bool = False) -> dict[str, Any]:
+        if not self.is_enabled():
+            return {"skipped": "disabled"}
+        target = self.store.resolve_auto_pcvr_user()
+        if not target:
+            return {"skipped": "no_bound_user"}
+        uid = target["userId"]
+
+        try:
+            vrtime_recover = self._load_recover_module()
+            roots = vrtime_recover.discover_steam_roots()
+            sig_items: list[tuple[str, float, int]] = []
+            for r in roots:
+                for rel in ("logs/gameprocess_log.txt", "logs/vrmonitor.txt"):
+                    fp = r / rel
+                    if fp.exists():
+                        st = fp.stat()
+                        sig_items.append((str(fp), st.st_mtime, st.st_size))
+            sig = tuple(sig_items)
+
+            with self._lock:
+                has_live = len(self._live_games) > 0
+                unchanged = (not force) and (not has_live) and (sig == self._last_log_sig)
+            if unchanged:
+                return {"skipped": "unchanged"}
+
+            pcvr_sessions, pcvr_baselines, meta = vrtime_recover.recover_all_local_pcvr(include_live=True)
+            live_games = list(meta.get("liveGames") or [])
+
+            # Diff-filter so unchanged historical sessions aren't re-written every 20s
+            changed_sessions = []
+            changed_baselines = []
+            with self._lock:
+                for s in pcvr_sessions:
+                    key = (uid, s["sessionId"])
+                    val = (int(s["endTimeMs"]), int(s["durationMs"]))
+                    prev = self._last_session_sig.get(key)
+                    if prev is None or abs(val[1] - prev[1]) >= 10_000 or abs(val[0] - prev[0]) >= 10_000:
+                        changed_sessions.append(s)
+                        self._last_session_sig[key] = val
+                for b in pcvr_baselines:
+                    key = (uid, b["baselineId"])
+                    val_b = int(b["durationMs"])
+                    if self._last_baseline_sig.get(key) != val_b:
+                        changed_baselines.append(b)
+                        self._last_baseline_sig[key] = val_b
+
+            accepted = 0
+            if changed_sessions or changed_baselines:
+                res = self.store.push_sync(
+                    {
+                        "device": {
+                            "deviceId": "pc-steamvr",
+                            "deviceName": "PCVR (SteamVR)",
+                            "platform": "pcvr",
+                            "appVersion": APP_VERSION,
+                        },
+                        "sessions": changed_sessions,
+                        "baselines": changed_baselines,
+                    },
+                    user_id=uid,
+                )
+                accepted = int(res.get("accepted") or 0)
+
+            with self._lock:
+                self._last_log_sig = sig
+                self._live_games = live_games
+                self._last_error = ""
+                if accepted > 0 or self._last_sync_at_ms == 0:
+                    self._last_sync_at_ms = now_ms()
+                    self._synced_total_sessions = len(pcvr_sessions)
+
+            return {"pushedSessions": len(changed_sessions), "pushedBaselines": len(changed_baselines), "liveGames": live_games}
+        except Exception as exc:
+            with self._lock:
+                self._last_error = str(exc)
+            return {"error": str(exc)}
+
+    def _loop(self) -> None:
+        # Initial quick scan shortly after startup
+        self._wake.wait(timeout=2.0)
+        while not self._stop.is_set():
+            self._wake.clear()
+            self.run_tick(force=False)
+            self._wake.wait(timeout=self.interval_sec)
+
+
 class VRTimeHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
@@ -1887,10 +2165,12 @@ class VRTimeHTTPServer(ThreadingHTTPServer):
         store: VRTimeStore,
         sync_token: str,
         emulator: EmulatorBridge | None = None,
+        pcvr_watcher: PCVRAutoWatcher | None = None,
     ) -> None:
         self.store = store
         self.sync_token = sync_token
         self.emulator = emulator or EmulatorBridge(enabled=False)
+        self.pcvr_watcher = pcvr_watcher
         super().__init__(server_address, VRTimeRequestHandler)
 
 
@@ -2087,6 +2367,17 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
                 )
             elif path == "/api/v1/devices":
                 self._send_json(HTTPStatus.OK, {"devices": self.server.store.list_devices(user_id=uid)})
+            elif path == "/api/v1/pcvr/watcher":
+                client_ip = (self.client_address[0] if self.client_address else "")
+                if client_ip not in {"127.0.0.1", "::1"}:
+                    self._send_json(HTTPStatus.OK, {"enabled": False, "localOnly": True})
+                    return
+                if self.server.pcvr_watcher is None:
+                    self._send_json(HTTPStatus.OK, {"enabled": False, "available": False})
+                    return
+                st = self.server.pcvr_watcher.status()
+                st["available"] = True
+                self._send_json(HTTPStatus.OK, st)
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
         except ValueError as exc:
@@ -2136,6 +2427,8 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
                         device_id=str(body.get("deviceId") or ""),
                         device_name=str(body.get("deviceName") or ""),
                     )
+                    if self.server.pcvr_watcher and (self.client_address and self.client_address[0] in {"127.0.0.1", "::1"}):
+                        self.server.pcvr_watcher.bind_user(res["user"]["userId"], enable=True)
                     self._send_json(HTTPStatus.OK, res)
                 elif path == "/api/v1/auth/login":
                     res = self.server.store.login_user(
@@ -2145,6 +2438,8 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
                         device_id=str(body.get("deviceId") or ""),
                         device_name=str(body.get("deviceName") or ""),
                     )
+                    if self.server.pcvr_watcher and (self.client_address and self.client_address[0] in {"127.0.0.1", "::1"}):
+                        self.server.pcvr_watcher.bind_user(res["user"]["userId"], enable=True)
                     self._send_json(HTTPStatus.OK, res)
                 else:
                     res = self.server.store.start_pairing(
@@ -2221,6 +2516,8 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
                     "baselines": pcvr_baselines,
                 }
                 sync_res = self.server.store.push_sync(import_payload, user_id=uid)
+                if self.server.pcvr_watcher and not user.get("isLegacy"):
+                    self.server.pcvr_watcher.bind_user(uid, enable=True)
                 active_days = len({s["localDate"] for s in pcvr_sessions})
                 games = sorted({s["appName"] for s in pcvr_sessions} | {b["appName"] for b in pcvr_baselines})
                 self._send_json(
@@ -2233,6 +2530,19 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
                         "meta": meta,
                     },
                 )
+            elif path == "/api/v1/pcvr/watcher":
+                client_ip = (self.client_address[0] if self.client_address else "")
+                if client_ip not in {"127.0.0.1", "::1"}:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "仅允许本机回环请求管理自动监听"})
+                    return
+                if self.server.pcvr_watcher is None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "PCVR 自动监听未启用"})
+                    return
+                enabled = bool(body.get("enabled", True))
+                self.server.pcvr_watcher.set_enabled(enabled, user_id=None if user.get("isLegacy") else uid)
+                st = self.server.pcvr_watcher.status()
+                st["available"] = True
+                self._send_json(HTTPStatus.OK, st)
             elif path == "/api/v1/demo/seed":
                 days = int(body.get("days") or 182)
                 result = self.server.store.seed_demo_data(days=days, user_id=uid)
@@ -2282,8 +2592,28 @@ def main() -> None:
     store = VRTimeStore(db_path=db_path, tz_offset_minutes=tz_offset)
     enable_emu = os.environ.get("VRTIME_ENABLE_EMULATOR", "0") == "1"
     emulator = EmulatorBridge(enabled=enable_emu)
-    httpd = VRTimeHTTPServer((host, port), store=store, sync_token=sync_token, emulator=emulator)
+
+    auto_watch = os.environ.get("VRTIME_AUTO_PCVR_WATCH", "1") != "0"
+    watch_interval = int(os.environ.get("VRTIME_PCVR_WATCH_INTERVAL", "20"))
+    watcher = PCVRAutoWatcher(store=store, interval_sec=watch_interval, enabled=auto_watch)
+    watcher.start()
+
+    discovery_port = int(os.environ.get("VRTIME_DISCOVERY_PORT", str(DEFAULT_DISCOVERY_PORT)))
+    lan_discovery = LanDiscoveryResponder(http_port=port, discovery_port=discovery_port)
+    lan_ok = lan_discovery.start()
+
+    httpd = VRTimeHTTPServer(
+        (host, port),
+        store=store,
+        sync_token=sync_token,
+        emulator=emulator,
+        pcvr_watcher=watcher,
+    )
     print(f"[VRTime] Server v{APP_VERSION} listening on http://{host}:{port}")
+    if lan_ok:
+        print(f"[VRTime] LAN Wi-Fi auto-discovery active on UDP :{discovery_port}")
+    if auto_watch:
+        print(f"[VRTime] SteamVR auto-sync watcher active (every {watch_interval}s)")
     if enable_emu:
         print(f"[VRTime] Live Android Emulator view enabled at http://127.0.0.1:{port}/emulator")
     print(f"[VRTime] SQLite database: {db_path}")
@@ -2292,6 +2622,8 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\n[VRTime] Shutting down cleanly...")
     finally:
+        watcher.stop()
+        lan_discovery.stop()
         httpd.server_close()
 
 

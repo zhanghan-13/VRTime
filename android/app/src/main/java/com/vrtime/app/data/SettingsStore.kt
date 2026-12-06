@@ -35,6 +35,8 @@ class SettingsStore(context: Context) {
 
         return SyncConfig(
             serverUrl = BuildConfig.CLOUD_API_BASE_URL,
+            discoveredLanUrl = prefs.getString(KEY_DISCOVERED_LAN_URL, "") ?: "",
+            autoSyncEnabled = prefs.getBoolean(KEY_AUTO_SYNC_ENABLED, true),
             syncToken = prefs.getString(KEY_SYNC_TOKEN, defaultToken) ?: defaultToken,
             accountUserId = prefs.getString(KEY_ACCOUNT_USER_ID, "") ?: "",
             accountUsername = prefs.getString(KEY_ACCOUNT_USERNAME, "") ?: "",
@@ -52,6 +54,8 @@ class SettingsStore(context: Context) {
 
     fun save(config: SyncConfig) {
         prefs.edit()
+            .putString(KEY_DISCOVERED_LAN_URL, config.discoveredLanUrl.trim())
+            .putBoolean(KEY_AUTO_SYNC_ENABLED, config.autoSyncEnabled)
             .putString(KEY_SYNC_TOKEN, config.syncToken.trim())
             .putString(KEY_ACCOUNT_USER_ID, config.accountUserId.trim())
             .putString(KEY_ACCOUNT_USERNAME, config.accountUsername.trim())
@@ -98,6 +102,8 @@ class SettingsStore(context: Context) {
     }
 
     companion object {
+        private const val KEY_DISCOVERED_LAN_URL = "discovered_lan_url"
+        private const val KEY_AUTO_SYNC_ENABLED = "auto_sync_enabled"
         private const val KEY_SYNC_TOKEN = "sync_token"
         private const val KEY_ACCOUNT_USER_ID = "account_user_id"
         private const val KEY_ACCOUNT_USERNAME = "account_username"
