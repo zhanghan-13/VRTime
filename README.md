@@ -1,115 +1,130 @@
 # VRTime
 
-VRTime 记录 Meta Quest、PICO 和 PCVR 的游玩时长。头显端使用 Kotlin、Jetpack Compose 和 Room，服务端使用 Python 与 SQLite，内置 Web 看板。支持按天查看热力图、按游戏汇总跨平台时长，以及导入和导出 JSON。
+VRTime 把 PICO、Meta Quest 和 SteamVR 的游玩记录放在一起。想知道上周哪天玩得最久，看看热力图。想知道同一款游戏在几个平台上加起来玩了多久，打开「应用时长」就能看到总数和各平台的明细。
 
-[GitHub 仓库](https://github.com/zhanghan-13/VRTime) · [MIT 许可证](LICENSE)
+[安装到头显](#编译并安装头显调试版) · [接入 SteamVR](#pcvr-采集) · [升级到 1.4.0](#从旧版本升级到-140) · [测试与部署](docs/development.md) · [MIT 许可证](LICENSE)
 
-## 从旧版本升级到 1.4.0
+## 先在头显上看记录
 
-**先备份，再升级服务端，最后更新头显应用和 PC 工具。**
+**只看这台头显的记录，不用注册，也不用开着电脑。**
 
-1. 暂停客户端写入，分别导出头显和 Web 端 JSON。停止旧服务，复制整个数据库目录，包括存在的 `vrtime.db-wal` 和 `vrtime.db-shm`。默认目录为 `server/data/`，自定义部署以 `VRTIME_DB_PATH` 为准。JSON 只用于恢复游玩数据，保留数据库备份才能恢复账号和同步状态。
-2. 保持原数据库路径启动新服务，首次启动会迁移 SQLite 表。访问 `GET /api/v1/health`，确认返回 `"syncVersion": 2`。新版头显在同步前检查协议版本，连接旧服务端时会暂停同步。
-3. 用原签名覆盖安装头显应用，保留本地数据。Room 升到 v4，支持从 v1、v2、v3 迁移。首次同步会先拉取服务端数据，后续按 `revision` 增量同步会话、存量、游戏别名及删除记录。上传前会在当前账号的数据库中保存待传内容的摘要。连接中断后，即使重启应用，也会先核对服务端已写入的记录，再上传离线期间的修改。备份 JSON 仍为 `schemaVersion: 2`。
-4. 如需继续采集本机 SteamVR，在本机看板重新确认绑定。旧版登录时的自动绑定不再生效。
+1. 打开 VRTime，进入「账号与同步」，点「打开系统授权页」，允许 VRTime 访问使用情况。如果头显隐藏了这个设置，可以用下面的 [ADB 命令](#编译并安装头显调试版) 授权。
+2. 回到「总览热力图」，点一个绿色格子，看看那天玩了什么。展开游戏名，可以查看每次游玩的起止时间。
+3. 想找回安装前的记录，在「账号与同步」里点「一键扫描头显历史存量（近 2 年）」。能找回多少，取决于头显还保留了哪些记录。
+
+想把两台头显的记录放到一起，或者在电脑上查看，先[启动服务端](#启动服务端)，再让各台设备登录同一个账号。如果同一款游戏在排行榜里出现了两次，选中其中一条，点「合并到其他游戏」，再选另一条。
+
+## 时长怎么算
+
+假设头显显示某款游戏一共玩了 **10 小时**，但只有 6 小时能查到具体日期。VRTime 把剩下的 4 小时记为「历史存量」。后来找回了 2 小时的旧记录，这 2 小时就从存量里扣掉，累计时长仍然是 10 小时。
+
+| 发生了什么 | 有日期的记录 | 历史存量 | 累计时长 |
+| --- | ---: | ---: | ---: |
+| 第一次扫描 | 6 小时 | 4 小时 | 10 小时 |
+| 又找回 2 小时的旧记录 | 8 小时 | 2 小时 | 10 小时 |
+| 此后又玩了 1 小时 | 9 小时 | 2 小时 | 11 小时 |
+
+**为什么热力图加起来比累计时长少？** 头显的热力图只显示近 26 周，而且只有能确定日期的记录才会点亮格子。扫描时，VRTime 会尝试读取近 10 天的使用事件，再用近 100 天的每日汇总补缺。只能查到月份或年份的时长仍会计入累计时长和应用排行。
+
+如果旧设备已经不在手边，可以在「账号与同步」里手动补录。只填缺少的小时数，半小时填 `0.5`。同一平台、同一应用再次补录会更新原来的数值。手动补录也不进入热力图。
+
+## 记录是怎么同步的
+
+```mermaid
+flowchart TB
+    events["PICO / Quest 的使用记录"] --> app["头显上的 VRTime"]
+    app <-->|本机读写| local[("Room 本地数据库")]
+    app <-->|登录后同步| api["VRTime 服务端 · Python"]
+    steam["SteamVR 日志与累计时长"] --> pc["电脑上的采集工具"]
+    pc -->|上传明细和历史存量| api
+    api <--> db[("SQLite 账号数据库")]
+    web["浏览器里的看板"] <-->|查看统计、导入和导出| api
+```
+
+头显会先把记录保存在本机。第一次登录时，VRTime 会核对本机记录和账号里的历史。两台头显各自和服务端同步，不需要同时开机。
+
+### 断网时，刚才那一局会丢吗？
+
+假设你玩到第 60 分钟时断了网。电脑已经保存了这条记录，头显却没收到回复。你又玩了 30 分钟才退出。重连后，VRTime 会先核对上次上传的内容，再把同一条记录更新到 **90 分钟**。
+
+```mermaid
+sequenceDiagram
+    participant H as 头显
+    participant S as 服务端
+    H->>H: 保存本次上传内容的摘要
+    H->>S: 上传这一局的前 60 分钟
+    S--xH: 已保存，但回复在途中丢失
+    H->>H: 本机记录更新到 90 分钟
+    H->>S: 重连后，先查询上次同步以来的变化
+    S-->>H: 返回 60 分钟的记录和版本号
+    H->>H: 确认这是上次上传的内容
+    H->>S: 带上版本号，把同一局更新到 90 分钟
+    S-->>H: 确认保存，双方都是 90 分钟
+```
+
+头显会在上传前保存一份内容摘要，所以重启应用后也能认出上次传过的记录。如果另一台设备已经删除了这一局，服务端会拒绝过期的修改，头显也会同步这次删除。
 
 ## 本地运行
 
-以下 PowerShell 命令均从仓库根目录执行。准备 Python 3、JDK 17、Android SDK Platform 37 和 ADB。
+下面的 PowerShell 命令都在仓库根目录执行。编译头显应用需要 JDK 17、Android SDK Platform 37 和 ADB。运行服务端和 PC 采集工具需要 Python 3。
 
 ### 启动服务端
+
+只看头显上的记录，可以跳到下一节。如果只想通过 USB 同步，不需要局域网发现或 SteamVR 后台采集，请用[仅限 USB 的启动方式](docs/development.md#只通过-usb-同步)。
+
+要在同一台电脑上使用看板和 SteamVR 采集，运行以下命令并保持终端打开。
 
 ```powershell
 $env:VRTIME_HOST = "127.0.0.1"
 python .\server\vrtime_server.py
 ```
 
-打开 [本机看板](http://127.0.0.1:8787) 注册或登录账号。服务端地址在构建 Android 应用时指定，头显和 Web 使用同一服务端、同一账号。
+在这台电脑打开 [VRTime 看板](http://127.0.0.1:8787)，注册或登录账号。下面的头显调试版会通过数据线访问这台电脑。
 
 ### 编译并安装头显调试版
 
-在另一个终端连接已开启开发者模式和 USB 调试的头显。以下命令将头显的本地端口转发到电脑。
+开启头显的开发者模式和 USB 调试，连上数据线。在电脑上另开一个终端，运行以下命令。如果头显询问是否允许这台电脑调试，请在头显里确认。
 
 ```powershell
 .\android\gradlew.bat -p .\android testDebugUnitTest assembleDebug "-PvrtimeCloudUrl=http://127.0.0.1:8787"
 adb install -r .\android\app\build\outputs\apk\debug\app-debug.apk
-adb reverse tcp:8787 tcp:8787
 adb shell cmd appops set com.vrtime.app GET_USAGE_STATS allow
 ```
 
-- Debug 默认访问 `http://10.0.2.2:8787`，适用于 Android 模拟器。USB 真机调试要使用上面的地址和端口转发，断开后可能需要重新执行 `adb reverse`。
-- Debug 和 Release 都可使用 `-PvrtimeCloudUrl` 覆盖服务地址。填写服务根地址，省略 `/api/v1`。Release 只接受 HTTPS。
-- 也可在头显的系统设置中授予使用情况访问权限。进入「账号与同步」直接注册或登录，无需配对码。登录后会自动同步，也可点击「立即云端同步」。如果旧版曾自动发现其他局域网地址，升级后需重新登录。
-- 重装后若提示选择设备，原头显请选择原设备，另一台头显请选择「作为新设备同步」。切换账号后本机只采集切换以后的记录，退出账号后暂停采集。
-
-### 独立验证包
-
-以下构建仅用于验证，不覆盖已安装的 VRTime，不包含联网权限。脚本只选择唯一的 USB PICO 4 Ultra，检查签名包的包名、目标和权限，读取系统用量并做重复扫描与离线回放。新装的验证包在结束后自动移除。结果保存到 `android/app/build/outputs/vrtime-verify-result.txt`，只包含状态与汇总数值。回放中模拟的时长差不能直接用于修正账号总时长。
+需要同步时，再把头显的 8787 端口转到电脑上。
 
 ```powershell
-.\android\gradlew.bat -p .\android assembleDebug "-PvrtimeVerify=true"
-Copy-Item .\android\app\build\outputs\apk\debug\app-debug.apk .\android\app\build\outputs\apk\debug\vrtime-verify.apk
-.\tools\验证头显.cmd
+adb reverse tcp:8787 tcp:8787
 ```
 
-### 真机端到端联调
+在头显的「账号与同步」里登录同一账号，无需配对码。登录后会自动同步，也可以点「立即云端同步」。**拔掉数据线后，本机仍能记录，USB 同步会断开。** 重新连接时如果同步失败，先确认电脑能打开看板，再重跑上面的 `adb reverse` 命令。
 
-只连接一台已授权 USB 调试的头显。设置 `ANDROID_HOME` 指向 Android SDK，保留头显的 TCP 18965 端口供测试使用。以下命令构建带独立包名的联调版，不能与离线验证参数同时使用。
-
-```powershell
-.\android\gradlew.bat -p .\android assembleDebug "-PvrtimeSyncTest=true"
-python -B .\tools\verify_sync.py
-```
-
-脚本在电脑的回环地址启动临时服务器，通过 ADB 转发连接 `com.vrtime.app.synctest`。联调包不申请读取系统使用记录的权限。测试使用临时账号、合成记录和临时 SQLite 数据库，覆盖 PCVR 存量抵扣、301 条会话分批上传、丢失回执后重启重试、并发同步、跨设备删除、账号切换、看板统计和 JSON 导出。结束时移除临时包和端口转发。如果头显已有同名测试包，脚本会停止。
-
-在仓库根目录运行其余自动化测试，Web 测试需要 Node.js 18 或更高版本。
-
-```powershell
-.\android\gradlew.bat -p .\android testDebugUnitTest
-python -B -m unittest discover -s server
-python -B -m unittest discover -s tools
-node --test server/test_web.cjs
-```
+调试版默认地址 `http://10.0.2.2:8787` 供 Android 模拟器使用。真机请保留示例中的 `-PvrtimeCloudUrl`。如果使用自己的服务器，填服务根地址，不加 `/api/v1`。Release 版只接受 HTTPS，详见[远程部署](docs/development.md#部署到远程主机)。
 
 ### PCVR 采集
 
-在运行 SteamVR 的电脑上保留 `server/` 与 `tools/` 的相对目录。通过 [本机看板](http://127.0.0.1:8787) 登录个人账号，点击「绑定本机 SteamVR」，确认同步本机历史和后续记录。需要立即刷新时点击「扫描本机 SteamVR 游戏」。
+**为什么头显只显示「PICO 互联」或 Virtual Desktop，看不到具体游戏？** 头显能看到串流应用开了多久。要知道电脑上玩的是哪款游戏，还需要 SteamVR 的记录。
 
-- 绑定只允许从本机直连看板操作。退出网页后仍会采集。要停止采集或更换账号，请用原账号点击「解除 SteamVR 绑定」，已同步的记录会保留。
-- 若服务端在另一台机器上，在游戏电脑上运行 [PC 历史导入工具](tools/README.md)，可生成 JSON 或推送到远程服务端。
+- **服务端和 SteamVR 在同一台电脑上**，保留仓库中 `server/` 和 `tools/` 的相对位置。在这台电脑上直接打开[本机看板](http://127.0.0.1:8787)，用自己的账号点「绑定本机 SteamVR」。想马上看结果，点「扫描本机 SteamVR 游戏」。
+- **服务端在另一台机器上**，在游戏电脑运行 [PC 历史导入工具](tools/README.md)。可以先生成 JSON 检查，也可以持续推送到服务端。
 
-## 数据口径与备份
+账号有了具体的 PCVR 游玩记录后，统计会排除这个账号下头显串流应用的时长，包括它们的历史存量。这样玩一小时 SteamVR，就不会再加上一小时串流连接时间。只有 Steam 累计时长、还没有具体游戏记录时，系统会从头显的串流存量中扣掉已计入 Steam 的时长。
 
-- 头显优先读取近 10 天的系统事件，历史扫描尝试用近 100 天的日汇总补齐缺失明细。实际可恢复范围取决于系统保留的数据。
-- 「一键扫描头显历史存量（近 2 年）」会读取月度、年度汇总并扣除覆盖期内已有明细。剩余存量和手动补录计入累计时长及应用排行，不计入每日热力图。
-- App 和 Web 都可以导入 VRTime JSON，导出 JSON 或 CSV。头显默认保存到 `Download/VRTime/`。需要恢复时使用 JSON，CSV 用于表格分析。
+共用电脑时请看清绑定的账号。退出网页后采集仍会继续。要停止采集或换账号，请用原账号点「解除 SteamVR 绑定」，已同步的记录会保留。
 
-## 部署到远程主机
+## 换账号、换头显和备份
 
-**systemd** 方式先把 `server/` 放在 `/opt/vrtime/server/`，再安装并启动[服务模板](server/deploy/vrtime.service)。
+- **换账号**时，原账号的本机数据会保留。退出后暂停采集。下次登录时，VRTime 会从登录那一刻重新开始计时。
+- **换头显或重装**时，如果看到设备选择提示，原头显重装就沿用原设备，另一台头显请选择「作为新设备同步」。
+- **备份游玩记录**时，头显和 Web 看板都能导出 JSON 或 CSV。头显默认保存到 `Download/VRTime/`。恢复记录用 JSON，做表格分析用 CSV。JSON 不包含完整的账号和同步状态，迁移服务器还需要备份数据库。
 
-```bash
-sudo mkdir -p /opt/vrtime/data
-sudo cp /opt/vrtime/server/deploy/vrtime.service /etc/systemd/system/vrtime.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now vrtime
-```
+## 从旧版本升级到 1.4.0
 
-**Docker Compose** 方式可在仓库根目录执行以下命令。已有 `.env` 时保留原配置，跳过复制步骤。
+**先备份，再升级服务端，最后更新头显和 PC 工具。** 只在本机使用、从未同步过的用户，可以直接备份本机记录并用相同签名的新版覆盖安装。
 
-```bash
-cd server
-cp .env.example .env
-# 按需修改 .env 中的时区和旧版账号设置
-docker compose up -d --build
-```
+1. 暂停各端写入，分别从头显和看板导出 JSON。停掉旧服务，复制整个数据库目录，包括可能存在的 `vrtime.db-wal` 和 `vrtime.db-shm`。默认目录是 `server/data/`，自定义路径看 `VRTIME_DB_PATH`。
+2. 让新服务继续使用原数据库。首次启动会自动迁移。打开 [本机健康检查](http://127.0.0.1:8787/api/v1/health)，确认返回 `"syncVersion": 2`。如果服务端版本太旧，头显会暂停同步。
+3. 用相同签名的 APK 覆盖安装，保留应用数据。旧版如果自动发现过其他局域网地址，新版可能需要重新登录原账号。需要继续采集 SteamVR 的用户，请在本机看板重新确认绑定。
+4. 在头显点「立即云端同步」，再打开看板，核对一款熟悉的游戏和最近一天的记录。
 
-两个部署模板都设置了 `VRTIME_AUTO_PCVR_WATCH=0`。个人数据请使用个人账号登录。默认不允许匿名读取旧账号数据，只有仍需访问旧版默认账号时，才为 `VRTIME_SYNC_TOKEN` 单独设置随机密钥。升级时请清除旧模板中的占位密钥。使用 [Nginx 模板](server/deploy/nginx-vrtime.conf) 时补齐域名和 HTTPS 证书配置，限制后端 8787 端口仅供反向代理访问。
-
-从仓库根目录为自建服务构建 Release APK，发布安装前需自行签名。
-
-```bash
-cd android
-sh ./gradlew assembleRelease -PvrtimeCloudUrl=https://vr.example.com
-```
+开发者可查看[验证与部署说明](docs/development.md)。头显端使用 Kotlin 和 Jetpack Compose。本版 Room 数据库升到 v4，支持从 v1、v2、v3 迁移。同步按版本号 `revision` 传递会话、历史存量、游戏别名和删除信息。备份 JSON 仍是 `schemaVersion: 2`。
