@@ -150,7 +150,7 @@ fun SyncSetupScreen(
             modifier = mod,
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Card 1: Cloud Account & 6-Digit VR Headset Pairing (Scheme A)
+            // Cloud account, public profile and device settings.
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
@@ -328,6 +328,7 @@ fun SyncSetupScreen(
                         }
                     }
 
+                    ShareEntry(state.config)
                     HorizontalDivider(color = VRColors.Border)
 
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {

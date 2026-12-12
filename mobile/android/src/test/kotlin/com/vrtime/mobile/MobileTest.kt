@@ -1,0 +1,129 @@
+package com.vrtime.mobile
+
+import androidx.compose.ui.graphics.ImageBitmap
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.*
+import org.junit.Assert.*
+import org.junit.Test
+import java.time.LocalDate
+
+class MobileTest {
+    @Test fun dateRangesMatchGregorianCalendar() {
+        for (year in listOf(1900, 2000, 2024, 2026, 2100)) {
+            for (month in 1..12) {
+                val first = LocalDate.of(year, month, 1)
+                val m = Month.of(first.toString())
+                assertEquals(first.lengthOfMonth(), m.days)
+                assertEquals(first.dayOfWeek.value - 1, m.firstWeekday)
+                val dates = recentDays(first.toString(), 182)
+                assertEquals(first.minusDays(181).toString(), dates.first())
+                assertEquals(first.toString(), dates.last())
+                assertEquals(182, dates.toSet().size)
+            }
+        }
+    }
+
+    @Test fun timestampsUseServerTimezoneAndKeepMidnightCrossing() {
+        val play = Play(57540_000, 57660_000, 120_000, "PICO")
+        assertEquals("23:59 – 00:01 (+1 天)", interval(play, 480))
+        assertEquals("10:29 – 10:31", interval(play, -330))
+        assertEquals("UTC−05:30", zone(-330))
+    }
+
+    @Test fun durationRoundsEachTotalOnlyAfterTheFirstMinute() {
+        assertEquals("0 分钟", duration(0))
+        assertEquals("不足 1 分钟", duration(1))
+        assertEquals("不足 1 分钟", duration(59_999))
+        assertEquals("1 分钟", duration(60_000))
+        assertEquals("1 分钟", duration(89_999))
+        assertEquals("2 分钟", duration(90_000))
+        assertEquals("59 分钟", duration(3_569_999))
+        assertEquals("1 小时", duration(3_570_000))
+        assertEquals("1 小时 1 分", duration(3_630_000))
+    }
+
+    @Test fun originIsBoundToAccountAndDebugIsLocalOnly() {
+        assertEquals("https://vr.example.com", validOrigin(" https://vr.example.com/ ", false))
+        assertEquals("http://127.0.0.1:18965", validOrigin("http://127.0.0.1:18965", true))
+        assertThrows(RequestError::class.java) { validOrigin("http://127.0.0.1:18965", false) }
+        for (bad in listOf("http://vr.example.com", "https://a@b", "https://invalid:99999",
+            "https://x/path", "http://localhost.evil", "https://host?token", "https://x#fragment")) {
+            assertThrows(RequestError::class.java) { validOrigin(bad, true) }
+        }
+    }
+
+    private class TestDevice : Device {
+        override val allowLoopback = true
+        var response = ""
+        var code = 200
+        var saved = ""
+        var endpoint = ""
+        var credential = ""
+        var payload = ""
+        var methodName = ""
+        override suspend fun send(url: String, method: String, token: String, body: String): Reply {
+            endpoint = url
+            credential = token
+            payload = body
+            methodName = method
+            return Reply(code, response.encodeToByteArray())
+        }
+        override fun storeSession(value: String): Boolean { saved = value; return true }
+        override fun readSession() = saved
+        override fun decodeQr(bytes: ByteArray): ImageBitmap = error("Not used")
+        override suspend fun shareCard(image: ImageBitmap) = error("Not used")
+        override fun copyLink(link: String) = error("Not used")
+    }
+
+    @Test fun publicUrlCannotRedirectLoginOrQrCredentials() = runBlocking {
+        val local = "http://127.0.0.1:18965"
+        val d = TestDevice()
+        d.response = """{"token":"private-login"}"""
+        val c = Client.login(d, local, "owner", "password", false)
+        assertEquals("$local/api/v1/auth/login", d.endpoint)
+        assertEquals("", d.credential)
+        d.storeSession(c.session.encode())
+        assertFalse(d.saved.contains("password"))
+        assertEquals(c.session, Session.restore(d))
+        d.response = """{"enabled":true,"token":"guest","displayName":"player","showTimes":false,"publicUrl":"https://visit.example.com"}"""
+        val link = checkNotNull(c.sharing("player"))
+        assertEquals("https://visit.example.com/p/guest", link.link)
+        assertEquals("$local/api/v1/share", d.endpoint)
+        assertEquals("private-login", d.credential)
+        assertFalse(Json.parseToJsonElement(d.payload).jsonObject.getValue("showTimes").jsonPrimitive.boolean)
+        d.response = """{"error":"expired"}"""
+        d.code = 409
+        val problem = runCatching { c.qr(link) }.exceptionOrNull() as RequestError
+        assertEquals(409, problem.status)
+        assertEquals("$local/api/v1/share/qr", d.endpoint)
+        assertEquals("private-login", d.credential)
+        val args = Json.parseToJsonElement(d.payload).jsonObject
+        assertEquals("guest", args.getValue("token").jsonPrimitive.content)
+        assertEquals("https://visit.example.com", args.getValue("origin").jsonPrimitive.content)
+        d.response = """{"enabled":false}"""
+        d.code = 200
+        c.revoke()
+        assertEquals("DELETE", d.methodName)
+        assertNull(c.sharing())
+        d.response = """{"enabled":true,"token":"new","displayName":"player","showTimes":true}"""
+        assertEquals("$local/p/new", c.sharing()?.link)
+    }
+
+    @Test fun aggregateDaysHaveTotalsButNoFakeTimes() = runBlocking {
+        val d = TestDevice()
+        val c = Client(d, Session("https://vr.example.com", "token"))
+        d.response = """{"displayName":"Player","today":"2026-12-12","startDate":"2026-06-14",
+            "summary":{"totalMs":8400000,"activeDays":1,"last7DaysMs":1200000,"legacyMs":7200000},
+            "heatmap":[{"date":"2026-12-12","totalMs":1200000}],
+            "apps":[{"appName":"Quest Game","totalMs":8400000,"questMs":1200000,"pcvrMs":7200000,
+            "picoMs":0,"androidMs":0,"lastDate":"2026-12-12"}]}"""
+        val profile = c.profile()
+        assertEquals(8400_000, profile.total)
+        assertEquals("PCVR", profile.games.single().platforms.first().first)
+        d.response = """{"date":"2026-12-12","totalMs":1200000,"tzOffsetMinutes":480,
+            "apps":[{"appName":"Quest Game","totalMs":1200000,"sessions":[]}]}"""
+        val day = c.day(profile.today)
+        assertEquals(profile.week, day.total)
+        assertTrue(day.games.single().sessions.isEmpty())
+    }
+}

@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#f3f6f4">
+  <meta name="referrer" content="no-referrer">
+  <title>VRTime · 我的 VR 时光</title>
+  <link rel="icon" href="/assets/icon.svg">
+  <link rel="manifest" href="/assets/manifest.webmanifest">
+  <link rel="stylesheet" href="/assets/profile.css">
+  <link rel="stylesheet" href="/assets/mobile.css">
+  <script src="/assets/profile.js" defer></script>
+  <script src="/assets/share.js" defer></script>
+  <script src="/assets/mobile.js" defer></script>
+</head>
+<body class="companion">
+  <main class="shell">
+    <header class="bar">
+      <div class="logo"><img src="/assets/icon.svg" width="33" height="33" alt="">VRTime</div>
+      <div class="actions" id="controls" hidden>
+        <button id="refresh">刷新</button>
+        <button class="primary" id="share">分享主页</button>
+      </div>
+    </header>
+    <form id="login" class="panel login" hidden>
+      <h1>登录 VRTime</h1>
+      <p class="muted">使用头显上的账号，随时查看游玩记录。</p>
+      <label for="account">用户名或邮箱</label>
+      <input id="account" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="120" required>
+      <label for="password">密码</label>
+      <input type="password" id="password" autocomplete="current-password" minlength="6" maxlength="128" required>
+      <p class="error" role="alert"></p>
+      <button type="submit" class="primary">登录</button>
+      <button type="button" id="toggle">创建账号</button>
+    </form>
+    <div id="profile"></div>
+    <button id="logout" hidden>退出账号</button>
+  </main>
+</body>
+</html>

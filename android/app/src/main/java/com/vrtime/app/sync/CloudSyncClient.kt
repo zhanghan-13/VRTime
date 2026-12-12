@@ -17,6 +17,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -89,6 +90,42 @@ class CloudSyncClient {
             val base = cleanBaseUrl(serverUrl)
             requestJson("$base/api/v1/auth/logout", "POST", token, "{}")
         }
+    }
+
+    internal suspend fun getShare(config: SyncConfig): Result<ShareSettings> = request {
+        val url = "${cleanBaseUrl(config.serverUrl)}/api/v1/share"
+        ShareSettings.parse(requestJson(url, "GET", config.syncToken, null))
+    }
+
+    internal suspend fun publishShare(
+        config: SyncConfig,
+        name: String,
+        showTimes: Boolean,
+        rotate: Boolean = false
+    ): Result<ShareSettings> = request {
+        val url = "${cleanBaseUrl(config.serverUrl)}/api/v1/share"
+        val body = JSONObject().put("displayName", name.trim())
+            .put("showTimes", showTimes).put("rotate", rotate)
+        ShareSettings.parse(requestJson(url, "POST", config.syncToken, body.toString()))
+    }
+
+    internal suspend fun revokeShare(config: SyncConfig): Result<ShareSettings> = request {
+        val url = "${cleanBaseUrl(config.serverUrl)}/api/v1/share"
+        ShareSettings.parse(requestJson(url, "DELETE", config.syncToken, null)).also {
+            check(!it.enabled) { "分享仍在开启" }
+        }
+    }
+
+    internal suspend fun getShareCard(config: SyncConfig, settings: ShareSettings): Result<ShareCardData> = request {
+        val base = cleanBaseUrl(config.serverUrl)
+        val profile = requestJson("$base/api/v1/me/profile", "GET", config.syncToken, null)
+        val qr = if (settings.enabled) {
+            val body = JSONObject().put("origin", settings.origin(base)).put("token", settings.token)
+            requestBody("$base/api/v1/share/qr", "POST", config.syncToken, body.toString(), "image/png") {
+                ShareCardData.decodeQr(it)
+            }
+        } else null
+        ShareCardData.parse(profile, qr)
     }
 
     suspend fun syncBidirectional(
@@ -358,7 +395,14 @@ class CloudSyncClient {
         isLegacy = obj.optBoolean("isLegacy", false)
     )
 
-    private suspend fun requestJson(url: String, method: String, token: String, body: String?): JSONObject {
+    private suspend fun requestJson(url: String, method: String, token: String, body: String?): JSONObject =
+        requestBody(url, method, token, body, "application/json") {
+            JSONObject(it.bufferedReader(Charsets.UTF_8).readText())
+        }
+
+    private suspend fun <T> requestBody(
+        url: String, method: String, token: String, body: String?, accept: String, read: (InputStream) -> T
+    ): T {
         currentCoroutineContext().ensureActive()
         val bytes = body?.toByteArray(Charsets.UTF_8)
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -367,7 +411,7 @@ class CloudSyncClient {
             useCaches = false
             connectTimeout = 8_000
             readTimeout = 15_000
-            setRequestProperty("Accept", "application/json")
+            setRequestProperty("Accept", accept)
             if (token.isNotBlank()) {
                 setRequestProperty("Authorization", "Bearer $token")
             }
@@ -380,17 +424,15 @@ class CloudSyncClient {
         try {
             if (bytes != null) conn.outputStream.use { it.write(bytes) }
             val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-
             if (code == 401 && token.isNotBlank()) {
                 throw IllegalStateException("登录凭证已失效，请重新绑定账号")
             }
             if (code !in 200..299) {
+                val text = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
                 val msg = runCatching { JSONObject(text).optString("error") }.getOrDefault("")
                 throw IllegalStateException(msg.ifBlank { "请求失败 (HTTP $code)" })
             }
-            return JSONObject(text)
+            return conn.inputStream.use(read)
         } finally {
             conn.disconnect()
         }

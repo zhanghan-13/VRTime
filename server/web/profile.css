@@ -1,0 +1,97 @@
+* { box-sizing:border-box }
+:root { color-scheme:light; --ink:#102d31; --muted:#526b6a; --line:#dfe8e3; --green:#007655; --soft:#e3f5ed }
+html { -webkit-tap-highlight-color:transparent; -webkit-text-size-adjust:100%; background:#f3f6f4 }
+body { margin:0; color:var(--ink); font:15px/1.5 system-ui,"PingFang SC","Microsoft YaHei",sans-serif; font-variant-numeric:tabular-nums }
+[hidden] { display:none!important }
+h1,h2,h3,p,ol { margin:0 }
+h2 { font-size:17px; font-weight:680 }
+button,input { font:inherit; color:inherit }
+input { font-size:16px }
+button,.action { display:inline-flex; justify-content:center; align-items:center; background:#fff; border:1px solid var(--line); min-height:42px; padding:0 14px; border-radius:12px; font-weight:600; font-size:14px; text-decoration:none; color:inherit }
+button,a { touch-action:manipulation; cursor:pointer; -webkit-user-select:none; user-select:none }
+button:disabled { opacity:.42; cursor:default }
+button:focus-visible,a:focus-visible { outline:3px solid #2d8bd8; outline-offset:2px }
+button:active:not(:disabled),.action:active { transform:scale(.97) }
+@media(hover:hover) and (pointer:fine) { button:not(:disabled):hover,.action:hover { border-color:var(--green); filter:brightness(.96) } }
+.shell { max-width:1060px; margin:auto; padding:max(22px,env(safe-area-inset-top)) max(23px,env(safe-area-inset-right)) max(36px,env(safe-area-inset-bottom)) max(23px,env(safe-area-inset-left)) }
+.bar,.between,.logo,.actions,.legend,.metric-row,.rank-info,.slot { display:flex; align-items:center; gap:10px }
+.bar,.between,.rank-info,.slot { justify-content:space-between }
+.bar { margin-bottom:24px }
+.logo { font:bold 23px/1.2 Arial,sans-serif; letter-spacing:-1px }
+.muted,.legend,footer { font-size:13px; color:var(--muted) }
+.hero { position:relative; isolation:isolate; overflow:hidden; padding:32px 38px; color:white; background:#102d31; border-radius:24px }
+.hero canvas { position:absolute; right:0; top:0; width:auto; height:100%; z-index:-1; pointer-events:none }
+.hero::before { content:""; position:absolute; z-index:-1; inset:0; background:linear-gradient(90deg,#102d31 12%,transparent 100%) }
+.hero h1 { max-width:70%; font-size:21px; font-weight:550; overflow-wrap:anywhere; text-shadow:0 1px 7px #102d31 }
+.hero-label { margin-top:23px; font-size:13px; color:#b8dcd4 }
+.total { font-size:clamp(50px,6vw,72px); letter-spacing:-.055em; font-weight:650; line-height:1.1; margin:1px 0 24px }
+.total small { margin:0 .9em 0 .4em; font-size:16px; color:#d8ede7; font-weight:500; letter-spacing:normal }
+.metric-row { gap:0 }
+.metric { padding-right:30px; color:#bbd8d3; font-size:13px }
+.metric+.metric { border-left:1px solid #ffffff32; padding-left:30px }
+.metric strong { display:block; margin-top:3px; color:white; font-size:20px; font-weight:600 }
+.columns { display:grid; grid-template-columns:minmax(0,1.5fr) minmax(0,1fr); align-items:start; gap:18px; margin:18px 0 }
+.panel { background:white; border-radius:20px; padding:23px; border:1px solid var(--line); min-width:0 }
+.legend { font-size:12px; gap:4px }
+.legend i { width:11px; height:11px; border-radius:3px }
+.scroll { overflow-x:auto; margin:14px -3px 0; scrollbar-width:thin; scrollbar-color:#d5e6e1 transparent }
+.calendar { --step:clamp(18px,1.95vw,21px); display:grid; grid-auto-flow:column; grid-auto-columns:var(--step); grid-template-rows:20px repeat(7,var(--step)); width:max-content; padding:0 2px 5px }
+.month,.weekday { font-size:11px; line-height:18px; white-space:nowrap; color:var(--muted) }
+.weekday { position:sticky; left:0; z-index:1; background:white; display:flex; align-items:center; box-shadow:-3px 0 white }
+.weekday:first-child { z-index:2 }
+@media(min-width:851px) and (pointer:fine) { .calendar { --step:clamp(15px,calc(2.1vw - 3px),19px) } }
+.month { padding-left:2px }
+.cell { width:var(--step); height:var(--step); min-height:0; padding:2px; border:none; border-radius:6px; background-clip:content-box!important }
+.cell[aria-pressed=true] { outline:2px solid var(--ink); outline-offset:-1px }
+.activity-note { margin:8px 0 18px; font-size:12px }
+.day { padding-top:18px; border-top:1px solid var(--line) }
+.day .actions { gap:5px }
+.day-head button { width:38px; min-height:38px; padding:0; border-radius:50%; font:23px/1 Arial }
+.day ul { padding:0; list-style:none; margin:0 }
+.day h3 { font-size:16px }
+.day li,.rank-item { padding:14px 0; border-bottom:1px solid #eef2ef }
+.day li:last-child,.rank-item:last-child { border-bottom:0; padding-bottom:0 }
+.rank-info strong { min-width:0; overflow-wrap:anywhere; font-weight:600 }
+.rank-info b { flex-shrink:0; font-size:14px; font-weight:600; color:var(--green) }
+.slot { font-size:13px; gap:5px; color:var(--muted); margin-top:6px }
+.slot time { margin-right:auto }
+.slot em { font:inherit; color:var(--green); margin-right:6px }
+.rank-list { padding:0; list-style:none }
+.rank-item { display:flex; gap:12px }
+.rank-item > span { color:#69827f; font:600 14px/23px ui-monospace,monospace }
+.rank-item:first-child > span { color:var(--green) }
+.rank-game { flex:1; min-width:0 }
+.track { background:#edf3f0; height:5px; margin:9px 0; border-radius:3px }
+.track i { display:block; background:#16ac7d; height:100%; border-radius:inherit }
+.more { margin-top:20px; width:100% }
+.blank { color:var(--muted); text-align:center; padding:35px 5px 21px }
+.blank h2 { color:var(--ink); margin-bottom:5px }
+.blank button { margin-top:16px }
+footer { text-align:center; padding:0 12px; line-height:1.9 }
+@media(pointer:coarse) { .calendar { --step:25px } .day-head button { min-height:43px; width:43px } }
+@media(max-width:850px) {
+  .columns { grid-template-columns:minmax(0,1fr); gap:14px; margin:14px 0 }
+  .calendar { --step:clamp(22px,3.3vw,27px) }
+  .hero { padding:26px }
+  .hero canvas { right:-3%; opacity:.77 }
+}
+@media(max-width:620px) {
+  .shell { padding:max(16px,env(safe-area-inset-top)) max(14px,env(safe-area-inset-right)) max(26px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left)) }
+  .hero { border-radius:19px; padding:20px }
+  .hero canvas { right:0; width:84%; height:auto; opacity:.83 }
+  .hero h1 { font-size:18px; max-width:57% }
+  .hero-label { margin-top:30px }
+  .total { margin-bottom:21px; font-size:clamp(37px,11vw,54px) }
+  .total small { font-size:13px }
+  .metric-row { justify-content:space-between; gap:4px }
+  .metric { padding-right:0; font-size:12px }
+  .metric+.metric { padding-left:4vw }
+  .metric strong { font-size:clamp(14px,4vw,17px) }
+  .panel { padding:17px 16px }
+  .bar { margin-bottom:16px }
+  .logo { font-size:21px; gap:7px }
+  .logo img { width:30px; height:30px }
+  .day h3 { font-size:15px }
+  .slot { font-size:12px }
+  .calendar { --step:24px }
+}

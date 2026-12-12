@@ -4,6 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>VRTime · 云端 VR 时光看板</title>
+  <link rel="stylesheet" href="/assets/mobile.css">
+  <script src="/assets/profile.js" defer></script>
+  <script src="/assets/share.js"></script>
   <style>
     :root {
       --bg: #0b0e14;
@@ -271,6 +274,7 @@
         <label class="btn" style="cursor:pointer;">导入 JSON<input id="file-import" type="file" accept=".json,application/json" style="display:none" /></label>
         <button class="btn" id="btn-export-json">导出 JSON</button>
         <button class="btn" id="btn-export-csv">导出 CSV</button>
+        <a href="/mobile/" class="btn">手机版</a>
         <a href="https://github.com/zhanghan-13/VRTime" target="_blank" rel="noopener" class="btn">GitHub</a>
         <button class="btn btn-primary" id="btn-refresh">刷新</button>
       </div>
@@ -289,6 +293,8 @@
         <span class="avatar-pill" id="pcvr-watch-pill" style="display:none;color:var(--accent);border-color:#255838;background:#132419;"></span>
         <button class="btn" id="btn-bind-pcvr" style="display:none;">绑定本机 SteamVR</button>
         <button class="btn btn-pair" id="btn-scan-pcvr" style="display:none;">扫描本机 SteamVR 游戏</button>
+        <a class="btn" id="btn-visitor" style="display:none;" target="_blank" rel="noopener noreferrer">访客主页 ↗</a>
+        <button class="btn btn-pair" id="btn-share" style="display:none;">分享主页</button>
         <button class="btn btn-primary" id="btn-open-auth">登录 / 注册账号</button>
         <button class="btn" id="btn-logout" style="display:none;">退出登录</button>
       </div>
@@ -433,6 +439,7 @@
     let overviewRequest = 0;
     let dayRequest = 0;
     let watcherRequest = 0;
+    let shareRequest = 0;
     let token = localStorage.getItem("vrtime_token") || "";
     if (token === "vrtime-demo-key") {
       token = "";
@@ -495,8 +502,33 @@
       return data;
     }
 
+    function updateSharing() {
+      const share = document.getElementById("btn-share");
+      const visitor = document.getElementById("btn-visitor");
+      const enabled = currentUser && !currentUser.isLegacy;
+      const owner = token;
+      const request = ++shareRequest;
+      function showVisitor(url) {
+        if (owner !== token) return;
+        visitor.style.display = url ? "inline-block" : "none";
+        visitor.href = url || "";
+      }
+      share.style.display = enabled ? "inline-block" : "none";
+      showVisitor("");
+      if (enabled) api("/api/v1/share").then(settings => {
+        if (request === shareRequest) showVisitor(window.VRShare.linkFor(settings));
+      }).catch(() => {}); // The dashboard also works with pre-sharing servers.
+      share.onclick = () => {
+        ++shareRequest;
+        if (owner && owner === token) window.VRShare.open(owner, () => {
+          if (token === owner) clearSession(true);
+        }, showVisitor);
+      };
+    }
+
     function updateAccountUI() {
       renderWatcher(null);
+      updateSharing();
       const dot = document.getElementById("avatar-dot");
       const label = document.getElementById("account-label");
       const btnAuth = document.getElementById("btn-open-auth");
@@ -519,6 +551,7 @@
     }
 
     function resetDashboard() {
+      window.VRShare?.close();
       ++overviewRequest;
       ++dayRequest;
       closeModal("game-modal");
@@ -1086,7 +1119,10 @@
       clearSession();
       return logout;
     };
-    document.getElementById("btn-refresh").onclick = () => Promise.all([loadOverview(), refreshWatcherBadge()]);
+    document.getElementById("btn-refresh").onclick = () => {
+      if (currentUser) updateSharing();
+      return Promise.all([loadOverview(), refreshWatcherBadge()]);
+    };
     document.getElementById("btn-export-json").onclick = () => downloadExport("json");
     document.getElementById("btn-export-csv").onclick = () => downloadExport("csv");
     document.getElementById("file-import").onchange = async (e) => {

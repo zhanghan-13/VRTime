@@ -1,0 +1,46 @@
+# VRTime 手机端
+
+在手机上登录与头显相同的服务器和账号，可以看 PICO、Quest、SteamVR 合并后的累计时长、近 7 天时长、近 182 天的日历与游戏排行。手机不采集本机应用使用记录。头显和电脑上的记录要先同步到服务端，手机上点「刷新」就能看到。
+
+1. 安装前先更新 [VRTime 服务端](../docs/development.md)，准备好手机能访问的 HTTPS 服务根地址，例如 `https://vr.example.com`。不要附加 `/api/v1`。
+2. 打开「日历」，点有颜色的日期看当天游戏、起止时间和平台。时间取服务器时区。只有每日汇总的记录不会猜测开始时间。点「游戏排行」里的应用可展开各平台时长。
+3. 在「分享卡」填写独立的公开昵称，选择是否公开具体时段，再点「开启分享并生成卡片」。分享默认关闭，具体时段默认隐藏。可把卡片 PNG 发到系统分享面板，或单独复制链接。换链接或关闭分享会立即停用原二维码，已发出的图片仍可查看。
+
+**二维码地址。** 手机用 USB 调试地址连接时，需要在服务器上设置 `VRTIME_PUBLIC_URL`，例如 `https://vr.example.com`，让其他设备能访问同一服务。这个设置只影响分享链接与二维码，登录和获取数据始终使用登录时选择的地址。没有外部地址时，手机仍可通过 USB 查看记录。
+
+## Android
+
+项目与头显使用不同的包名。手机端为 `com.vrtime.mobile`，最低 Android 8.0。使用仓库的 Gradle Wrapper、JDK 17 或以上和 Android SDK Platform 37。先设置 `ANDROID_HOME`，在仓库根目录编译。
+
+```powershell
+.\android\gradlew.bat -p .\mobile testDebugUnitTest assembleDebug
+adb devices -l
+$phone = "替换为上一步列出的手机序列号"
+adb -s $phone install -r .\mobile\android\build\outputs\apk\debug\app-debug.apk
+```
+
+Release 构建使用 `assembleRelease`，输出位于 `mobile/android/build/outputs/apk/release/`，分发前需自行签名。调试版额外允许本机 HTTP 回环地址。电脑的服务监听 8787 端口时，可执行以下命令，然后点登录页的「USB 调试 · 填入本机地址」。
+
+```powershell
+adb -s $phone reverse tcp:18965 tcp:8787
+```
+
+## iOS
+
+使用 Apple Silicon Mac、Xcode、JDK 和 [XcodeGen](https://github.com/yonaskolb/XcodeGen)。工程支持 iOS 16 及以上的真机和 ARM64 模拟器。从仓库根目录执行以下命令。
+
+```sh
+cd mobile/ios
+xcodegen generate
+xcodebuild -project VRTime.xcodeproj -scheme VRTime -configuration Debug \
+  -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+```
+
+打开 `VRTime.xcodeproj`，选择模拟器可直接运行。在真机上运行需配置 Apple 签名团队和可用的 Bundle Identifier。首次构建会下载 Kotlin/Native 依赖，Xcode 的构建脚本通过 [Gradle 直接集成](https://kotlinlang.org/docs/multiplatform/multiplatform-direct-integration.html)生成 `VRTimeKit`。此版本在 Windows 下开发，iOS 工程尚未在 Xcode 编译或真机验收。
+
+## 工程结构
+
+- `src/commonMain/kotlin` 包含两端共享的 Compose 页面、日历和接口逻辑。Android 编译时直接加入该源码目录，iOS 在独立的 [Compose Multiplatform](https://github.com/JetBrains/compose-multiplatform/releases/tag/v1.13.0) 工程里引用同一目录。两套构建互不依赖对方的 SDK。
+- `android/` 使用 Android Keystore 加密登录令牌，系统分享通过 FileProvider 临时授权读取 PNG。
+- `ios/` 用 Swift 对接 URLSession、钥匙串、剪贴板和系统分享。两端都不保存密码。
+- 鸿蒙工程见 [harmony/](harmony/)。

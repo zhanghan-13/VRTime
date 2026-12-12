@@ -9,6 +9,8 @@ Environment=VRTIME_HOST=127.0.0.1
 Environment=VRTIME_PORT=8787
 Environment=VRTIME_DB_PATH=/opt/vrtime/data/vrtime.db
 Environment=VRTIME_SYNC_TOKEN=
+# Optional visitor-facing origin for profile links and QR codes only.
+# Environment=VRTIME_PUBLIC_URL=https://vr.example.com
 Environment=VRTIME_TZ_OFFSET_MINUTES=480
 Environment=VRTIME_AUTO_PCVR_WATCH=0
 ExecStart=/usr/bin/python3 /opt/vrtime/server/vrtime_server.py

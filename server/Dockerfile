@@ -1,7 +1,7 @@
 FROM python:3.12-slim
 
 WORKDIR /app
-COPY vrtime_server.py ./
+COPY vrtime_server.py share_qr.py qr_encoder.py ./
 COPY web ./web
 
 ENV VRTIME_HOST=0.0.0.0 \

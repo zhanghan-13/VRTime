@@ -1,0 +1,7 @@
+{
+  "modelVersion": "5.0.0",
+  "name": "vrtime",
+  "version": "1.0.0",
+  "description": "VRTime for HarmonyOS",
+  "dependencies": {}
+}

@@ -1,0 +1,10 @@
+.gradle/
+.kotlin/
+.idea/
+build/
+*.xcuserstate
+xcuserdata/
+local.properties
+ios/VRTime.xcodeproj/
+ios/Generated/
+.DS_Store

@@ -14,6 +14,7 @@ import com.vrtime.app.model.PlaySession
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.OutputStream
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -284,45 +285,48 @@ object DataExporter {
     ): Result<ExportOutcome> = runCatching {
         val fileName = defaultFileName(format)
         val content = formatContent(sessions, baselines, format)
-        val bytes = content.toByteArray(Charsets.UTF_8)
+        val path = writeDownload(context, fileName, format.mimeType) { it.write(content.toByteArray(Charsets.UTF_8)) }
+        ExportOutcome(
+            fileName = fileName,
+            displayPath = path,
+            sessionCount = sessions.count { !it.deleted },
+            baselineCount = baselines.count { it.canExport(format) },
+            format = format
+        )
+    }
 
+    internal fun writeDownload(
+        context: Context, fileName: String, mime: String, write: (OutputStream) -> Unit
+    ): String {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                put(MediaStore.Downloads.MIME_TYPE, format.mimeType)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
                 put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/VRTime")
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 ?: throw IllegalStateException("无法在下载目录创建导出文件")
-            resolver.openOutputStream(uri)?.use { it.write(bytes) }
-                ?: throw IllegalStateException("无法写入导出文件")
-            values.clear()
-            values.put(MediaStore.Downloads.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
-
-            ExportOutcome(
-                fileName = fileName,
-                displayPath = "Download/VRTime/$fileName",
-                sessionCount = sessions.count { !it.deleted },
-                baselineCount = baselines.count { it.canExport(format) },
-                format = format
-            )
+            try {
+                resolver.openOutputStream(uri)?.use(write)
+                    ?: throw IllegalStateException("无法写入导出文件")
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                check(resolver.update(uri, values, null, null) == 1) { "无法保存导出文件" }
+                return "Download/VRTime/$fileName"
+            } catch (error: Exception) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw error
+            }
         } else {
             val dir = File(
                 context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir,
                 "VRTime"
             ).apply { mkdirs() }
             val outFile = File(dir, fileName)
-            outFile.writeBytes(bytes)
-            ExportOutcome(
-                fileName = fileName,
-                displayPath = outFile.absolutePath,
-                sessionCount = sessions.count { !it.deleted },
-                baselineCount = baselines.count { it.canExport(format) },
-                format = format
-            )
+            outFile.outputStream().use(write)
+            return outFile.absolutePath
         }
     }
 

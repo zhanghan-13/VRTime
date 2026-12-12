@@ -2,6 +2,7 @@ package com.vrtime.app
 
 import android.app.Activity
 import android.app.Instrumentation
+import android.graphics.Bitmap
 import android.os.Bundle
 import com.vrtime.app.data.DataExporter
 import com.vrtime.app.data.ImportedBundle
@@ -15,10 +16,12 @@ import com.vrtime.app.model.PlaySession
 import com.vrtime.app.sync.CloudSyncClient
 import com.vrtime.app.sync.SyncRepository
 import com.vrtime.app.tracking.UsageStatsCollector
+import com.vrtime.app.ui.components.renderShareCard
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
+import java.io.File
 
 /** Runs only in the temporary .synctest app against tools/verify_sync.py. */
 class SyncInstrumentation : Instrumentation() {
@@ -177,6 +180,30 @@ class SyncInstrumentation : Instrumentation() {
         repository.sync(again)
         check(sessions.getAllSessions().size == 301 && balances.getAllBaselines().size == 1)
         check(db.syncDao().aliases().all { it.deleted })
+        report.putString(step, "PASS")
+
+        step = "shareCard"
+        val unpublished = client.getShare(again).getOrThrow()
+        check(!unpublished.enabled && !unpublished.showTimes)
+        val draft = client.getShareCard(again, unpublished).getOrThrow()
+        check(draft.qr == null && draft.topApps.size == 2 && draft.totalMs == 25_230_000L)
+        val shared = client.publishShare(again, "联调玩家", false).getOrThrow()
+        check(shared.enabled && shared.link(url) == "${shared.origin(url)}/p/${shared.token}" &&
+            shared.token != again.syncToken)
+        val card = client.getShareCard(again, shared).getOrThrow()
+        check(card.qr != null && card.totalMs == draft.totalMs)
+        val bitmap = renderShareCard(card, shared.name)
+        check(bitmap.width == 1080 && bitmap.height == 1350)
+        val png = File(ctx.filesDir, "share-card.png")
+        png.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+        check(png.length() > 1000)
+        val updated = client.publishShare(again, "新昵称", true).getOrThrow()
+        check(updated.showTimes && updated.name == "新昵称" && updated.token == shared.token)
+        val rotated = client.publishShare(again, updated.name, true, rotate = true).getOrThrow()
+        check(rotated.token != shared.token && client.getShareCard(again, shared).isFailure)
+        client.revokeShare(again).getOrThrow()
+        check(!client.getShare(again).getOrThrow().enabled && client.getShareCard(again, rotated).isFailure)
+        File(ctx.filesDir, "share-url.txt").writeText(shared.link(url))
         report.putString(step, "PASS")
     }
 }

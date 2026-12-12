@@ -83,7 +83,10 @@ def check_web(base: str, token: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apk", type=Path, default=ROOT / "android/app/build/outputs/apk/debug/app-debug.apk")
-    apk = parser.parse_args().apk.resolve(strict=True)
+    parser.add_argument("--serial", help="ADB serial from 'adb devices' when multiple headsets are connected")
+    parser.add_argument("--card", type=Path, help="Save the synthetic, revoked PNG and companion .txt URL for scan checks")
+    args = parser.parse_args()
+    apk = args.apk.resolve(strict=True)
     sdk = Path(os.getenv("ANDROID_HOME") or os.getenv("ANDROID_SDK_ROOT") or
                Path(os.getenv("LOCALAPPDATA", "")) / "Android/Sdk")
     ext = ".exe" if os.name == "nt" else ""
@@ -99,7 +102,9 @@ def main() -> None:
           re.findall(r'android:targetPackage[^=]*="([^"]+)"', manifest) == [PACKAGE] and
           f'="{ENTRY}"' in manifest, "Build with -PvrtimeSyncTest=true first")
 
-    serial = subprocess.check_output([adb, "-d", "get-serialno"], text=True).strip()
+    target = ["-s", args.serial] if args.serial else ["-d"]
+    serial = subprocess.check_output([adb, *target, "get-serialno"], text=True).strip()
+    check(not args.serial or serial == args.serial, "ADB selected a different device")
     check(bool(serial and serial != "unknown"), "Connect exactly one authorized USB device")
 
     def run(*args):
@@ -117,6 +122,8 @@ def main() -> None:
     check(user.isdigit(), "Unknown Android user")
     os.environ["NO_PROXY"] = "127.0.0.1,localhost"
     os.environ["VRTIME_QUIET_LOGS"] = "1"
+    # Synthetic share links must always point back to the private USB loopback.
+    os.environ.pop("VRTIME_PUBLIC_URL", None)
     password = secrets.token_hex(16)
     with ExitStack() as cleanup:
         directory = cleanup.enter_context(tempfile.TemporaryDirectory())
@@ -150,6 +157,15 @@ def main() -> None:
                   "Android integration failed")
         check(server.dropped == {"batch", "edits"}, "Fault injection did not cover both uploads")
         check_web(base, token)
+        if args.card:
+            for dest, name in [(args.card, "share-card.png"), (args.card.with_suffix(".txt"), "share-url.txt")]:
+                contents = subprocess.check_output(
+                    [adb, "-s", serial, "exec-out", "run-as", PACKAGE, "cat", "files/" + name], timeout=20
+                )
+                check(contents.startswith(b"\x89PNG" if name.endswith(".png") else b"http://127.0.0.1:18965/p/"),
+                      "Unexpected test output: " + name)
+                with dest.open("xb") as output_file:
+                    output_file.write(contents)
     print("USB reverse removed and temporary server stopped")
 
 

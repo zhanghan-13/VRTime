@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-VRTime Sync Server (v1.4.0)
+VRTime Sync Server (v1.5.0)
 Zero-dependency Python 3 + SQLite (WAL) backend for syncing VR playtime across
 Meta Quest, PICO, and PCVR streaming companions.
 
@@ -9,6 +9,7 @@ Features:
 - Versioned sync and explicit PCVR account binding
 - Cross-platform game unification (Quest + PICO + Steam/PCVR merged into one game with per-platform breakdown)
 - Dual-layer history: exact play_sessions (heatmap) + legacy_baselines (multi-year totals)
+- Opt-in, revocable read-only profiles for sharing playtime
 - Optional VRTIME_SYNC_TOKEN support for headless CLI scripts
 """
 
@@ -39,11 +40,24 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-APP_VERSION = "1.4.0"
+if __package__:
+    from .share_qr import normalize_origin, qr_png
+else:
+    from share_qr import normalize_origin, qr_png
+
+APP_VERSION = "1.5.0"
 DISCOVERY_MAGIC = b"VRTIME_DISCOVER_V1"
 DEFAULT_DISCOVERY_PORT = 8788
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
+PROFILE_DAYS = 182
+WEB_ASSETS = {
+    "profile.css": "text/css", "mobile.css": "text/css",
+    "profile.js": "text/javascript", "mobile.js": "text/javascript",
+    "share.js": "text/javascript",
+    "sw.js": "text/javascript", "icon.svg": "image/svg+xml",
+    "manifest.webmanifest": "application/manifest+json",
+}
 
 LEGACY_USER_ID = "legacy-default"
 PBKDF2_ITERATIONS = 200_000
@@ -309,6 +323,13 @@ class VRTimeStore:
                     revoked INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_tokens_user ON auth_tokens(user_id, revoked);
+
+                CREATE TABLE IF NOT EXISTS profile_shares (
+                    user_id TEXT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+                    token TEXT UNIQUE NOT NULL,
+                    display_name TEXT NOT NULL,
+                    show_times INTEGER NOT NULL DEFAULT 0
+                );
 
                 CREATE TABLE IF NOT EXISTS pairing_codes (
                     code TEXT PRIMARY KEY,
@@ -711,6 +732,55 @@ class VRTimeStore:
         t_hash = hash_token(raw_token)
         with self._lock, self._connect() as conn:
             conn.execute("UPDATE auth_tokens SET revoked = 1 WHERE token_hash = ?", (t_hash,))
+
+    # A share link can only select a public projection. It is never a login token.
+    def get_share(self, user_id: str) -> dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM profile_shares WHERE user_id = ?", (user_id,)).fetchone()
+        if not row:
+            return {"enabled": False}
+        return {"enabled": True, "token": row["token"], "displayName": row["display_name"],
+                "showTimes": bool(row["show_times"])}
+
+    def set_share(self, user_id: str, settings: dict[str, Any]) -> dict[str, Any]:
+        name = settings.get("displayName")
+        show_times = settings.get("showTimes", False)
+        rotate = settings.get("rotate", False)
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 32 or not name.strip().isprintable():
+            raise ValueError("公开昵称需为 1–32 个可显示字符")
+        if not isinstance(show_times, bool) or not isinstance(rotate, bool):
+            raise ValueError("showTimes 和 rotate 需为布尔值")
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO profile_shares (user_id, token, display_name, show_times)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    token = CASE WHEN ? THEN excluded.token ELSE profile_shares.token END,
+                    display_name = excluded.display_name, show_times = excluded.show_times
+                """,
+                (user_id, secrets.token_urlsafe(24), name.strip(), show_times, rotate),
+            )
+            token = conn.execute("SELECT token FROM profile_shares WHERE user_id = ?", (user_id,)).fetchone()[0]
+        return {"enabled": True, "token": token, "displayName": name.strip(), "showTimes": show_times}
+
+    def revoke_share(self, user_id: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM profile_shares WHERE user_id = ?", (user_id,))
+
+    def _lookup_share(self, token: str) -> sqlite3.Row | None:
+        with self._lock, self._connect() as conn:
+            return conn.execute("SELECT * FROM profile_shares WHERE token = ?", (token,)).fetchone()
+
+    def has_share(self, token: str) -> bool:
+        return self._lookup_share(token) is not None
+
+    def get_public_profile(self, token: str, date: str | None = None) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._lookup_share(token)
+            if not row:
+                return None
+            return self.get_profile(row["user_id"], row["display_name"], bool(row["show_times"]), date)
 
     # ------------------------------------------------------------------
     # Custom Cross-Platform Game Aliases (per user)
@@ -1523,6 +1593,14 @@ class VRTimeStore:
         today_override: str | None = None,
         user_id: str = LEGACY_USER_ID,
     ) -> dict[str, Any]:
+        stats = self._overview_stats(platform, category, days, today_override, user_id)
+        stats["topApps"] = self.get_apps(platform=platform, category=category, user_id=user_id)[:8]
+        stats["devices"] = self.list_devices(user_id=user_id)
+        return stats
+
+    def _overview_stats(
+        self, platform: str, category: str, days: int, today_override: str | None, user_id: str,
+    ) -> dict[str, Any]:
         days = max(7, min(days, 366))
         today_str = today_override or ms_to_local_date(now_ms(), self.tz_offset_minutes)
         today_date = dt.date.fromisoformat(today_str)
@@ -1609,8 +1687,6 @@ class VRTimeStore:
         lifetime_stream_ms = exact_stream_ms + legacy_stream_ms
         streaming_share = lifetime_stream_ms * 100 // lifetime_ms if lifetime_ms > 0 else 0
 
-        top_apps = self.get_apps(platform=platform, category=category, user_id=user_id)[:8]
-
         return {
             "today": today_str,
             "startDate": start_str,
@@ -1631,8 +1707,54 @@ class VRTimeStore:
                 "longestStreak": longest_streak,
             },
             "heatmap": [day_map[k] for k in sorted(day_map.keys())],
-            "topApps": top_apps,
-            "devices": self.list_devices(user_id=user_id),
+        }
+
+    @staticmethod
+    def _profile_app_name(app: dict[str, Any]) -> str:
+        # Missing titles fall back to a package name in the private dashboard.
+        name = app["appName"]
+        if app["canonicalId"].startswith("pkg:") and name.lower() == app["canonicalId"][4:124]:
+            return "未命名应用"
+        return name
+
+    def get_profile(
+        self, user_id: str, display_name: str, show_times: bool, date: str | None = None,
+    ) -> dict[str, Any]:
+        # Explicit field lists keep new private metadata out of the public API.
+        today = _local_time(now_ms(), self.tz_offset_minutes).date()
+        if date is not None:
+            try:
+                day = dt.date.fromisoformat(date)
+                if day.isoformat() != date or not 0 <= (today - day).days < PROFILE_DAYS:
+                    raise ValueError
+            except ValueError:
+                raise ValueError(f"请选择最近 {PROFILE_DAYS} 天内的日期（YYYY-MM-DD）") from None
+            details = self.get_day_sessions(date, user_id=user_id)
+            apps = []
+            for app in details["apps"]:
+                # Android daily and Windows SRUM hourly buckets lack exact start/end times.
+                sessions = [
+                    {k: s[k] for k in ("startTimeMs", "endTimeMs", "durationMs", "platform")}
+                    for s in app["sessions"] if show_times and not s["sessionId"].startswith(("daily-agg:", "srum:"))
+                ]
+                apps.append({"appName": self._profile_app_name(app), "totalMs": app["totalMs"],
+                             "sessions": sessions})
+            return {"date": date, "tzOffsetMinutes": self.tz_offset_minutes, "showTimes": show_times,
+                    "totalMs": details["totalMs"], "apps": apps}
+
+        with self._lock:
+            stats = self._overview_stats("all", "all", PROFILE_DAYS, today.isoformat(), user_id)
+            ranking = self.get_apps(user_id=user_id)
+        summary_keys = ("todayMs", "todaySessions", "last7DaysMs", "windowMs", "legacyMs", "legacyCount",
+                        "totalMs", "streamingMs", "standaloneMs", "streamingSharePct", "activeDays",
+                        "currentStreak", "longestStreak")
+        app_keys = ("totalMs", "sessionCount", "lastDate", "legacyMs", "picoMs", "questMs", "pcvrMs", "androidMs")
+        return {
+            "displayName": display_name, "showTimes": show_times, "tzOffsetMinutes": self.tz_offset_minutes,
+            "today": stats["today"], "startDate": stats["startDate"],
+            "summary": {k: stats["summary"][k] for k in summary_keys},
+            "heatmap": [{k: b[k] for k in ("date", "totalMs", "sessionCount")} for b in stats["heatmap"]],
+            "apps": [{"appName": self._profile_app_name(a), **{k: a[k] for k in app_keys}} for a in ranking],
         }
 
     def get_day_sessions(
@@ -2232,7 +2354,8 @@ class PCVRAutoWatcher:
 
 
 class VRTimeHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    # SO_REUSEADDR on Windows lets two live VRTime processes accept the same port.
+    allow_reuse_address = os.name != "nt"
 
     def __init__(
         self,
@@ -2244,6 +2367,11 @@ class VRTimeHTTPServer(ThreadingHTTPServer):
     ) -> None:
         self.store = store
         self.sync_token = sync_token
+        public_url = os.environ.get("VRTIME_PUBLIC_URL", "").strip()
+        try:
+            self.public_url = normalize_origin(public_url) if public_url else ""
+        except ValueError as exc:
+            raise ValueError("VRTIME_PUBLIC_URL 必须填写 HTTP 或 HTTPS 服务根地址，如 https://vr.example.com") from exc
         self.emulator = emulator or EmulatorBridge(enabled=False)
         self.pcvr_watcher = pcvr_watcher
         super().__init__(server_address, VRTimeRequestHandler)
@@ -2255,7 +2383,9 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         if os.environ.get("VRTIME_QUIET_LOGS") == "1":
             return
-        sys.stderr.write(f"[VRTime] {self.address_string()} - {format % args}\n")
+        # A profile URL grants access. Don't keep working copies in the access log.
+        message = re.sub(r"(/p/|/api/v1/public/)[A-Za-z0-9_-]+", r"\1[hidden]", format % args)
+        sys.stderr.write(f"[VRTime] {self.address_string()} - {message}\n")
 
     def _send_cors_headers(self) -> None:
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -2264,20 +2394,38 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status: int, body: dict[str, Any] | list[Any]) -> None:
         raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        self._send_bytes(status, raw, "application/json; charset=utf-8")
+
+    def _send_share(self, settings: dict[str, Any]) -> None:
+        if self.server.public_url:
+            settings["publicUrl"] = self.server.public_url
+        self._send_json(HTTPStatus.OK, settings)
+
+    def _send_bytes(self, status: int, raw: bytes, content_type: str) -> None:
         self.send_response(status)
         self._send_cors_headers()
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Robots-Tag", "noindex")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
 
-    def _send_html(self, path: Path) -> None:
-        if not path.exists():
+    def _send_web_file(self, name: str, status: int = HTTPStatus.OK) -> None:
+        path = WEB_DIR / name
+        if not path.is_file():
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Dashboard asset not found"})
             return
         raw = path.read_bytes()
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", WEB_ASSETS.get(name, "text/html") + "; charset=utf-8")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store" if name == "profile.html" else "no-cache")
+        if name == "profile.html":
+            self.send_header("X-Robots-Tag", "noindex, nofollow")
+        if name == "sw.js":
+            self.send_header("Service-Worker-Allowed", "/mobile/")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -2298,6 +2446,16 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
         if self.server.sync_token and hmac.compare_digest(raw_token.encode(), self.server.sync_token.encode()):
             return self.server.store.get_legacy_user()
         return None
+
+    def _require_user(self, path: str) -> dict[str, Any] | None:
+        user = self._resolve_user()
+        if not user:
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "请先登录账号或提供有效的登录凭证"})
+            return None
+        if user["isLegacy"] and path.startswith(("/api/v1/share", "/api/v1/me/profile")):
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "请使用个人账号"})
+            return None
+        return user
 
     def _is_local_pcvr_request(self) -> bool:
         # A local reverse proxy also connects over loopback. Require a direct
@@ -2338,14 +2496,44 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
 
         if path in {"/", "/index.html"}:
-            self._send_html(WEB_DIR / "index.html")
+            self._send_web_file("index.html")
+            return
+
+        if path in {"/mobile", "/mobile/"}:
+            self._send_web_file("mobile.html")
+            return
+
+        if path.startswith("/assets/") and path[8:] in WEB_ASSETS:
+            self._send_web_file(path[8:])
+            return
+
+        if path.startswith("/p/"):
+            token = path[3:]
+            valid = re.fullmatch(r"[A-Za-z0-9_-]{32}", token) and self.server.store.has_share(token)
+            self._send_web_file("profile.html", HTTPStatus.OK if valid else HTTPStatus.NOT_FOUND)
+            return
+
+        if path.startswith("/api/v1/public/"):
+            match = re.fullmatch(r"/api/v1/public/([A-Za-z0-9_-]{32})(/day)?", path)
+            data = None
+            if match:
+                date = (qs.get("date") or [""])[0] if match[2] else None
+                try:
+                    data = self.server.store.get_public_profile(match[1], date)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+            if data is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "分享链接不存在或已失效"})
+            else:
+                self._send_json(HTTPStatus.OK, data)
             return
 
         if path in {"/emulator", "/emulator.html"}:
             if not self.server.emulator.enabled:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Emulator bridge disabled"})
                 return
-            self._send_html(WEB_DIR / "emulator.html")
+            self._send_web_file("emulator.html")
             return
 
         if path == "/api/v1/emulator/status":
@@ -2387,14 +2575,18 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
             return
 
-        user = self._resolve_user()
+        user = self._require_user(path)
         if not user:
-            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "请先登录账号或提供有效的登录凭证"})
             return
         uid = user["userId"]
 
         try:
-            if path == "/api/v1/auth/me":
+            if path == "/api/v1/share":
+                self._send_share(self.server.store.get_share(uid))
+            elif path in {"/api/v1/me/profile", "/api/v1/me/profile/day"}:
+                date = (qs.get("date") or [""])[0] if path.endswith("/day") else None
+                self._send_json(HTTPStatus.OK, self.server.store.get_profile(uid, user["displayName"], True, date))
+            elif path == "/api/v1/auth/me":
                 devices = self.server.store.list_devices(user_id=uid)
                 self._send_json(HTTPStatus.OK, {"user": user, "deviceCount": len(devices)})
             elif path == "/api/v1/sync/pull":
@@ -2520,15 +2712,23 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
             return
 
-        user = self._resolve_user()
+        user = self._require_user(path)
         if not user:
-            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "请先登录账号或提供有效的登录凭证"})
             return
         uid = user["userId"]
 
         try:
             body = self._read_json_body()
-            if path == "/api/v1/auth/logout":
+            if path == "/api/v1/share":
+                self._send_share(self.server.store.set_share(uid, body))
+            elif path == "/api/v1/share/qr":
+                share = self.server.store.get_share(uid)
+                if not share["enabled"] or ("token" in body and body["token"] != share["token"]):
+                    self._send_json(HTTPStatus.CONFLICT, {"error": "分享已关闭或链接已更换，请刷新后重试"})
+                    return
+                origin = self.server.public_url or body.get("origin")
+                self._send_bytes(HTTPStatus.OK, qr_png(origin, share["token"]), "image/png")
+            elif path == "/api/v1/auth/logout":
                 self.server.store.revoke_token(self._extract_bearer())
                 self._send_json(HTTPStatus.OK, {"ok": True})
             elif path == "/api/v1/games/aliases":
@@ -2589,13 +2789,15 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = parse_qs(parsed.query)
 
-        user = self._resolve_user()
+        user = self._require_user(path)
         if not user:
-            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "请先登录账号或提供有效的登录凭证"})
             return
         uid = user["userId"]
 
-        if path == "/api/v1/games/aliases":
+        if path == "/api/v1/share":
+            self.server.store.revoke_share(uid)
+            self._send_share({"enabled": False})
+        elif path == "/api/v1/games/aliases":
             pkg = (qs.get("package") or [""])[0]
             removed = self.server.store.delete_alias(uid, pkg)
             self._send_json(HTTPStatus.OK, {"removed": removed, "aliases": self.server.store.list_aliases(uid)})
