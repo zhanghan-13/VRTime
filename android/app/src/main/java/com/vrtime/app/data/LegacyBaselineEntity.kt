@@ -1,5 +1,6 @@
 package com.vrtime.app.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -25,7 +26,12 @@ data class LegacyBaselineEntity(
     val source: String,
     val note: String,
     val updatedAtMs: Long,
-    val synced: Boolean
+    val synced: Boolean,
+    @ColumnInfo(defaultValue = "0") val revision: Long = 0,
+    @ColumnInfo(defaultValue = "0") val deleted: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val cumulativeMs: Long = 0,
+    @ColumnInfo(defaultValue = "0") val coveredFromMs: Long = 0,
+    @ColumnInfo(defaultValue = "0") val coveredUntilMs: Long = 0
 )
 
 fun LegacyBaselineEntity.toDomain(): LegacyBaseline = LegacyBaseline(
@@ -38,7 +44,12 @@ fun LegacyBaselineEntity.toDomain(): LegacyBaseline = LegacyBaseline(
     source = LegacySource.fromApi(source),
     note = note,
     updatedAtMs = updatedAtMs,
-    synced = synced
+    synced = synced,
+    revision = revision,
+    deleted = deleted,
+    cumulativeMs = cumulativeMs,
+    coveredFromMs = coveredFromMs,
+    coveredUntilMs = coveredUntilMs
 )
 
 fun LegacyBaseline.toEntity(syncedOverride: Boolean = synced): LegacyBaselineEntity = LegacyBaselineEntity(
@@ -51,5 +62,10 @@ fun LegacyBaseline.toEntity(syncedOverride: Boolean = synced): LegacyBaselineEnt
     source = source.apiValue,
     note = note,
     updatedAtMs = updatedAtMs,
-    synced = syncedOverride
+    synced = syncedOverride,
+    revision = revision,
+    deleted = deleted,
+    cumulativeMs = cumulativeMs,
+    coveredFromMs = coveredFromMs,
+    coveredUntilMs = coveredUntilMs
 )

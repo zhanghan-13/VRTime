@@ -15,6 +15,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -38,6 +39,9 @@ data class ImportedBundle(
 )
 
 object DataExporter {
+
+    // Match VRTimeStore._millis, including room for timezone conversion near year 9999.
+    private const val MILLIS_LIMIT = 253_402_214_400_000L
 
     private val fileTimestampFmt: DateTimeFormatter =
         DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss", Locale.US)
@@ -66,14 +70,16 @@ object DataExporter {
         sessions: List<PlaySession>,
         baselines: List<LegacyBaseline> = emptyList()
     ): String {
+        val activeSessions = sessions.filterNot { it.deleted }.sortedBy { it.startTimeMs }
+        val activeBaselines = baselines.filter { it.canExport(ExportFormat.JSON) }.sortedByDescending { it.durationMs }
         val root = JSONObject().apply {
             put("app", "VRTime")
             put("schemaVersion", 2)
             put("exportedAtMs", System.currentTimeMillis())
-            put("sessionCount", sessions.size)
-            put("baselineCount", baselines.size)
+            put("sessionCount", activeSessions.size)
+            put("baselineCount", activeBaselines.size)
             put("sessions", JSONArray().apply {
-                for (s in sessions.sortedBy { it.startTimeMs }) {
+                for (s in activeSessions) {
                     put(JSONObject().apply {
                         put("sessionId", s.sessionId)
                         put("localDate", s.localDate)
@@ -91,7 +97,7 @@ object DataExporter {
                 }
             })
             put("baselines", JSONArray().apply {
-                for (b in baselines.sortedByDescending { it.durationMs }) {
+                for (b in activeBaselines) {
                     put(JSONObject().apply {
                         put("baselineId", b.baselineId)
                         put("platform", b.platform.apiValue)
@@ -102,6 +108,11 @@ object DataExporter {
                         put("source", b.source.apiValue)
                         put("note", b.note)
                         put("updatedAtMs", b.updatedAtMs)
+                        if (b.cumulativeMs > 0) {
+                            put("cumulativeMs", b.cumulativeMs)
+                            put("coveredFromMs", b.coveredFromMs)
+                            put("coveredUntilMs", b.coveredUntilMs)
+                        }
                     })
                 }
             })
@@ -117,7 +128,7 @@ object DataExporter {
         val sb = StringBuilder()
         sb.append('\uFEFF')
         sb.appendLine("记录类型,日期,应用名称,包名,分类,设备平台,设备名称/来源,开始时间,结束时间,时长(分钟),备注/串流客户端")
-        for (s in sessions.sortedBy { it.startTimeMs }) {
+        for (s in sessions.filterNot { it.deleted }.sortedBy { it.startTimeMs }) {
             val startStr = Instant.ofEpochMilli(s.startTimeMs).atZone(zoneId).format(clockFmt)
             val endStr = Instant.ofEpochMilli(s.endTimeMs).atZone(zoneId).format(clockFmt)
             val mins = String.format(Locale.US, "%.1f", s.durationMs / 60_000.0)
@@ -136,7 +147,7 @@ object DataExporter {
             ).joinToString(",") { csvEscape(it) }
             sb.appendLine(row)
         }
-        for (b in baselines.sortedByDescending { it.durationMs }) {
+        for (b in baselines.filter { it.canExport(ExportFormat.CSV) }.sortedByDescending { it.durationMs }) {
             val mins = String.format(Locale.US, "%.1f", b.durationMs / 60_000.0)
             val row = listOf(
                 "历史存量",
@@ -156,36 +167,56 @@ object DataExporter {
         return sb.toString()
     }
 
+    private fun LegacyBaseline.canExport(format: ExportFormat): Boolean =
+        !deleted && (durationMs > 0 || (format == ExportFormat.JSON && source == LegacySource.STEAM_IMPORT &&
+            durationMs == 0L && cumulativeMs > 0L && coveredUntilMs > coveredFromMs))
+
+    // optLong silently truncates fractions and substitutes zero for malformed values.
+    private fun JSONObject.millis(key: String, default: Long? = null): Long? {
+        if (!has(key)) return default
+        val value = opt(key)?.toString()?.trim()?.toLongOrNull() ?: return null
+        return value.takeIf { it in 0L until MILLIS_LIMIT }
+    }
+
+    private fun JSONObject.text(key: String): String = (opt(key) as? String)?.trim().orEmpty()
+
+    private fun JSONObject.deletionFlag(): Boolean? = when (opt("deleted")?.toString()) {
+        null, "false", "0" -> false
+        "true", "1" -> true
+        else -> null
+    }
+
     fun parseBackupJson(rawJson: String): ImportedBundle {
         val root = JSONObject(rawJson)
         val sessions = mutableListOf<PlaySession>()
         val baselines = mutableListOf<LegacyBaseline>()
+        val exportedAt = root.millis("exportedAtMs") ?: System.currentTimeMillis()
 
         val sessionsArr = root.optJSONArray("sessions") ?: JSONArray()
         for (i in 0 until sessionsArr.length()) {
             val obj = sessionsArr.optJSONObject(i) ?: continue
-            val sid = obj.optString("sessionId").trim()
-            val pkg = obj.optString("packageName").trim()
-            val startMs = obj.optLong("startTimeMs", 0L)
-            val durMs = obj.optLong("durationMs", 0L)
-            val localDate = obj.optString("localDate").trim()
-            if (sid.isEmpty() || pkg.isEmpty() || startMs <= 0L || durMs <= 0L || localDate.length != 10) {
-                continue
-            }
-            val endMs = obj.optLong("endTimeMs", startMs + durMs).coerceAtLeast(startMs + durMs)
+            if (obj.deletionFlag() != false) continue
+            val sid = obj.text("sessionId")
+            val pkg = obj.text("packageName")
+            val startMs = obj.millis("startTimeMs") ?: continue
+            val durMs = obj.millis("durationMs") ?: continue
+            if (sid.isEmpty() || pkg.isEmpty() || startMs == 0L || durMs == 0L || startMs + durMs >= MILLIS_LIMIT) continue
+            val localDate = obj.text("localDate")
+            if (localDate.length != 10 || runCatching { LocalDate.parse(localDate).year }.getOrDefault(0) <= 0) continue
+            val endMs = obj.millis("endTimeMs", startMs + durMs) ?: continue
             sessions += PlaySession(
                 sessionId = sid,
-                deviceId = obj.optString("deviceId", "imported").ifBlank { "imported" },
-                deviceName = obj.optString("deviceName", "导入记录").ifBlank { "导入记录" },
+                deviceId = obj.text("deviceId").ifBlank { "imported" },
+                deviceName = obj.text("deviceName").ifBlank { "导入记录" },
                 platform = DevicePlatform.fromApi(obj.optString("platform", "android")),
                 packageName = pkg,
-                appName = obj.optString("appName", pkg).ifBlank { pkg },
+                appName = obj.text("appName").ifBlank { pkg },
                 category = AppCategory.fromApi(obj.optString("category", "standalone")),
                 startTimeMs = startMs,
-                endTimeMs = endMs,
+                endTimeMs = maxOf(endMs, startMs + durMs),
                 durationMs = durMs,
                 localDate = localDate,
-                streamingClient = obj.optString("streamingClient", ""),
+                streamingClient = obj.text("streamingClient"),
                 synced = false
             )
         }
@@ -193,20 +224,34 @@ object DataExporter {
         val baselinesArr = root.optJSONArray("baselines") ?: JSONArray()
         for (i in 0 until baselinesArr.length()) {
             val obj = baselinesArr.optJSONObject(i) ?: continue
-            val bid = obj.optString("baselineId").trim()
-            val pkg = obj.optString("packageName").trim()
-            val durMs = obj.optLong("durationMs", 0L)
-            if (bid.isEmpty() || pkg.isEmpty() || durMs <= 0L) continue
+            val bid = obj.text("baselineId")
+            val pkg = obj.text("packageName")
+            if (bid.isEmpty() || pkg.isEmpty()) continue
+            val deleted = obj.deletionFlag() ?: continue
+            val durMs = obj.millis("durationMs") ?: continue
+            val cumulative = obj.millis("cumulativeMs", 0L) ?: continue
+            val from = obj.millis("coveredFromMs", 0L) ?: continue
+            val until = obj.millis("coveredUntilMs", 0L) ?: continue
+            val updatedAt = obj.millis("updatedAtMs", exportedAt) ?: continue
+            if (cumulative > 0L && (until <= from || durMs > cumulative)) continue
+            val source = LegacySource.fromApi(obj.text("source"))
+            // A covered Steam snapshot is hidden in old server responses, but its total
+            // remains authoritative. Actual deletions have no cumulative amount.
+            val covered = source == LegacySource.STEAM_IMPORT && durMs == 0L && cumulative > 0L
+            if ((deleted || durMs == 0L) && !covered) continue
             baselines += LegacyBaseline(
                 baselineId = bid,
                 platform = DevicePlatform.fromApi(obj.optString("platform", "android")),
                 packageName = pkg,
-                appName = obj.optString("appName", pkg).ifBlank { pkg },
+                appName = obj.text("appName").ifBlank { pkg },
                 category = AppCategory.fromApi(obj.optString("category", "standalone")),
                 durationMs = durMs,
-                source = LegacySource.fromApi(obj.optString("source", "manual")),
-                note = obj.optString("note", ""),
-                updatedAtMs = obj.optLong("updatedAtMs", System.currentTimeMillis()),
+                source = source,
+                note = obj.text("note"),
+                updatedAtMs = updatedAt,
+                cumulativeMs = cumulative,
+                coveredFromMs = from,
+                coveredUntilMs = until,
                 synced = false
             )
         }
@@ -218,7 +263,9 @@ object DataExporter {
         val text = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
             it.readText()
         } ?: throw IllegalStateException("无法读取所选文件")
-        parseBackupJson(text)
+        parseBackupJson(text).also {
+            require(it.sessions.isNotEmpty() || it.baselines.isNotEmpty()) { "备份中没有可恢复的有效记录" }
+        }
     }
 
     private fun csvEscape(value: String): String {
@@ -258,8 +305,8 @@ object DataExporter {
             ExportOutcome(
                 fileName = fileName,
                 displayPath = "Download/VRTime/$fileName",
-                sessionCount = sessions.size,
-                baselineCount = baselines.size,
+                sessionCount = sessions.count { !it.deleted },
+                baselineCount = baselines.count { it.canExport(format) },
                 format = format
             )
         } else {
@@ -272,8 +319,8 @@ object DataExporter {
             ExportOutcome(
                 fileName = fileName,
                 displayPath = outFile.absolutePath,
-                sessionCount = sessions.size,
-                baselineCount = baselines.size,
+                sessionCount = sessions.count { !it.deleted },
+                baselineCount = baselines.count { it.canExport(format) },
                 format = format
             )
         }
@@ -293,8 +340,8 @@ object DataExporter {
         ExportOutcome(
             fileName = uri.lastPathSegment?.substringAfterLast('/') ?: defaultFileName(format),
             displayPath = uri.lastPathSegment ?: "已保存到所选位置",
-            sessionCount = sessions.size,
-            baselineCount = baselines.size,
+            sessionCount = sessions.count { !it.deleted },
+            baselineCount = baselines.count { it.canExport(format) },
             format = format
         )
     }

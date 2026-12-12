@@ -7,6 +7,7 @@ import com.vrtime.app.model.GameAlias
 import com.vrtime.app.model.LegacyBaseline
 import com.vrtime.app.model.LegacySource
 import com.vrtime.app.model.PlaySession
+import com.vrtime.app.model.SyncConfig
 import com.vrtime.app.tracking.RawAggregateTotal
 import com.vrtime.app.tracking.RawDailyBucket
 import com.vrtime.app.tracking.RawEventType
@@ -716,5 +717,318 @@ class SessionAggregatorTest {
         assertEquals(2, groups[1].platformCount)
         assertEquals(20 * 60_000L, groups[1].questMs)
         assertEquals(25 * 60_000L, groups[1].pcvrMs)
+    }
+
+    private val config = SyncConfig(deviceId = "q3", deviceName = "Quest 3")
+    private val pkg = "com.beatgames.beatsaber"
+    private val minute = 60_000L
+    private val start = LocalDate.of(2026, 12, 4).atTime(10, 0).atZone(shanghai).toInstant().toEpochMilli()
+
+    private fun play(minutes: Int, offset: Int = 0): PlaySession {
+        val at = start + offset * minute
+        return PlaySession(
+            sessionId = "q3:$pkg:$at",
+            deviceId = config.deviceId,
+            deviceName = config.deviceName,
+            platform = config.platform,
+            packageName = pkg,
+            appName = "Beat Saber",
+            category = AppCategory.STANDALONE,
+            startTimeMs = at,
+            endTimeMs = at + minutes * minute,
+            durationMs = minutes * minute,
+            localDate = "2026-12-04"
+        )
+    }
+
+    @Test
+    fun historyUsesFinalSessionThenRecalculatesAndClearsRemainder() {
+        val hour = RawAggregateTotal(pkg, 60 * minute, start, start + 60 * minute)
+        val scan = SessionAggregator.reconcileHeadsetHistory(
+            config, listOf(play(10).copy(synced = true, revision = 8)), emptyList(), listOf(play(30)),
+            aggregateTotals = listOf(hour), nowMs = start + 70 * minute
+        )
+        val exact = scan.sessionsToUpsert.single()
+        assertEquals(8L, exact.revision)
+        assertEquals(30 * minute, exact.durationMs)
+        val baseline = scan.baselinesToUpsert.single()
+        assertEquals(30 * minute, baseline.durationMs)
+        assertEquals(60 * minute, SessionAggregator.computeSummary(listOf(exact), listOf(baseline)).totalMs)
+
+        val repeat = SessionAggregator.reconcileHeadsetHistory(
+            config, listOf(exact.copy(synced = true)), listOf(baseline.copy(synced = true, revision = 11)),
+            listOf(play(30)), aggregateTotals = listOf(hour), nowMs = start + 80 * minute
+        )
+        assertTrue(repeat.sessionsToUpsert.isEmpty())
+        assertTrue(repeat.baselinesToUpsert.isEmpty())
+        assertTrue(repeat.obsoleteBaselineIds.isEmpty())
+
+        val finished = SessionAggregator.reconcileHeadsetHistory(
+            config, listOf(exact), listOf(baseline), listOf(play(60)), nowMs = start + 90 * minute
+        )
+        assertEquals(listOf(baseline.baselineId), finished.obsoleteBaselineIds)
+        assertTrue(finished.baselinesToUpsert.isEmpty())
+        assertEquals(60 * minute, finished.sessionsToUpsert.single().durationMs)
+    }
+
+    @Test
+    fun historyRescanRespectsExplicitRemovalsButRefreshesConsumedBalances() {
+        val bucket = RawAggregateTotal(pkg, 60 * minute, start, start + 60 * minute)
+        fun scan(baselines: List<LegacyBaseline>) = SessionAggregator.reconcileHeadsetHistory(
+            config, emptyList(), baselines, emptyList(), aggregateTotals = listOf(bucket), nowMs = start + 70 * minute
+        )
+        val baseline = scan(emptyList()).baselinesToUpsert.single()
+        val removed = baseline.copy(deleted = true)
+        assertTrue(scan(listOf(removed)).baselinesToUpsert.isEmpty())
+        assertEquals(baseline, scan(listOf(removed.copy(durationMs = 0))).baselinesToUpsert.single())
+    }
+
+    @Test
+    fun dailyBalancesShrinkOnlyWhenPriorActivityIsRecovered() {
+        val bucket = RawDailyBucket(pkg, "2026-12-04", start, start + 240 * minute, 60 * minute)
+        val initial = SessionAggregator.reconcileHeadsetHistory(
+            config, emptyList(), emptyList(), emptyList(), dailyBuckets = listOf(bucket)
+        ).dailyFallbackSessions.single().copy(synced = true, revision = 12)
+        // The daily estimate lives around 13:00–14:00. The activity recovered at 10:00 is still part of it.
+        val partial = SessionAggregator.reconcileHeadsetHistory(
+            config, listOf(initial), emptyList(), listOf(play(30))
+        )
+        val balance = partial.sessionsToUpsert.single { it.sessionId == initial.sessionId }
+        assertEquals(12L, balance.revision)
+        assertEquals(30 * minute, balance.durationMs)
+        assertEquals(60 * minute, partial.sessionsToUpsert.sumOf { it.durationMs })
+
+        val rescanned = SessionAggregator.reconcileHeadsetHistory(
+            config, partial.sessionsToUpsert, emptyList(), listOf(play(30)), dailyBuckets = listOf(bucket)
+        )
+        assertTrue(rescanned.sessionsToUpsert.isEmpty())
+        assertEquals(30 * minute, rescanned.dailyFallbackSessions.single().durationMs)
+        val newer = SessionAggregator.reconcileHeadsetHistory(
+            config, partial.sessionsToUpsert, emptyList(), listOf(play(15, 300))
+        )
+        assertEquals(listOf(play(15, 300)), newer.sessionsToUpsert)
+        assertTrue(newer.obsoleteSessionIds.isEmpty())
+
+        val complete = SessionAggregator.reconcileHeadsetHistory(
+            config, partial.sessionsToUpsert, emptyList(), listOf(play(60)), dailyBuckets = listOf(bucket)
+        )
+        assertEquals(listOf(initial.sessionId), complete.obsoleteSessionIds)
+        assertTrue(complete.dailyFallbackSessions.isEmpty())
+    }
+
+    @Test
+    fun repeatedDailyScanKeepsActivityAfterTheLastUsageSnapshot() {
+        val bucket = RawDailyBucket(pkg, "2026-12-04", start, start + 240 * minute, 60 * minute)
+        val scan = SessionAggregator.reconcileHeadsetHistory(
+            config, emptyList(), emptyList(), listOf(play(30), play(15, 300)), dailyBuckets = listOf(bucket)
+        )
+        assertEquals(30 * minute, scan.dailyFallbackSessions.single().durationMs)
+        assertEquals(75 * minute, scan.sessionsToUpsert.sumOf { it.durationMs })
+        val repeat = SessionAggregator.reconcileHeadsetHistory(
+            config, scan.sessionsToUpsert, emptyList(), listOf(play(30), play(15, 300)), dailyBuckets = listOf(bucket)
+        )
+        assertTrue(repeat.sessionsToUpsert.isEmpty() && repeat.obsoleteSessionIds.isEmpty())
+    }
+
+    @Test
+    fun resumedActivityCanStopEvenIfItsEarlierPauseHadNoStop() {
+        val sessions = SessionAggregator.buildSessionsFromEvents(
+            listOf(
+                RawUsageEvent(pkg, start, RawEventType.FOREGROUND, "Game"),
+                RawUsageEvent(pkg, start + minute, RawEventType.BACKGROUND, "Game"),
+                RawUsageEvent(pkg, start + 2 * minute, RawEventType.FOREGROUND, "Game"),
+                RawUsageEvent(pkg, start + 3 * minute, RawEventType.STOPPED, "Game")
+            ),
+            "q3", "Quest 3", config.platform, { it }, zoneId = shanghai, closeActiveAtMs = start + 60 * minute
+        )
+        assertEquals(listOf(minute, minute), sessions.map { it.durationMs })
+    }
+
+    @Test
+    fun partialEarlierSnapshotDoesNotDropTheTailOfAnArchivedYear() {
+        val annual = SessionAggregator.reconcileHeadsetHistory(
+            config, emptyList(), emptyList(), emptyList(),
+            aggregateTotals = listOf(RawAggregateTotal(pkg, 80 * minute, start, start + 240 * minute)),
+            nowMs = start + 240 * minute
+        )
+        val earlier = listOf(RawAggregateTotal(pkg, 20 * minute, start, start + 60 * minute))
+        val months = SessionAggregator.reconcileHeadsetHistory(
+            config, emptyList(), annual.legacyBaselines, listOf(play(10, 180)),
+            aggregateTotals = earlier, nowMs = start + 260 * minute
+        )
+        assertEquals(70 * minute, months.legacyBaselines.sumOf { it.durationMs })
+        val repeat = SessionAggregator.reconcileHeadsetHistory(
+            config, months.sessionsToUpsert, months.legacyBaselines, emptyList(),
+            aggregateTotals = earlier, nowMs = start + 270 * minute
+        )
+        assertTrue(repeat.baselinesToUpsert.isEmpty() && repeat.obsoleteBaselineIds.isEmpty())
+    }
+
+    @Test
+    fun unrelatedYearsCannotMaskNewerMonthlyCoverage() {
+        fun total(minutes: Int, from: Int, until: Int) =
+            RawAggregateTotal(pkg, minutes * minute, start + from * minute, start + until * minute)
+        val prior = total(100, 0, 120)
+        val current = total(20, 120, 240)
+        val months = listOf(total(25, 120, 180), total(15, 180, 240))
+        val later = total(10, 240, 300)
+        val selected = SessionAggregator.selectAggregateTotals(months + later, listOf(prior, current))
+        assertEquals(listOf(prior) + months + later, selected)
+        assertEquals(150 * minute, selected.sumOf { it.totalForegroundMs })
+        assertEquals(listOf(prior, current), SessionAggregator.selectAggregateTotals(
+            listOf(total(15, 120, 180)), listOf(prior, current)
+        ))
+    }
+
+    @Test
+    fun aggregateWindowsPreserveExpiredHistoryAndIgnoreUnrelatedRecords() {
+        val outside = play(20, -60)
+        val first = SessionAggregator.reconcileHeadsetHistory(
+            config, listOf(outside), emptyList(), listOf(play(30)),
+            aggregateTotals = listOf(RawAggregateTotal(pkg, 100 * minute, start, start + 100 * minute)),
+            nowMs = start + 120 * minute
+        ).legacyBaselines.single()
+        assertEquals(70 * minute, first.durationMs)
+        val manual = first.copy(baselineId = "manual:quest:test", source = LegacySource.MANUAL)
+        val foreign = first.copy(baselineId = "headset:pico:$pkg")
+        val roll = SessionAggregator.reconcileHeadsetHistory(
+            config, listOf(outside, play(30)), listOf(first, manual, foreign), emptyList(),
+            aggregateTotals = listOf(RawAggregateTotal(pkg, 40 * minute, start + 120 * minute, start + 200 * minute)),
+            nowMs = start + 210 * minute
+        )
+        assertEquals(40 * minute, roll.baselinesToUpsert.single().durationMs)
+        assertTrue(roll.obsoleteBaselineIds.isEmpty())
+        assertEquals(110 * minute, roll.legacyBaselines.sumOf { it.durationMs })
+        assertEquals(160 * minute, SessionAggregator.computeSummary(listOf(outside, play(30)), roll.legacyBaselines).totalMs)
+    }
+
+    @Test
+    fun retainedMonthlyBucketsDoNotEraseEarlierPartOfYear() {
+        val annual = SessionAggregator.reconcileHeadsetHistory(
+            config, emptyList(), emptyList(), emptyList(),
+            aggregateTotals = listOf(RawAggregateTotal(pkg, 80 * minute, start, start + 240 * minute)),
+            nowMs = start + 240 * minute
+        )
+        val months = SessionAggregator.reconcileHeadsetHistory(
+            config, emptyList(), annual.legacyBaselines, emptyList(),
+            aggregateTotals = listOf(RawAggregateTotal(pkg, 20 * minute, start + 180 * minute, start + 240 * minute)),
+            nowMs = start + 260 * minute
+        )
+        assertEquals(listOf(60 * minute, 20 * minute), months.legacyBaselines.map { it.durationMs })
+        val imported = SessionAggregator.reconcileHeadsetHistory(
+            config, listOf(play(15)), months.legacyBaselines, emptyList(), recheckBaselines = true
+        )
+        assertEquals(45 * minute, imported.baselinesToUpsert.single().durationMs)
+        assertEquals(65 * minute, imported.legacyBaselines.sumOf { it.durationMs })
+    }
+
+    @Test
+    fun oldBaselineIsReplacedOnlyWhenItsPackageHasValidCoverage() {
+        val old = LegacyBaseline(
+            "headset:q3:$pkg", config.platform, pkg, "Beat Saber", AppCategory.STANDALONE,
+            30 * minute, LegacySource.HEADSET_USAGE_STATS, updatedAtMs = start + 50 * minute
+        )
+        val empty = SessionAggregator.reconcileHeadsetHistory(config, emptyList(), listOf(old), emptyList())
+        assertTrue(!empty.scanCompleted)
+        assertTrue(empty.obsoleteBaselineIds.isEmpty())
+        val migrated = SessionAggregator.reconcileHeadsetHistory(
+            config, emptyList(), listOf(old), listOf(play(60)),
+            aggregateTotals = listOf(RawAggregateTotal(pkg, 60 * minute, start, start + 60 * minute)),
+            nowMs = start + 100 * minute
+        )
+        assertTrue(migrated.scanCompleted)
+        assertEquals(listOf(old.baselineId), migrated.obsoleteBaselineIds)
+        val archived = SessionAggregator.reconcileHeadsetHistory(
+            config, emptyList(), listOf(old), listOf(play(10, 120)),
+            aggregateTotals = listOf(RawAggregateTotal(pkg, 20 * minute, start + 120 * minute, start + 180 * minute)),
+            nowMs = start + 200 * minute
+        )
+        assertEquals(40 * minute, archived.legacyBaselines.sumOf { it.durationMs })
+    }
+
+    @Test
+    fun sharedHeadsetSkipsBucketsThatCrossAccountHandover() {
+        val nextAccount = config.copy(collectFromMs = start + 30 * minute)
+        val result = SessionAggregator.reconcileHeadsetHistory(
+            nextAccount, emptyList(), emptyList(), listOf(play(15), play(5, 40)),
+            dailyBuckets = listOf(RawDailyBucket(pkg, "2026-12-04", start, start + 240 * minute, 60 * minute)),
+            aggregateTotals = listOf(RawAggregateTotal(pkg, 60 * minute, start, start + 120 * minute))
+        )
+        assertEquals(listOf(play(5, 40)), result.sessionsToUpsert)
+        assertTrue(result.dailyFallbackSessions.isEmpty())
+        assertTrue(result.legacyBaselines.isEmpty())
+    }
+
+    @Test
+    fun reclassificationAndCorrectedStopDoNotAffectOtherDevices() {
+        val old = play(30).copy(revision = 4, synced = true)
+        val pc = old.copy(sessionId = "log", deviceId = "pc", platform = DevicePlatform.PCVR)
+        val other = pc.copy(sessionId = "srum")
+        val update = old.copy(platform = DevicePlatform.PICO, category = AppCategory.STREAMING, streamingClient = "Cast")
+        val (changed, removed) = SessionAggregator.reconcileWithExisting(listOf(old, pc, other), listOf(update))
+        assertEquals(listOf(update.copy(synced = false)), changed)
+        assertTrue(removed.isEmpty())
+        val corrected = SessionAggregator.reconcileWithExisting(listOf(old), listOf(play(25))).first.single()
+        assertEquals(25 * minute, corrected.durationMs)
+        assertEquals(4L, corrected.revision)
+    }
+
+    @Test
+    fun shortMidnightPartsSurviveAndStaySeparateOnRefresh() {
+        val midnight = LocalDate.of(2026, 12, 5).atStartOfDay(shanghai).toInstant().toEpochMilli()
+        val parts = SessionAggregator.buildSessionsFromEvents(
+            listOf(
+                RawUsageEvent(pkg, midnight - 7_000L, RawEventType.FOREGROUND),
+                RawUsageEvent(pkg, midnight + 7_000L, RawEventType.BACKGROUND)
+            ),
+            "q3", "Quest 3", config.platform, { it }, zoneId = shanghai
+        )
+        assertEquals(listOf(7_000L, 7_000L), parts.map { it.durationMs })
+        val (added, removed) = SessionAggregator.reconcileWithExisting(parts, parts)
+        assertTrue(added.isEmpty() && removed.isEmpty())
+    }
+
+    @Test
+    fun longerGapWithoutSleepSeparatesSessions() {
+        val sessions = SessionAggregator.buildSessionsFromEvents(
+            listOf(
+                RawUsageEvent(pkg, start, RawEventType.FOREGROUND),
+                RawUsageEvent(pkg, start + minute, RawEventType.BACKGROUND),
+                RawUsageEvent(pkg, start + 4 * minute, RawEventType.FOREGROUND),
+                RawUsageEvent(pkg, start + 5 * minute, RawEventType.BACKGROUND)
+            ),
+            "q3", "Quest 3", config.platform, { it }, zoneId = shanghai
+        )
+        assertEquals(2, sessions.size)
+    }
+
+    @Test
+    fun preprocessedPcvrBalancesAreNotDeductedTwice() {
+        val transport = LegacyBaseline("hub", DevicePlatform.PICO, "hub", "PICO", AppCategory.STREAMING, 120 * minute)
+        val pcvr = LegacyBaseline("steam", DevicePlatform.PCVR, "steam:438100", "VRChat", AppCategory.STREAMING, 30 * minute)
+        val raw = listOf(transport, pcvr)
+        val effective = SessionAggregator.effectiveBaselinesForTotals(emptyList(), raw)
+        val summary = SessionAggregator.computeSummary(emptyList(), effective, preprocessed = true)
+        val apps = SessionAggregator.computeAppStats(emptyList(), effective, preprocessed = true)
+        assertEquals(120 * minute, summary.totalMs)
+        assertEquals(120 * minute, apps.sumOf { it.totalMs })
+        assertEquals(summary, SessionAggregator.computeSummary(emptyList(), raw))
+    }
+
+    @Test
+    fun steamBackupDeductsOnlyOverlappingPcvrActivityOnce() {
+        val baseline = LegacyBaseline(
+            "steam", DevicePlatform.PCVR, "steam:438100", "VRChat", AppCategory.STREAMING,
+            durationMs = 45 * minute, source = LegacySource.STEAM_IMPORT, cumulativeMs = 60 * minute,
+            coveredFromMs = start + 10 * minute, coveredUntilMs = start + 30 * minute
+        )
+        val pc = play(40).copy(platform = DevicePlatform.PCVR, packageName = baseline.packageName)
+        val raw = listOf(pc, pc, pc.copy(sessionId = "deleted", deleted = true), pc.copy(sessionId = "quest", platform = config.platform))
+        val result = SessionAggregator.reconcileSteamBaselines(raw, listOf(baseline))
+        assertEquals(40 * minute, result.single().durationMs)
+        assertEquals(result, SessionAggregator.reconcileSteamBaselines(raw, result))
+        val covered = SessionAggregator.reconcileSteamBaselines(raw, listOf(baseline.copy(cumulativeMs = 20 * minute)))
+        assertEquals(0L, covered.single().durationMs)
+        assertTrue(SessionAggregator.computeAppStats(emptyList(), covered).isEmpty())
     }
 }

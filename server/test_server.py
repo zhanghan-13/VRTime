@@ -2,10 +2,12 @@ import json
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import Mock
 
 from vrtime_server import (
     DISCOVERY_MAGIC,
@@ -39,9 +41,10 @@ class VRTimeServerTest(unittest.TestCase):
         method: str = "GET",
         body: dict | None = None,
         token: str | None = "DEFAULT",
+        extra_headers: dict[str, str] | None = None,
     ) -> tuple[int, dict | bytes]:
         url = f"http://127.0.0.1:{self.port}{path}"
-        headers: dict[str, str] = {}
+        headers = dict(extra_headers or {})
         effective = self.token if token == "DEFAULT" else token
         if effective:
             headers["Authorization"] = f"Bearer {effective}"
@@ -58,7 +61,8 @@ class VRTimeServerTest(unittest.TestCase):
                     return resp.status, json.loads(raw.decode("utf-8"))
                 return resp.status, raw
         except urllib.error.HTTPError as err:
-            raw = err.read()
+            with err:
+                raw = err.read()
             try:
                 return err.code, json.loads(raw.decode("utf-8"))
             except Exception:
@@ -73,6 +77,49 @@ class VRTimeServerTest(unittest.TestCase):
 
         status, _ = self._req("/api/v1/devices", token="wrong-token")
         self.assertEqual(status, 401)
+
+    def test_unconfigured_legacy_token_does_not_grant_access(self) -> None:
+        self.server.sync_token = ""
+        legacy = {"deviceId": "legacy", "baselines": [
+            {"baselineId": "old", "packageName": "game", "durationMs": 60_000}
+        ]}
+        self.store.push_sync(legacy)
+        self.assertEqual(401, self._req("/api/v1/sync/pull", token=None)[0])
+        self.assertEqual(401, self._req("/api/v1/import", "POST", legacy, None)[0])
+        self.assertEqual(401, self._req("/api/v1/export", token="expired-token")[0])
+        self.assertEqual(401, self._req("/api/v1/devices", token=None, extra_headers={"Authorization": "Basic hi"})[0])
+        token = self.store.register_user("player", "password")["token"]
+        self.assertEqual([], self._req("/api/v1/sync/pull?sinceRevision=0", token=token)[1]["baselines"])
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("UPDATE auth_tokens SET expires_at_ms = ?", (int(time.time() * 1000),))
+        conn.close()
+        self.assertEqual(401, self._req("/api/v1/auth/me", token=token)[0])
+
+    def test_import_cannot_delete_or_rewind_synced_sessions(self) -> None:
+        row = {"sessionId": "headset", "deviceId": "pico", "platform": "pico", "packageName": "game",
+               "startTimeMs": 1_760_000_000_000, "durationMs": 60_000}
+        self.store.push_sync({"deviceId": "pico", "syncVersion": 2, "sessions": [row]})
+        backup = self._req("/api/v1/export")[1]
+        prior = self.store.pull_sync(since_revision=0)["revision"]
+        self.store.push_sync({"deviceId": "pico", "syncVersion": 2,
+                              "sessions": [dict(row, durationMs=120_000, revision=prior)]})
+        revision = self.store.pull_sync(since_revision=0)["revision"]
+        for payload in (backup, {"sessions": [dict(row, deleted=True)]}):
+            status, ack = self._req("/api/v1/import", "POST", payload)
+            self.assertEqual(200, status)
+            self.assertEqual(0, ack["accepted"])
+        self.assertEqual(120_000, self.store.get_overview()["summary"]["totalMs"])
+        self.assertEqual(revision, self.store.pull_sync(since_revision=revision)["revision"])
+
+    def test_import_only_live_pc_source_can_correct_downward(self) -> None:
+        row = {"sessionId": "steamvr:steam:1:1", "deviceId": "pc-steamvr", "platform": "pcvr",
+               "packageName": "steam:1", "startTimeMs": 1_760_000_000_000, "durationMs": 120_000}
+        device = {"deviceId": "pc-steamvr", "platform": "pcvr"}
+        self.store.push_sync({"device": device, "sessions": [row]})
+        backup = {"sessions": [dict(row, durationMs=60_000)]}
+        self.assertEqual(1, self._req("/api/v1/import", "POST", backup)[1]["conflicts"])
+        self.assertEqual(1, self._req("/api/v1/import", "POST", dict(backup, device=device))[1]["accepted"])
+        self.assertEqual(60_000, self.store.get_overview()["summary"]["totalMs"])
 
     def test_multi_user_accounts_and_strict_isolation(self) -> None:
         # Register User A & User B
@@ -589,7 +636,7 @@ class VRTimeServerTest(unittest.TestCase):
         self.assertEqual(s0["durationMs"], 7_200_000)
         self.assertEqual(s1["durationMs"], 3_300_000)
 
-    def test_lan_discovery_udp_beacon_and_watcher_api(self) -> None:
+    def test_lan_discovery_udp_beacon(self) -> None:
         import socket
 
         # 1. Verify UDP LAN beacon responds with HTTP port on an ephemeral UDP port
@@ -610,30 +657,54 @@ class VRTimeServerTest(unittest.TestCase):
         finally:
             responder.stop()
 
-        # 2. Verify PCVRAutoWatcher binds single formal user and toggles cleanly via HTTP API
+    def test_pcvr_binding_requires_direct_local_owner(self) -> None:
         watcher = PCVRAutoWatcher(store=self.store, interval_sec=60, enabled=True)
         self.server.pcvr_watcher = watcher
-        try:
-            _, reg = self._req(
-                "/api/v1/auth/register",
-                method="POST",
-                token=None,
-                body={"username": "autosync_user", "password": "secret123"},
-            )
-            tok = reg["token"]
-            st_get, ws = self._req("/api/v1/pcvr/watcher", token=tok)
-            self.assertEqual(st_get, 200)
-            self.assertTrue(ws["enabled"])
-            self.assertEqual(ws["boundUser"]["username"], "autosync_user")
+        recover = Mock()
+        recover.discover_steam_roots.return_value = []
+        recover.pcvr_source_signature.return_value = ()
+        recover.recover_all_local_pcvr.return_value = ([], [], {"liveGames": ["test game"]})
+        watcher._load_recover_module = Mock(return_value=recover)
+        path = "/api/v1/pcvr/watcher"
+        scan = "/api/v1/pcvr/scan-local"
+        _, reg = self._req("/api/v1/auth/register", "POST", {"username": "owner", "password": "secret123"}, None)
+        owner = reg["token"]
+        self.assertFalse(self._req(path, token=owner)[1]["bound"])
+        self.assertEqual(403, self._req(scan, "POST", {}, owner)[0])
+        self.assertEqual(403, self._req(path, "POST", {"enabled": True})[0])  # legacy token
+        for body in ({}, {"enabled": "false"}):
+            self.assertEqual(400, self._req(path, "POST", body, owner)[0])
+        for headers in ({"X-Forwarded-For": "127.0.0.1"}, {"Forwarded": "for=localhost"},
+                        {"Host": "example.com"}, {"Origin": "https://example.com"}):
+            self.assertFalse(self._req(path, token=owner, extra_headers=headers)[1]["available"])
+            self.assertEqual(403, self._req(path, "POST", {"enabled": True}, owner, headers)[0])
 
-            st_off, ws_off = self._req(
-                "/api/v1/pcvr/watcher", method="POST", token=tok, body={"enabled": False}
-            )
-            self.assertEqual(st_off, 200)
-            self.assertFalse(ws_off["enabled"])
-        finally:
-            watcher.stop()
-            self.server.pcvr_watcher = None
+        status, ws = self._req(path, "POST", {"enabled": True}, owner)
+        self.assertEqual(200, status)
+        self.assertTrue(ws["boundToMe"])
+        self.assertEqual("owner", ws["boundUser"]["username"])
+        self.assertEqual(403, self._req(scan, "POST", {}, owner, {"X-Real-IP": "127.0.0.1"})[0])
+        recover.recover_all_local_pcvr.assert_not_called()
+        self.assertEqual(200, self._req(scan, "POST", {}, owner)[0])
+
+        self._req("/api/v1/auth/register", "POST", {"username": "other", "password": "secret123"}, None)
+        _, login = self._req("/api/v1/auth/login", "POST", {"account": "other", "password": "secret123"}, None)
+        other = login["token"]
+        _, foreign = self._req(path, token=other)
+        self.assertTrue(foreign["bound"])
+        self.assertFalse(foreign["boundToMe"])
+        self.assertIsNone(foreign["boundUser"])
+        self.assertEqual([], foreign["liveGames"])
+        self.assertEqual(403, self._req(scan, "POST", {}, other)[0])
+        for enabled in (True, False):
+            self.assertEqual(403, self._req(path, "POST", {"enabled": enabled}, other)[0])
+        recover.recover_all_local_pcvr.assert_called_once_with(include_live=True)
+        _, ws = self._req(path, "POST", {"enabled": False}, owner)
+        self.assertFalse(ws["bound"])
+        self.assertEqual(403, self._req(scan, "POST", {}, owner)[0])
+        _, rebound = self._req(path, "POST", {"enabled": True}, other)
+        self.assertTrue(rebound["enabled"])
+        self.assertEqual([], rebound["liveGames"])
 
 
 if __name__ == "__main__":

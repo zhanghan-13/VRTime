@@ -1,20 +1,316 @@
+import datetime as dt
+import io
+import json
+import os
+import sys
 import tempfile
 import unittest
+import urllib.error
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from vrtime_recover import (
+    main,
     parse_vdf_apps_playtime,
     parse_vrmonitor_standby_intervals,
+    pcvr_source_signature,
+    push_bundle,
+    recover_all_local_pcvr,
     recover_apple_health_xml,
     recover_meta_archive,
     recover_srum_csv,
     recover_steam_gameprocess_logs,
     recover_steam_local,
     recover_vrchat_logs,
+    to_ms,
 )
 
 
 class VRTimeRecoveryTests(unittest.TestCase):
+    def test_cli_reconciles_local_api_and_vrchat_without_counting_steamvr(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vdf = root / "localconfig.vdf"
+            vdf.write_text('"Steam" { "apps" { "438100" { "Playtime" "120" } } }', encoding="utf-8")
+            (root / "output_log_1.txt").write_text(
+                "2020.01.01 20:00:00 Launch\n2020.01.01 21:00:00 Exit\n", encoding="utf-8"
+            )
+            output = root / "out.json"
+            args = ["recover", "--steam-local", str(vdf), "--vrchat-logs", tmp, "-o", str(output)]
+            games = [
+                {"appid": 438100, "playtime_forever": 120},
+                {"appid": 250820, "playtime_forever": 800},
+            ]
+            for extra in ([], ["--steam-id", "1", "--steam-api-key", "fake"]):
+                response = io.BytesIO(json.dumps({"response": {"games": games}}).encode())
+                with patch.object(sys, "argv", args + extra), redirect_stdout(io.StringIO()), \
+                        patch("urllib.request.urlopen", return_value=response):
+                    main()
+                bundle = json.loads(output.read_text(encoding="utf-8"))
+                self.assertEqual((bundle["sessionCount"], bundle["baselineCount"]), (1, 1))
+                self.assertEqual(bundle["baselines"][0]["durationMs"], 60 * 60_000)
+                self.assertEqual(bundle["baselines"][0]["cumulativeMs"], 120 * 60_000)
+
+    def test_snapshot_covers_only_time_up_to_vdf_update_and_keeps_zero_remainder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vdf = root / "localconfig.vdf"
+            vdf.write_text('"Steam" { "apps" { "438100" { "Playtime" "60" } } }', encoding="utf-8")
+            cutoff = to_ms(dt.datetime(2020, 1, 1, 21))
+            os.utime(vdf, (cutoff // 1000, cutoff // 1000))
+            log = root / "output_log_1.txt"
+            log.write_text("2020.01.01 20:30:00 Launch\n2020.01.01 21:30:00 Exit\n", encoding="utf-8")
+
+            def scan() -> dict:
+                _, snapshots, _ = recover_all_local_pcvr(tmp, include_live=False, vrchat_dir=root)
+                self.assertEqual(len(snapshots), 1)
+                self.assertEqual(snapshots[0]["coveredUntilMs"], cutoff)
+                self.assertEqual(snapshots[0]["coveredFromMs"], 0)
+                self.assertEqual(snapshots[0]["cumulativeMs"], 60 * 60_000)
+                return snapshots[0]
+
+            self.assertEqual(scan()["durationMs"], 30 * 60_000)
+            log.write_text("2020.01.01 20:00:00 Launch\n2020.01.01 21:00:00 Exit\n", encoding="utf-8")
+            self.assertEqual(scan()["durationMs"], 0)
+            log.unlink()
+            self.assertEqual(scan()["durationMs"], 60 * 60_000)
+
+    def test_midnight_preserves_partial_days_and_deduplicates_overlapping_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "logs").mkdir()
+            (root / "logs" / "gameprocess_log.txt").write_text(
+                "[2020-01-01 23:59:40] AppID 438100 start in VR mode with 'Pico' 'PICO 4S'\n"
+                "[2020-01-02 00:00:40] Remove 438100 from running list\n",
+                encoding="utf-8",
+            )
+            (root / "output_log_1.txt").write_text(
+                "2020.01.01 23:59:40 Launch\n2020.01.02 00:01:00 Exit\n", encoding="utf-8"
+            )
+            self.assertEqual([s["durationMs"] for s in recover_vrchat_logs(root)], [20_000, 60_000])
+            srum = root / "srum.csv"
+            srum.write_text(
+                "Timestamp,ExeInfo,FaceTime\n"
+                "2020-01-02 00:00:40,vrchat.exe,60\n"
+                "2020-01-02 00:00:40,vrserver.exe,60\n", encoding="utf-8",
+            )
+            self.assertEqual([s["durationMs"] for s in recover_srum_csv(srum)], [20_000, 40_000])
+            out = root / "out.json"
+            args = ["recover", "--steam-vr-auto", tmp, "--vrchat-logs", tmp, "--srum-csv", str(srum), "-o", str(out)]
+            with patch.object(sys, "argv", args), redirect_stdout(io.StringIO()):
+                main()
+            sessions = json.loads(out.read_text(encoding="utf-8"))["sessions"]
+            self.assertEqual([s["durationMs"] for s in sessions], [20_000, 40_000, 20_000])
+            self.assertEqual([s["localDate"] for s in sessions], ["2020-01-01", "2020-01-02", "2020-01-02"])
+            self.assertEqual(len({s["sessionId"] for s in sessions}), 3)
+
+    def test_apple_health_midnight_uses_original_offset_and_meta_preserves_short_duration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            xml = root / "export.xml"
+            xml.write_text(
+                '<HealthData><Workout sourceName="PICO" startDate="2020-01-01 23:58:00 -0700" '
+                'endDate="2020-01-02 00:01:00 -0700" /></HealthData>', encoding="utf-8"
+            )
+            self.assertEqual([s["durationMs"] for s in recover_apple_health_xml(xml)], [120_000, 60_000])
+            start = to_ms(dt.datetime(2020, 1, 1, 23, 59, 50)) // 1000
+            data = [{"timestamp": start, "title": "You played Beat Saber", "duration_seconds": 25}]
+            (root / "oculus.json").write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual([s["durationMs"] for s in recover_meta_archive(root)], [10_000, 15_000])
+
+    def test_restarted_game_ignores_rotated_duplicate_and_inactive_gap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logs = root / "logs"
+            logs.mkdir()
+            launch = (
+                "[2020-01-01 20:00:00] AppID 438100 start in VR mode with 'Pico' 'PICO 4S'\n"
+                "[2020-01-01 20:10:00] Remove 438100 from running list\n"
+            )
+            (logs / "gameprocess_log.previous.txt").write_text(launch, encoding="utf-8")
+            (logs / "gameprocess_log.txt").write_text(
+                launch + "[2020-01-01 20:13:00] AppID 438100 start in VR mode with 'Pico' 'PICO 4S'\n"
+                "[2020-01-01 20:23:00] Remove 438100 from running list\n", encoding="utf-8",
+            )
+            sessions = recover_steam_gameprocess_logs([root], include_live=False)
+            self.assertEqual(len(sessions), 1)
+            self.assertEqual(sessions[0]["durationMs"], 20 * 60_000)
+
+    def test_poll_pending_game_even_if_logs_unchanged_and_watch_all_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "logs").mkdir()
+            (root / "logs" / "gameprocess_log.txt").write_text(
+                "[2020-01-01 20:00:00] AppID 438100 adding PID 123 as a tracked process\n"
+                "[2020-01-01 20:00:01] AppID 438100 start in VR mode with 'Pico' 'PICO 4S'\n",
+                encoding="utf-8",
+            )
+            sig = pcvr_source_signature([root], root)
+            start = to_ms(dt.datetime(2020, 1, 1, 20)) // 1000
+            with patch("vrtime_recover._is_pid_running", return_value=True):
+                with patch("time.time", return_value=start + 20):
+                    sessions, _, meta = recover_all_local_pcvr(tmp, vrchat_dir=root)
+                    self.assertTrue(meta["hasPendingLive"])
+                    self.assertFalse(sessions)
+                with patch("time.time", return_value=start + 60):
+                    sessions, _, meta = recover_all_local_pcvr(tmp, vrchat_dir=root)
+                    self.assertFalse(meta["hasPendingLive"])
+                    self.assertEqual(meta["liveGames"], ["VRChat"])
+                    self.assertEqual(sessions[0]["durationMs"], 60_000)
+            self.assertEqual(sig, pcvr_source_signature([root], root))
+            for rel in ("userdata/123/config/localconfig.vdf", "output_log_1.txt", "logs/vrmonitor.previous.txt"):
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("new", encoding="utf-8")
+                new_sig = pcvr_source_signature([root], root)
+                self.assertNotEqual(sig, new_sig)
+                sig = new_sig
+
+    def test_cli_watcher_retries_failed_push_with_unchanged_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out.json"
+            args = ["recover", "--watch", "--steam-vr-auto", tmp, "--vrchat-logs", tmp,
+                    "--push-url", "http://test.invalid", "-o", str(out)]
+            with patch.object(sys, "argv", args), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), \
+                    patch("time.sleep", side_effect=[None, KeyboardInterrupt]), \
+                    patch("vrtime_recover.push_bundle", side_effect=[OSError("offline"), {}]) as push:
+                main()
+            self.assertEqual(push.call_count, 2)
+
+    def test_cli_retries_missing_acknowledgement_and_keeps_rotated_logs(self) -> None:
+        for first in ({"rejected": 1}, {"accepted": 0}, OSError("offline")):
+            with self.subTest(first=first), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                log = root / "output_log_1.txt"
+                log.write_text("2020.01.01 20:00:00 Launch\n2020.01.01 21:00:00 Exit\n", encoding="utf-8")
+                args = ["recover", "--watch", "--steam-vr-auto", tmp, "--vrchat-logs", tmp,
+                        "--push-url", "http://test.invalid", "-o", str(root / "out.json")]
+                pauses = iter(range(2))
+
+                def sleep(_):
+                    if next(pauses):
+                        raise KeyboardInterrupt
+                    if isinstance(first, OSError):
+                        log.unlink()
+
+                with patch.object(sys, "argv", args), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), \
+                        patch("time.sleep", side_effect=sleep), \
+                        patch("vrtime_recover.push_bundle", side_effect=[first, {"accepted": 1}]) as push:
+                    main()
+                self.assertEqual(push.call_count, 2)
+                initial, retried = (call.args[2]["sessions"] for call in push.call_args_list)
+                self.assertEqual(len(initial), 1)
+                self.assertEqual(initial, retried)
+
+    def test_watcher_restart_restores_only_unchanged_export_for_original_destination(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out.json"
+            marker = root / "out.json.pending"
+            log = root / "output_log_test.txt"
+            log.write_text("2020.01.01 20:00:00 Launch\n2020.01.01 21:00:00 Exit\n", encoding="utf-8")
+
+            def run(account="alice", url="https://one.invalid", result=None):
+                args = ["recover", "--watch", "--steam-vr-auto", tmp, "--vrchat-logs", tmp,
+                        "--push-url", url, "--account", account, "--password", "fake-password", "-o", str(out)]
+                with patch.object(sys, "argv", args), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), \
+                        patch("time.sleep", side_effect=KeyboardInterrupt), \
+                        patch("vrtime_recover.login_and_get_token", return_value="fake-token"), \
+                        patch("vrtime_recover.push_bundle", side_effect=[result]) as push:
+                    main()
+                return push.call_args.args[2]["sessions"]
+
+            original = run(result=OSError("offline"))
+            self.assertEqual(len(original), 1)
+            log.unlink()
+            self.assertEqual(set(root.iterdir()), {out, marker})
+            self.assertRegex(marker.read_text(), r"^[0-9a-f]{64}$")
+            initial = out.read_bytes()
+            for opts in ({"account": "bob"}, {"url": "https://two.invalid"}):
+                with self.assertRaises(SystemExit):
+                    run(**opts)
+                self.assertEqual(out.read_bytes(), initial)
+            out.write_bytes(initial + b" ")
+            with self.assertRaises(SystemExit):
+                run()
+            self.assertEqual(out.read_bytes(), initial + b" ")
+            out.write_bytes(initial)
+            self.assertEqual(run(result={"accepted": 1}), original)
+            self.assertFalse(marker.exists())
+            self.assertEqual(run(result={"accepted": 0}), [])
+
+    def test_watcher_resume_with_sync_key_rejects_other_keys_and_missing_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "recover.json"
+            marker = Path(tmp) / "recover.json.pending"
+            args = ["recover", "--watch", "--steam-vr-auto", tmp, "--vrchat-logs", tmp,
+                    "--push-url", "https://test.invalid", "-o", str(out), "--sync-key"]
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), \
+                    patch("time.sleep", side_effect=KeyboardInterrupt), \
+                    patch("vrtime_recover.push_bundle", side_effect=OSError("offline")) as push:
+                with patch.object(sys, "argv", args + ["original-key"]):
+                    main()
+                self.assertNotIn("original-key", marker.read_text() + out.read_text(encoding="utf-8"))
+                with patch.object(sys, "argv", args + ["other-key"]), self.assertRaises(SystemExit):
+                    main()
+                out.unlink()
+                with patch.object(sys, "argv", args + ["original-key"]), self.assertRaises(SystemExit):
+                    main()
+                self.assertEqual(push.call_count, 1)
+                self.assertTrue(marker.is_file())
+
+    def test_cli_watches_explicit_vdf_and_stops_retrying_conflicts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vdf = Path(tmp) / "localconfig.vdf"
+            vdf.write_text('"Steam" { "apps" { "438100" { "Playtime" "60" } } }', encoding="utf-8")
+            args = ["recover", "--watch", "--steam-local", str(vdf), "--vrchat-logs", tmp,
+                    "--push-url", "http://test.invalid", "-o", str(Path(tmp) / "out.json")]
+            pauses = iter(range(3))
+
+            def sleep(_):
+                tick = next(pauses)
+                if tick == 0:
+                    vdf.write_text('"Steam" { "apps" { "438100" { "Playtime" "120" } } }', encoding="utf-8")
+                if tick == 2:
+                    raise KeyboardInterrupt
+
+            with patch.object(sys, "argv", args), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), \
+                    patch("time.sleep", side_effect=sleep), \
+                    patch("vrtime_recover.push_bundle", return_value={"conflicts": 1}) as push:
+                main()
+            self.assertEqual([call.args[2]["baselines"][0]["cumulativeMs"] for call in push.call_args_list],
+                             [3_600_000, 7_200_000])
+
+    def test_only_direct_pcvr_upload_marks_source_device(self) -> None:
+        for platform in ("pcvr", "quest"):
+            bundle = {"sessions": [{"platform": platform}]}
+            with patch("urllib.request.urlopen", return_value=io.BytesIO(b'{"accepted": 1}')) as send:
+                push_bundle("http://test.invalid", "test", bundle)
+            posted = json.loads(send.call_args.args[0].data)
+            self.assertNotIn("device", bundle)
+            if platform == "pcvr":
+                self.assertEqual(posted["device"]["deviceId"], "pc-steamvr")
+            else:
+                self.assertNotIn("device", posted)
+
+    def test_cli_reuses_login_on_network_failure_and_renews_only_after_401(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ["recover", "--watch", "--steam-vr-auto", tmp, "--vrchat-logs", tmp,
+                    "--push-url", "http://test.invalid", "--account", "test", "-o", str(Path(tmp) / "out.json")]
+            with patch.object(sys, "argv", args), redirect_stderr(io.StringIO()), \
+                    patch("vrtime_recover.push_bundle") as push, self.assertRaises(SystemExit):
+                main()
+            push.assert_not_called()
+            expired = urllib.error.HTTPError("http://test.invalid", 401, "expired", {}, None)
+            with patch.object(sys, "argv", args + ["--password", "test"]), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), \
+                    patch("time.sleep", side_effect=[None, None, KeyboardInterrupt]), \
+                    patch("vrtime_recover.login_and_get_token", side_effect=["first", "second"]), \
+                    patch("vrtime_recover.push_bundle", side_effect=[OSError("offline"), expired, {}]) as push:
+                main()
+            self.assertEqual([call.args[1] for call in push.call_args_list], ["first", "first", "second"])
+
     def test_steam_vdf_parser(self) -> None:
         sample_vdf = """
         "UserLocalConfigStore"
@@ -170,8 +466,6 @@ class VRTimeRecoveryTests(unittest.TestCase):
             self.assertEqual(baselines[0]["durationMs"], 70 * 60_000)
 
     def test_live_ongoing_pcvr_game_syncs_mid_stream(self) -> None:
-        import datetime as dt
-
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "logs").mkdir()

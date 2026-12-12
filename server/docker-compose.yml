@@ -9,7 +9,8 @@ services:
       - VRTIME_HOST=0.0.0.0
       - VRTIME_PORT=8787
       - VRTIME_DB_PATH=/data/vrtime.db
-      - VRTIME_SYNC_TOKEN=${VRTIME_SYNC_TOKEN:-change-me-to-a-strong-secret}
+      - VRTIME_SYNC_TOKEN=${VRTIME_SYNC_TOKEN:-}
       - VRTIME_TZ_OFFSET_MINUTES=480
+      - VRTIME_AUTO_PCVR_WATCH=0
     volumes:
       - ./data:/data

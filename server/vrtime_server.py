@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-VRTime Sync Server (v1.2.0)
+VRTime Sync Server (v1.4.0)
 Zero-dependency Python 3 + SQLite (WAL) backend for syncing VR playtime across
 Meta Quest, PICO, and PCVR streaming companions.
 
 Features:
 - Multi-user account system (PBKDF2-SHA256 password hashing + hashed bearer tokens + strict per-user isolation)
-- TV/VR-style 6-digit headset pairing flow (start -> web confirm -> headset auto-login)
+- Versioned sync and explicit PCVR account binding
 - Cross-platform game unification (Quest + PICO + Steam/PCVR merged into one game with per-platform breakdown)
 - Dual-layer history: exact play_sessions (heatmap) + legacy_baselines (multi-year totals)
 - Optional VRTIME_SYNC_TOKEN support for headless CLI scripts
@@ -14,6 +14,7 @@ Features:
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from contextlib import contextmanager
 import csv
 import datetime as dt
@@ -38,7 +39,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-APP_VERSION = "1.3.6"
+APP_VERSION = "1.4.0"
 DISCOVERY_MAGIC = b"VRTIME_DISCOVER_V1"
 DEFAULT_DISCOVERY_PORT = 8788
 BASE_DIR = Path(__file__).resolve().parent
@@ -217,14 +218,17 @@ def parse_tz_offset_minutes(raw: str | None) -> int:
         return 480
 
 
+def _local_time(timestamp_ms: int, tz_offset_minutes: int) -> dt.datetime:
+    # Windows fromtimestamp() stops at year 3000, well below the backup limit.
+    return dt.datetime(1970, 1, 1) + dt.timedelta(milliseconds=timestamp_ms, minutes=tz_offset_minutes)
+
+
 def ms_to_local_date(timestamp_ms: int, tz_offset_minutes: int = 480) -> str:
-    tz = dt.timezone(dt.timedelta(minutes=tz_offset_minutes))
-    return dt.datetime.fromtimestamp(timestamp_ms / 1000.0, tz=tz).strftime("%Y-%m-%d")
+    return _local_time(timestamp_ms, tz_offset_minutes).date().isoformat()
 
 
 def ms_to_local_datetime(timestamp_ms: int, tz_offset_minutes: int = 480) -> str:
-    tz = dt.timezone(dt.timedelta(minutes=tz_offset_minutes))
-    return dt.datetime.fromtimestamp(timestamp_ms / 1000.0, tz=tz).strftime("%Y-%m-%d %H:%M:%S")
+    return _local_time(timestamp_ms, tz_offset_minutes).isoformat(sep=" ", timespec="seconds")
 
 
 def hash_password(password: str) -> str:
@@ -249,19 +253,6 @@ def verify_password(password: str, stored_hash: str) -> bool:
 
 def hash_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
-
-
-def is_local_or_lan_ip(ip: str) -> bool:
-    s = (ip or "").strip()
-    if s in {"127.0.0.1", "::1"}:
-        return True
-    if s.startswith("192.168.") or s.startswith("10."):
-        return True
-    if s.startswith("172."):
-        parts = s.split(".")
-        if len(parts) == 4 and parts[1].isdigit() and 16 <= int(parts[1]) <= 31:
-            return True
-    return False
 
 
 class VRTimeStore:
@@ -508,6 +499,79 @@ class VRTimeStore:
                 """
             )
 
+            # v2 is additive so pre-sync backups and v1.1 migrations use the same code path.
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS sync_clock (
+                    user_id TEXT PRIMARY KEY,
+                    revision INTEGER NOT NULL,
+                    last_ms INTEGER NOT NULL
+                )
+            """)
+            for table in ("play_sessions", "legacy_baselines", "game_aliases"):
+                cols = self._table_columns(conn, table)
+                if "revision" not in cols:
+                    # Existing rows all belong to revision 1, visible on the first full pull.
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
+                    conn.execute(f"""
+                        INSERT INTO sync_clock (user_id, revision, last_ms)
+                        SELECT user_id, 1, MAX(updated_at_ms) FROM {table} GROUP BY user_id
+                        ON CONFLICT(user_id) DO UPDATE SET last_ms = MAX(last_ms, excluded.last_ms)
+                    """)
+                if "deleted" not in cols:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
+                conn.execute(
+                    f"CREATE INDEX IF NOT EXISTS idx_{table}_revision ON {table}(user_id, revision)"
+                )
+            migrate_pcvr = "source_duration_ms" not in self._table_columns(conn, "play_sessions")
+            if migrate_pcvr:
+                conn.execute("ALTER TABLE play_sessions ADD COLUMN source_duration_ms INTEGER NOT NULL DEFAULT 0")
+            baseline_cols = self._table_columns(conn, "legacy_baselines")
+            for col in ("cumulative_ms", "covered_from_ms", "covered_until_ms"):
+                if col not in baseline_cols:
+                    conn.execute(f"ALTER TABLE legacy_baselines ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0")
+            if migrate_pcvr:
+                # Old logs can have rotated away before the first post-upgrade scan.
+                # Reconcile imported estimates once, retaining their source durations.
+                packages: dict[str, list[str]] = {}
+                for row in conn.execute(
+                    "SELECT DISTINCT user_id, package_name FROM play_sessions "
+                    "WHERE platform = 'pcvr' AND deleted = 0 "
+                    "AND (session_id GLOB 'pc-vrchat:*' OR session_id GLOB 'srum:*')"
+                ):
+                    packages.setdefault(row["user_id"], []).append(row["package_name"])
+                for uid, names in packages.items():
+                    revision, last_ms = self._clock(conn, uid)
+                    stamp = max(now_ms(), last_ms + 1)
+                    before = conn.total_changes
+                    for name in names:
+                        self._reconcile_pcvr(conn, uid, name, revision + 1, stamp)
+                    self._reconcile_pcvr_transports(conn, uid, revision + 1, stamp)
+                    if conn.total_changes != before:
+                        self._save_clock(conn, uid, revision + 1, stamp)
+
+    @staticmethod
+    def _clock(conn: sqlite3.Connection, user_id: str) -> tuple[int, int]:
+        row = conn.execute(
+            "SELECT revision, last_ms FROM sync_clock WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        return (row["revision"], row["last_ms"]) if row is not None else (0, 0)
+
+    @staticmethod
+    def _save_clock(conn: sqlite3.Connection, user_id: str, revision: int, stamp: int) -> None:
+        conn.execute(
+            "INSERT INTO sync_clock (user_id, revision, last_ms) VALUES (?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET revision = excluded.revision, last_ms = excluded.last_ms",
+            (user_id, revision, stamp),
+        )
+
+    @classmethod
+    def _begin_changes(cls, conn: sqlite3.Connection, user_id: str) -> tuple[int, int]:
+        # One atomic write batch = one revision, including any derived Steam adjustments.
+        conn.execute("BEGIN IMMEDIATE")
+        revision, last_ms = cls._clock(conn, user_id)
+        return revision + 1, max(now_ms(), last_ms + 1)
+
     # ------------------------------------------------------------------
     # Account & Auth Methods
     # ------------------------------------------------------------------
@@ -651,25 +715,29 @@ class VRTimeStore:
     # ------------------------------------------------------------------
     # Custom Cross-Platform Game Aliases (per user)
     # ------------------------------------------------------------------
+    @staticmethod
+    def _row_to_alias(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "packageName": row["package_name"],
+            "canonicalId": row["canonical_id"],
+            "displayName": row["display_name"],
+            "updatedAtMs": row["updated_at_ms"],
+            "revision": row["revision"],
+            "deleted": bool(row["deleted"]),
+        }
+
     def list_aliases(self, user_id: str) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM game_aliases WHERE user_id = ? ORDER BY updated_at_ms DESC",
+                "SELECT * FROM game_aliases WHERE user_id = ? AND deleted = 0 ORDER BY updated_at_ms DESC",
                 (user_id,),
             ).fetchall()
-        return [
-            {
-                "packageName": r["package_name"],
-                "canonicalId": r["canonical_id"],
-                "displayName": r["display_name"],
-                "updatedAtMs": r["updated_at_ms"],
-            }
-            for r in rows
-        ]
+        return [self._row_to_alias(row) for row in rows]
 
     def _get_alias_map(self, conn: sqlite3.Connection, user_id: str) -> dict[str, tuple[str, str]]:
         rows = conn.execute(
-            "SELECT package_name, canonical_id, display_name FROM game_aliases WHERE user_id = ?",
+            "SELECT package_name, canonical_id, display_name FROM game_aliases "
+            "WHERE user_id = ? AND deleted = 0",
             (user_id,),
         ).fetchall()
         return {r["package_name"].lower(): (r["canonical_id"], r["display_name"]) for r in rows}
@@ -688,53 +756,50 @@ class VRTimeStore:
             )
 
     def resolve_auto_pcvr_user(self) -> dict[str, str] | None:
-        """
-        Resolve which local user receives automatic PCVR SteamVR background syncs:
-        1. Explicit `pcvr_auto_user_id` bound when the user logs in / pairs / scans on localhost.
-        2. Fallback: if this personal PC server has exactly ONE registered formal account, auto-bind it!
-        """
+        # Older versions auto-bound on login. Only honor the new explicit binding.
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT value FROM server_settings WHERE key = 'pcvr_auto_user_id'"
-            ).fetchone()
-            if row and row["value"]:
-                u = conn.execute(
-                    "SELECT user_id, username, display_name FROM users WHERE user_id = ?",
-                    (row["value"],),
-                ).fetchone()
-                if u:
-                    return {"userId": u["user_id"], "username": u["username"], "displayName": u["display_name"]}
-            formal_users = conn.execute(
-                "SELECT user_id, username, display_name FROM users WHERE user_id != ?",
+                "SELECT u.user_id, u.username, u.display_name FROM users u "
+                "JOIN server_settings s ON s.value = u.user_id "
+                "WHERE s.key = 'pcvr_bound_user_id' AND u.user_id != ?",
                 (LEGACY_USER_ID,),
-            ).fetchall()
-            if len(formal_users) == 1:
-                u = formal_users[0]
-                return {"userId": u["user_id"], "username": u["username"], "displayName": u["display_name"]}
-        return None
+            ).fetchone()
+        if not row:
+            return None
+        return {"userId": row["user_id"], "username": row["username"], "displayName": row["display_name"]}
+
+    @staticmethod
+    def _save_alias(
+        conn: sqlite3.Connection, user_id: str, pkg: str, cid: str, name: str,
+        revision: int, stamp: int, deleted: bool = False,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO game_aliases (
+                user_id, package_name, canonical_id, display_name, revision, updated_at_ms, deleted
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, package_name) DO UPDATE SET
+                canonical_id = excluded.canonical_id, display_name = excluded.display_name,
+                revision = excluded.revision, updated_at_ms = excluded.updated_at_ms, deleted = excluded.deleted
+            """,
+            (user_id, pkg, cid, name, revision, stamp, int(deleted)),
+        )
 
     def upsert_aliases(self, user_id: str, items: list[dict[str, Any]]) -> int:
-        ts = now_ms()
         count = 0
         with self._lock, self._connect() as conn:
+            revision, stamp = self._begin_changes(conn, user_id)
             for item in items:
+                if not isinstance(item, dict):
+                    continue
                 pkg = str(item.get("packageName") or "").strip().lower()
                 cid = str(item.get("canonicalId") or "").strip()
-                dname = str(item.get("displayName") or "").strip()[:120]
-                if not pkg or not cid or not dname:
-                    continue
-                conn.execute(
-                    """
-                    INSERT INTO game_aliases (user_id, package_name, canonical_id, display_name, updated_at_ms)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(user_id, package_name) DO UPDATE SET
-                        canonical_id = excluded.canonical_id,
-                        display_name = excluded.display_name,
-                        updated_at_ms = excluded.updated_at_ms
-                    """,
-                    (user_id, pkg, cid, dname, ts),
-                )
-                count += 1
+                name = str(item.get("displayName") or "").strip()[:120]
+                if pkg and cid and name:
+                    self._save_alias(conn, user_id, pkg, cid, name, revision, stamp)
+                    count += 1
+            if count:
+                self._save_clock(conn, user_id, revision, stamp)
         return count
 
     def delete_alias(self, user_id: str, package_name: str) -> int:
@@ -742,44 +807,376 @@ class VRTimeStore:
         if not pkg:
             return 0
         with self._lock, self._connect() as conn:
+            revision, stamp = self._begin_changes(conn, user_id)
             cur = conn.execute(
-                "DELETE FROM game_aliases WHERE user_id = ? AND package_name = ?",
-                (user_id, pkg),
+                "UPDATE game_aliases SET deleted = 1, updated_at_ms = ?, revision = ? "
+                "WHERE user_id = ? AND package_name = ? AND deleted = 0",
+                (stamp, revision, user_id, pkg),
             )
+            if cur.rowcount:
+                self._save_clock(conn, user_id, revision, stamp)
             return cur.rowcount
 
-    # ------------------------------------------------------------------
-    # Multi-User Sync & Data Operations
-    # ------------------------------------------------------------------
-    def push_sync(self, payload: dict[str, Any], user_id: str = LEGACY_USER_ID) -> dict[str, Any]:
-        server_now = now_ms()
+    @staticmethod
+    def _pcvr_transport(package_name: str) -> bool:
+        # Windows SRUM produces Steam app IDs for games and package names for
+        # streaming clients. SteamVR itself is also a transport, not a game.
+        return package_name == "steam:250820" or not package_name.startswith("steam:")
+
+    @staticmethod
+    def _set_fallback_duration(
+        conn: sqlite3.Connection, user_id: str, row: sqlite3.Row,
+        intervals: list[tuple[int, int]], revision: int, stamp: int,
+    ) -> None:
+        duration = row["source_duration_ms"] or row["duration_ms"]
+        active = min(duration, sum(hi - lo for lo, hi in intervals))
+        if active != row["duration_ms"]:
+            conn.execute(
+                "UPDATE play_sessions SET duration_ms = ?, source_duration_ms = ?, deleted = ?, "
+                "revision = ?, updated_at_ms = ? WHERE user_id = ? AND session_id = ?",
+                (active, duration if active < duration else 0, int(active == 0),
+                 revision, stamp, user_id, row["session_id"]),
+            )
+
+    @classmethod
+    def _reconcile_pcvr_transports(
+        cls, conn: sqlite3.Connection, user_id: str, revision: int, stamp: int,
+    ) -> None:
+        # A connector can be imported separately from its games. Count the union of
+        # uncovered time only, even if both SteamVR and a headset client were logged.
+        transports = [
+            row for row in conn.execute(
+                "SELECT * FROM play_sessions WHERE user_id = ? AND platform = 'pcvr' "
+                "AND session_id GLOB 'srum:*' AND (deleted = 0 OR source_duration_ms > 0) "
+                "ORDER BY start_time_ms, end_time_ms DESC, session_id", (user_id,),
+            ) if cls._pcvr_transport(row["package_name"])
+        ]
+        if not transports:
+            return
+        covered: list[tuple[int, int]] = []
+        for row in conn.execute(
+            "SELECT session_id, package_name, start_time_ms, end_time_ms FROM play_sessions "
+            "WHERE user_id = ? AND platform = 'pcvr' AND deleted = 0 "
+            "AND end_time_ms > ? AND start_time_ms < ? ORDER BY start_time_ms",
+            (user_id, transports[0]["start_time_ms"], max(row["end_time_ms"] for row in transports)),
+        ):
+            if row["session_id"].startswith("srum:") and cls._pcvr_transport(row["package_name"]):
+                continue
+            cls._claim_interval(covered, row["start_time_ms"], row["end_time_ms"])
+        for row in transports:
+            intervals = cls._claim_interval(covered, row["start_time_ms"], row["end_time_ms"])
+            cls._set_fallback_duration(conn, user_id, row, intervals, revision, stamp)
+
+    @staticmethod
+    def _reconcile_pcvr(
+        conn: sqlite3.Connection, user_id: str, package_name: str, revision: int, stamp: int,
+    ) -> None:
+        # SteamVR is authoritative. Prefer VRChat logs over SRUM estimates regardless
+        # of import order. Source durations let a later correction restore a hidden
+        # fallback without reviving an explicitly deleted row.
+        snapshots = conn.execute(
+            "SELECT * FROM legacy_baselines WHERE user_id = ? AND package_name = ? "
+            "AND source = 'steam_import' AND cumulative_ms > 0",
+            (user_id, package_name),
+        ).fetchall()
+        remaining = {b["baseline_id"]: b["cumulative_ms"] for b in snapshots}
+        rows = conn.execute(
+            """
+            SELECT session_id, start_time_ms, end_time_ms, duration_ms, source_duration_ms,
+                   CASE WHEN session_id LIKE 'steamvr:%' THEN 0
+                        WHEN session_id LIKE 'pc-vrchat:%' THEN 1
+                        WHEN session_id LIKE 'srum:%' THEN 2 ELSE -1 END AS priority
+            FROM play_sessions
+            WHERE user_id = ? AND package_name = ? AND platform = 'pcvr'
+              AND (deleted = 0 OR source_duration_ms > 0)
+            ORDER BY priority, start_time_ms, end_time_ms DESC, session_id
+            """,
+            (user_id, package_name),
+        ).fetchall()
+        covered: list[tuple[int, int]] = []
+        for row in rows:
+            start, end = row["start_time_ms"], row["end_time_ms"]
+            if end <= start or (row["priority"] == 2 and VRTimeStore._pcvr_transport(package_name)):
+                continue
+            duration = row["source_duration_ms"] or row["duration_ms"]
+            intervals = [(start, end)]
+            if row["priority"] >= 0:
+                intervals = VRTimeStore._claim_interval(covered, start, end)
+            if row["priority"] > 0:
+                VRTimeStore._set_fallback_duration(conn, user_id, row, intervals, revision, stamp)
+            else:
+                # Keep exact active time (excluding standby) and unrelated imports intact.
+                intervals = [(start, end)]
+            for b in snapshots:
+                overlap = sum(
+                    max(0, min(hi, b["covered_until_ms"]) - max(lo, b["covered_from_ms"]))
+                    for lo, hi in intervals
+                )
+                remaining[b["baseline_id"]] -= min(duration, overlap)
+
+        # A zero remainder keeps its snapshot. User deletions clear the snapshot.
+        for b in snapshots:
+            amount = max(0, remaining[b["baseline_id"]])
+            if amount != b["duration_ms"] or bool(b["deleted"]) != (amount == 0):
+                conn.execute(
+                    "UPDATE legacy_baselines SET duration_ms = ?, deleted = ?, revision = ?, updated_at_ms = ? "
+                    "WHERE user_id = ? AND baseline_id = ?",
+                    (amount, int(amount == 0), revision, stamp, user_id, b["baseline_id"]),
+                )
+
+    @staticmethod
+    def _claim_interval(
+        covered: list[tuple[int, int]], start: int, end: int,
+    ) -> list[tuple[int, int]]:
+        """Add to a sorted, disjoint interval union and return only previously uncovered portions."""
+        left = bisect_left(covered, (start,))
+        if left and covered[left - 1][1] >= start:
+            left -= 1
+        right = left
+        cursor = start
+        fresh = []
+        while right < len(covered) and covered[right][0] <= end:
+            lo, hi = covered[right]
+            if cursor < lo:
+                fresh.append((cursor, lo))
+            cursor = max(cursor, hi)
+            right += 1
+        if cursor < end:
+            fresh.append((cursor, end))
+        if left < right:
+            start = min(start, covered[left][0])
+            end = max(end, covered[right - 1][1])
+        covered[left:right] = [(start, end)]
+        return fresh
+
+    @staticmethod
+    def _millis(value: Any) -> int:
+        # Leave room for timezone conversion before the end of year 9999.
+        if isinstance(value, str) and re.fullmatch(r"[0-9]+", value.strip()):
+            value = int(value)
+        if type(value) is not int or not 0 <= value < 253402214400000:
+            raise ValueError("Invalid timestamp or duration")
+        return value
+
+    @staticmethod
+    def _conflicts(row: sqlite3.Row | None, item: dict[str, Any], versioned: bool) -> bool:
+        if versioned:
+            expected = item.get("revision", 0)
+            if type(expected) is not int or expected < 0:
+                raise ValueError("Invalid revision")
+            return expected != (row["revision"] if row else 0)
+        # Old clients send cached rows on login. Never let these restore a tombstone.
+        return bool(row and row["deleted"])
+
+    def _save_session(
+        self, conn: sqlite3.Connection, user_id: str, item: dict[str, Any],
+        device: dict[str, str], versioned: bool, revision: int, stamp: int, affected: set[str],
+    ) -> str:
+        sid = str(item.get("sessionId") or "").strip()
+        if not sid:
+            return "rejected"
+        old = conn.execute(
+            "SELECT * FROM play_sessions WHERE user_id = ? AND session_id = ?", (user_id, sid)
+        ).fetchone()
+        if self._conflicts(old, item, versioned):
+            if versioned or not old["source_duration_ms"]:
+                return "conflicts"
+
+        deleted = bool(item.get("deleted"))
+        if old and deleted:
+            conn.execute(
+                "UPDATE play_sessions SET deleted = 1, source_duration_ms = 0, revision = ?, updated_at_ms = ? "
+                "WHERE user_id = ? AND session_id = ?", (revision, stamp, user_id, sid),
+            )
+            if old["platform"] == "pcvr":
+                affected.add(old["package_name"])
+            return "accepted"
+
+        pkg = str(item.get("packageName") or "").strip()
+        start = self._millis(item.get("startTimeMs"))
+        end = self._millis(item.get("endTimeMs", 0))
+        duration = self._millis(item.get("durationMs", max(0, end - start)))
+        if not pkg or start <= 0 or duration <= 0:
+            return "rejected"
+        end = self._millis(max(end, start + duration))
+
+        device_id = str(item.get("deviceId") or device["deviceId"]).strip()
+        device_name = str(item.get("deviceName") or device["deviceName"]).strip()[:80]
+        platform = self._platform(item, device["platform"])
+        # Old clients resend their entire cache. Daily totals can now be residuals,
+        # so a larger value from an old scan is not necessarily a longer session.
+        # Only live PCVR uploads may correct active time down (e.g. standby).
+        if old and not versioned:
+            if (old["package_name"] != pkg or old["platform"] != platform
+                    or sid.startswith("daily-agg:")):
+                return "conflicts"
+            live_pc = device["platform"] == platform == "pcvr"
+            same_device = old["device_id"] == device_id == device["deviceId"]
+            if not live_pc and (not same_device or duration <= old["duration_ms"]):
+                return "conflicts"
+        name = str(item.get("appName") or pkg).strip()[:120]
+        category = self._category(item)
+        local_date = str(item.get("localDate") or "").strip()
+        if len(local_date) != 10:
+            local_date = ms_to_local_date(start, self.tz_offset_minutes)
+        else:
+            local_date = dt.date.fromisoformat(local_date).isoformat()
+        streaming_client = str(item.get("streamingClient") or "").strip()[:80]
+        conn.execute(
+            """
+            INSERT INTO play_sessions (
+                user_id, session_id, device_id, device_name, platform, package_name,
+                app_name, category, start_time_ms, end_time_ms, duration_ms,
+                local_date, streaming_client, updated_at_ms, deleted, revision
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, session_id) DO UPDATE SET
+                device_id = excluded.device_id, device_name = excluded.device_name,
+                platform = excluded.platform, package_name = excluded.package_name,
+                app_name = excluded.app_name, category = excluded.category,
+                start_time_ms = excluded.start_time_ms, end_time_ms = excluded.end_time_ms,
+                duration_ms = excluded.duration_ms, local_date = excluded.local_date,
+                source_duration_ms = 0,
+                streaming_client = excluded.streaming_client, updated_at_ms = excluded.updated_at_ms,
+                deleted = excluded.deleted, revision = excluded.revision
+            """,
+            (
+                user_id, sid, device_id, device_name, platform, pkg, name, category,
+                start, end, duration, local_date, streaming_client, stamp, int(deleted), revision,
+            ),
+        )
+        if platform == "pcvr":
+            affected.add(pkg)
+        if old and old["platform"] == "pcvr":
+            affected.add(old["package_name"])
+        return "accepted"
+
+    def _save_baseline(
+        self, conn: sqlite3.Connection, user_id: str, item: dict[str, Any],
+        platform: str, versioned: bool, revision: int, stamp: int, affected: set[str],
+    ) -> str:
+        bid = str(item.get("baselineId") or "").strip()
+        if not bid:
+            return "rejected"
+        old = conn.execute(
+            "SELECT * FROM legacy_baselines WHERE user_id = ? AND baseline_id = ?", (user_id, bid)
+        ).fetchone()
+        deleted = bool(item.get("deleted"))
+        pkg = str(item.get("packageName") or "").strip()
+        source = str(item.get("source") or "manual").strip()[:48]
+        cumulative = self._millis(item.get("cumulativeMs", 0))
+        covered_from = self._millis(item.get("coveredFromMs", 0))
+        covered_until = self._millis(item.get("coveredUntilMs", 0))
+        steam_snapshot = source == "steam_import" and cumulative > 0 and not deleted
+        if versioned:
+            if self._conflicts(old, item, True):
+                return "conflicts"
+        elif old:
+            # Without a base revision only a Steam snapshot is authoritative. A fully
+            # covered snapshot can be refreshed, but an explicit deletion is final for v1.
+            if (not steam_snapshot or old["source"] != "steam_import" or old["package_name"] != pkg
+                    or (old["deleted"] and not old["cumulative_ms"])):
+                return "conflicts"
+        if old and deleted:
+            # A consumed headset balance can grow again. Keep a positive original amount
+            # only for explicit dismissals, so later OS scans will respect them.
+            retired = versioned and old["source"] == "headset_usage_stats" and item.get("durationMs") == 0
+            amount = 0 if retired else old["duration_ms"]
+            conn.execute(
+                "UPDATE legacy_baselines SET deleted = 1, duration_ms = ?, cumulative_ms = 0, covered_from_ms = 0, "
+                "covered_until_ms = 0, revision = ?, updated_at_ms = ? "
+                "WHERE user_id = ? AND baseline_id = ?", (amount, revision, stamp, user_id, bid),
+            )
+            return "acceptedBaselines"
+
+        duration = self._millis(item.get("durationMs", 0))
+        if not pkg or (not duration and not steam_snapshot and not deleted):
+            return "rejected"
+        if deleted:
+            cumulative = covered_from = covered_until = 0
+        if cumulative and (covered_until <= covered_from or duration > cumulative):
+            return "rejected"
+        if steam_snapshot and old and old["cumulative_ms"]:
+            if (covered_until, cumulative) < (old["covered_until_ms"], old["cumulative_ms"]):
+                return "conflicts"
+        platform = self._platform(item, platform)
+        name = str(item.get("appName") or pkg).strip()[:120]
+        note = str(item.get("note") or "").strip()[:200]
+        conn.execute(
+            """
+            INSERT INTO legacy_baselines (
+                user_id, baseline_id, platform, package_name, app_name, category,
+                duration_ms, source, note, updated_at_ms, deleted, revision,
+                cumulative_ms, covered_from_ms, covered_until_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, baseline_id) DO UPDATE SET
+                platform = excluded.platform, package_name = excluded.package_name,
+                app_name = excluded.app_name, category = excluded.category,
+                duration_ms = excluded.duration_ms, source = excluded.source, note = excluded.note,
+                updated_at_ms = excluded.updated_at_ms, deleted = excluded.deleted,
+                revision = excluded.revision, cumulative_ms = excluded.cumulative_ms,
+                covered_from_ms = excluded.covered_from_ms, covered_until_ms = excluded.covered_until_ms
+            """,
+            (
+                user_id, bid, platform, pkg, name, self._category(item), duration, source, note,
+                stamp, int(deleted or not duration), revision, cumulative, covered_from, covered_until,
+            ),
+        )
+        if steam_snapshot:
+            affected.add(pkg)
+        return "acceptedBaselines"
+
+    def _sync_alias(
+        self, conn: sqlite3.Connection, user_id: str, item: dict[str, Any],
+        versioned: bool, revision: int, stamp: int,
+    ) -> str:
+        pkg = str(item.get("packageName") or "").strip().lower()
+        if not pkg:
+            return "rejected"
+        old = conn.execute(
+            "SELECT * FROM game_aliases WHERE user_id = ? AND package_name = ?", (user_id, pkg),
+        ).fetchone()
+        if self._conflicts(old, item, versioned) or (old and not versioned):
+            return "conflicts"
+        deleted = bool(item.get("deleted"))
+        cid = str(item.get("canonicalId") or "").strip()
+        name = str(item.get("displayName") or "").strip()[:120]
+        if deleted and old:
+            cid, name = old["canonical_id"], old["display_name"]
+        if not deleted and (not cid or not name):
+            return "rejected"
+        self._save_alias(conn, user_id, pkg, cid, name, revision, stamp, deleted)
+        return "acceptedAliases"
+
+    @staticmethod
+    def _platform(item: dict[str, Any], fallback: str = "android") -> str:
+        platform = str(item.get("platform") or fallback).strip().lower()
+        return platform if platform in {"quest", "pico", "pcvr", "android"} else fallback
+
+    @staticmethod
+    def _category(item: dict[str, Any]) -> str:
+        return "streaming" if str(item.get("category") or "").strip().lower() == "streaming" else "standalone"
+
+    def push_sync(
+        self, payload: dict[str, Any], user_id: str = LEGACY_USER_ID, *, importing: bool = False,
+    ) -> dict[str, Any]:
         device = payload.get("device") or {}
+        if not isinstance(device, dict):
+            raise ValueError("Invalid device")
         device_id = str(device.get("deviceId") or payload.get("deviceId") or "").strip()
         if not device_id:
             raise ValueError("Missing required field: device.deviceId")
-
         device_name = str(device.get("deviceName") or device_id).strip()[:80]
-        platform = str(device.get("platform") or "android").strip().lower()
-        if platform not in {"quest", "pico", "pcvr", "android"}:
-            platform = "android"
+        platform = self._platform(device)
         app_version = str(device.get("appVersion") or "").strip()[:32]
-
-        sessions = payload.get("sessions") or []
-        if not isinstance(sessions, list):
-            raise ValueError("Field 'sessions' must be a list")
-
-        baselines = payload.get("baselines") or []
-        if not isinstance(baselines, list):
-            raise ValueError("Field 'baselines' must be a list")
-
-        aliases = payload.get("aliases") or []
-        if not isinstance(aliases, list):
-            aliases = []
-
-        accepted = 0
-        accepted_baselines = 0
-        accepted_aliases = 0
+        defaults = {"deviceId": device_id, "deviceName": device_name, "platform": platform}
+        version = payload.get("syncVersion", 1)
+        if type(version) is not int or version not in (1, 2):
+            raise ValueError("Unsupported sync protocol")
+        versioned = version == 2
+        counts = {"accepted": 0, "acceptedBaselines": 0, "acceptedAliases": 0, "conflicts": 0, "rejected": 0}
+        affected: set[str] = set()
         with self._lock, self._connect() as conn:
+            revision, stamp = self._begin_changes(conn, user_id)
             conn.execute(
                 """
                 INSERT INTO devices (user_id, device_id, device_name, platform, app_version, last_sync_at_ms, created_at_ms)
@@ -790,225 +1187,95 @@ class VRTimeStore:
                     app_version = excluded.app_version,
                     last_sync_at_ms = excluded.last_sync_at_ms
                 """,
-                (user_id, device_id, device_name, platform, app_version, server_now, server_now),
+                (user_id, device_id, device_name, platform, app_version, stamp, stamp),
             )
-
-            for item in sessions:
-                if not isinstance(item, dict):
-                    continue
-                session_id = str(item.get("sessionId") or "").strip()
-                package_name = str(item.get("packageName") or "").strip()
-                if not session_id or not package_name:
-                    continue
-
-                start_ms = int(item.get("startTimeMs") or 0)
-                end_ms = int(item.get("endTimeMs") or start_ms)
-                duration_ms = int(item.get("durationMs") or max(0, end_ms - start_ms))
-                if start_ms <= 0 or duration_ms <= 0:
-                    continue
-                if end_ms < start_ms:
-                    end_ms = start_ms + duration_ms
-
-                s_device_id = str(item.get("deviceId") or device_id).strip()
-                s_device_name = str(item.get("deviceName") or device_name).strip()[:80]
-                s_platform = str(item.get("platform") or platform).strip().lower()
-                if s_platform not in {"quest", "pico", "pcvr", "android"}:
-                    s_platform = platform
-
-                app_name = str(item.get("appName") or package_name).strip()[:120]
-                category = str(item.get("category") or "standalone").strip().lower()
-                if category not in {"standalone", "streaming"}:
-                    category = "standalone"
-
-                local_date = str(item.get("localDate") or "").strip()
-                if len(local_date) != 10:
-                    local_date = ms_to_local_date(start_ms, self.tz_offset_minutes)
-
-                streaming_client = str(item.get("streamingClient") or "").strip()[:80]
-                deleted = 1 if item.get("deleted") else 0
-
-                conn.execute(
-                    """
-                    INSERT INTO play_sessions (
-                        user_id, session_id, device_id, device_name, platform, package_name,
-                        app_name, category, start_time_ms, end_time_ms, duration_ms,
-                        local_date, streaming_client, updated_at_ms, deleted
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(user_id, session_id) DO UPDATE SET
-                        device_name = excluded.device_name,
-                        platform = excluded.platform,
-                        app_name = excluded.app_name,
-                        category = excluded.category,
-                        end_time_ms = MAX(play_sessions.end_time_ms, excluded.end_time_ms),
-                        duration_ms = MAX(play_sessions.duration_ms, excluded.duration_ms),
-                        local_date = excluded.local_date,
-                        streaming_client = excluded.streaming_client,
-                        updated_at_ms = excluded.updated_at_ms,
-                        deleted = excluded.deleted
-                    """,
-                    (
-                        user_id,
-                        session_id,
-                        s_device_id,
-                        s_device_name,
-                        s_platform,
-                        package_name,
-                        app_name,
-                        category,
-                        start_ms,
-                        end_ms,
-                        duration_ms,
-                        local_date,
-                        streaming_client,
-                        server_now,
-                        deleted,
-                    ),
-                )
-                accepted += 1
-
-            for b in baselines:
-                if not isinstance(b, dict):
-                    continue
-                baseline_id = str(b.get("baselineId") or "").strip()
-                package_name = str(b.get("packageName") or "").strip()
-                if not baseline_id or not package_name:
-                    continue
-                duration_ms = int(b.get("durationMs") or 0)
-                deleted = 1 if b.get("deleted") else 0
-                if duration_ms <= 0 and not deleted:
-                    continue
-
-                b_platform = str(b.get("platform") or platform).strip().lower()
-                if b_platform not in {"quest", "pico", "pcvr", "android"}:
-                    b_platform = platform
-                app_name = str(b.get("appName") or package_name).strip()[:120]
-                category = str(b.get("category") or "standalone").strip().lower()
-                if category not in {"standalone", "streaming"}:
-                    category = "standalone"
-                source = str(b.get("source") or "manual").strip()[:48]
-                note = str(b.get("note") or "").strip()[:200]
-
-                conn.execute(
-                    """
-                    INSERT INTO legacy_baselines (
-                        user_id, baseline_id, platform, package_name, app_name, category,
-                        duration_ms, source, note, updated_at_ms, deleted
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(user_id, baseline_id) DO UPDATE SET
-                        platform = excluded.platform,
-                        package_name = excluded.package_name,
-                        app_name = excluded.app_name,
-                        category = excluded.category,
-                        duration_ms = excluded.duration_ms,
-                        source = excluded.source,
-                        note = excluded.note,
-                        updated_at_ms = excluded.updated_at_ms,
-                        deleted = excluded.deleted
-                    """,
-                    (
-                        user_id,
-                        baseline_id,
-                        b_platform,
-                        package_name,
-                        app_name,
-                        category,
-                        max(0, duration_ms),
-                        source,
-                        note,
-                        server_now,
-                        deleted,
-                    ),
-                )
-                accepted_baselines += 1
-
-            for a in aliases:
-                if not isinstance(a, dict):
-                    continue
-                pkg = str(a.get("packageName") or "").strip().lower()
-                cid = str(a.get("canonicalId") or "").strip()
-                dname = str(a.get("displayName") or "").strip()[:120]
-                if not pkg or not cid or not dname:
-                    continue
-                conn.execute(
-                    """
-                    INSERT INTO game_aliases (user_id, package_name, canonical_id, display_name, updated_at_ms)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(user_id, package_name) DO UPDATE SET
-                        canonical_id = excluded.canonical_id,
-                        display_name = excluded.display_name,
-                        updated_at_ms = excluded.updated_at_ms
-                    """,
-                    (user_id, pkg, cid, dname, server_now),
-                )
-                accepted_aliases += 1
-
-        return {
-            "accepted": accepted,
-            "acceptedBaselines": accepted_baselines,
-            "acceptedAliases": accepted_aliases,
-            "serverTimeMs": server_now,
-        }
+            for kind in ("sessions", "baselines", "aliases"):
+                items = payload.get(kind, [])
+                if not isinstance(items, list):
+                    raise ValueError(f"Field '{kind}' must be a list")
+                for item in items:
+                    if not isinstance(item, dict) or not isinstance(item.get("deleted", False), bool):
+                        counts["rejected"] += 1
+                        continue
+                    # A backup is never a deletion request. Preserve explicit v1
+                    # session deletes but do not apply stale cached tombstones.
+                    if item.get("deleted"):
+                        explicit = kind == "sessions" and set(item) == {"sessionId", "deleted"}
+                        if importing or (not versioned and not explicit):
+                            counts["conflicts"] += 1
+                            continue
+                    try:
+                        if kind == "sessions":
+                            status = self._save_session(
+                                conn, user_id, item, defaults, versioned, revision, stamp, affected
+                            )
+                        elif kind == "baselines":
+                            status = self._save_baseline(
+                                conn, user_id, item, platform, versioned, revision, stamp, affected
+                            )
+                        else:
+                            status = self._sync_alias(conn, user_id, item, versioned, revision, stamp)
+                    except (TypeError, ValueError, OverflowError):
+                        status = "rejected"
+                    counts[status] += 1
+            for pkg in sorted(affected):
+                self._reconcile_pcvr(conn, user_id, pkg, revision, stamp)
+            if affected:
+                self._reconcile_pcvr_transports(conn, user_id, revision, stamp)
+            if counts["accepted"] or counts["acceptedBaselines"] or counts["acceptedAliases"]:
+                self._save_clock(conn, user_id, revision, stamp)
+        return {**counts, "syncVersion": 2, "serverTimeMs": stamp}
 
     def pull_sync(
         self,
         since_ms: int = 0,
         exclude_device: str = "",
         user_id: str = LEGACY_USER_ID,
+        since_revision: int | None = None,
     ) -> dict[str, Any]:
-        server_now = now_ms()
+        versioned = since_revision is not None
+        cursor = since_revision if versioned else since_ms
+        if cursor is None or not 0 <= cursor < 2**63:
+            raise ValueError("Invalid sync cursor")
         with self._lock, self._connect() as conn:
-            if exclude_device:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM play_sessions
-                    WHERE user_id = ? AND updated_at_ms > ? AND device_id != ?
-                    ORDER BY start_time_ms ASC
-                    """,
-                    (user_id, since_ms, exclude_device),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM play_sessions
-                    WHERE user_id = ? AND updated_at_ms > ?
-                    ORDER BY start_time_ms ASC
-                    """,
-                    (user_id, since_ms),
-                ).fetchall()
-
+            # All three tables and the high-water mark must share one SQLite snapshot.
+            conn.execute("BEGIN" if versioned else "BEGIN IMMEDIATE")
+            revision, last_ms = self._clock(conn, user_id)
+            stamp = max(now_ms(), last_ms)
+            if not versioned and stamp > last_ms:
+                # Keep old timestamp clients safe even when a push occurs in this same millisecond.
+                self._save_clock(conn, user_id, revision, stamp)
+            column = "revision" if versioned else "updated_at_ms"
+            if versioned and cursor > revision:
+                cursor = 0  # Full refresh after a database restore.
+            omit_device = bool(not versioned and exclude_device)
+            device_clause = " AND device_id != ?" if omit_device else ""
+            args = (user_id, cursor, exclude_device) if omit_device else (user_id, cursor)
+            rows = conn.execute(
+                f"SELECT * FROM play_sessions WHERE user_id = ? AND {column} > ?{device_clause} "
+                "ORDER BY start_time_ms ASC", args,
+            ).fetchall()
             baseline_rows = conn.execute(
-                """
-                SELECT * FROM legacy_baselines
-                WHERE user_id = ? AND updated_at_ms > ?
-                ORDER BY updated_at_ms ASC
-                """,
-                (user_id, since_ms),
+                f"SELECT * FROM legacy_baselines WHERE user_id = ? AND {column} > ? "
+                "ORDER BY updated_at_ms ASC", (user_id, cursor),
             ).fetchall()
-
             dev_rows = conn.execute(
-                "SELECT * FROM devices WHERE user_id = ? ORDER BY last_sync_at_ms DESC",
-                (user_id,),
+                "SELECT * FROM devices WHERE user_id = ? ORDER BY last_sync_at_ms DESC", (user_id,),
             ).fetchall()
-
             alias_rows = conn.execute(
-                "SELECT * FROM game_aliases WHERE user_id = ? ORDER BY updated_at_ms ASC",
-                (user_id,),
+                "SELECT * FROM game_aliases WHERE user_id = ? AND "
+                + ("revision > ?" if versioned else "deleted = 0")
+                + " ORDER BY updated_at_ms ASC",
+                (user_id, cursor) if versioned else (user_id,),
             ).fetchall()
-
         return {
-            "serverTimeMs": server_now,
+            "syncVersion": 2,
+            "revision": revision,
+            "serverTimeMs": stamp,
             "sessions": [self._row_to_session(r) for r in rows],
             "baselines": [self._row_to_baseline(r) for r in baseline_rows],
             "devices": [self._row_to_device(r) for r in dev_rows],
-            "aliases": [
-                {
-                    "packageName": r["package_name"],
-                    "canonicalId": r["canonical_id"],
-                    "displayName": r["display_name"],
-                    "updatedAtMs": r["updated_at_ms"],
-                }
-                for r in alias_rows
-            ],
+            "aliases": [self._row_to_alias(r) for r in alias_rows],
         }
 
     def _build_filter_sql(
@@ -1051,15 +1318,17 @@ class VRTimeStore:
                 (user_id,),
             ).fetchall()
             base_rows = conn.execute(
-                "SELECT * FROM legacy_baselines WHERE user_id = ? AND deleted = 0 ORDER BY duration_ms DESC",
-                (user_id,),
+                "SELECT * FROM legacy_baselines WHERE user_id = ? "
+                "AND (deleted = 0 OR (cumulative_ms > 0 AND ?)) ORDER BY duration_ms DESC",
+                (user_id, fmt.lower() != "csv"),
             ).fetchall()
             alias_rows = conn.execute(
-                "SELECT * FROM game_aliases WHERE user_id = ? ORDER BY updated_at_ms ASC",
+                "SELECT * FROM game_aliases WHERE user_id = ? AND deleted = 0 ORDER BY updated_at_ms ASC",
                 (user_id,),
             ).fetchall()
         sessions = [self._row_to_session(r) for r in rows]
-        baselines = [self._row_to_baseline(r) for r in base_rows]
+        # A fully covered snapshot must survive JSON backup and be re-evaluated on import.
+        baselines = [dict(self._row_to_baseline(r), deleted=False) for r in base_rows]
         aliases = [
             {
                 "packageName": r["package_name"],
@@ -1193,18 +1462,14 @@ class VRTimeStore:
     @classmethod
     def _effective_baselines_for_totals(
         cls,
-        sessions: list[dict[str, Any]],
         baselines: list[dict[str, Any]],
-        suppress_streaming_transport: bool = False,
+        has_pcvr: bool,
     ) -> list[dict[str, Any]]:
         """
         Mirrors Android `SessionAggregator.effectiveBaselinesForTotals`:
         Excludes headset streaming-transport historical baselines (e.g. PICO 互联 22h)
         whenever concrete PCVR game tracking is active across the account.
         """
-        has_pcvr = suppress_streaming_transport or any(
-            s.get("platform") == "pcvr" for s in sessions
-        )
         if has_pcvr:
             return [b for b in baselines if not cls._is_streaming_transport(b)]
 
@@ -1216,7 +1481,7 @@ class VRTimeStore:
 
         remaining_credit = pcvr_baseline_total_ms
         out: list[dict[str, Any]] = []
-        for b in sorted(baselines, key=lambda x: int(x["durationMs"]), reverse=True):
+        for b in sorted(baselines, key=lambda x: (-int(x["durationMs"]), x["baselineId"])):
             if not cls._is_streaming_transport(b):
                 out.append(b)
             else:
@@ -1229,6 +1494,26 @@ class VRTimeStore:
                     adj["durationMs"] = left
                     out.append(adj)
         return out
+
+    def _stats_baselines(
+        self,
+        conn: sqlite3.Connection,
+        user_id: str,
+        platform: str,
+        category: str,
+        has_pcvr: bool,
+    ) -> list[dict[str, Any]]:
+        # Allocate Steam credit once across the account before hiding other platforms.
+        rows = conn.execute(
+            "SELECT * FROM legacy_baselines WHERE user_id = ? AND deleted = 0",
+            (user_id,),
+        )
+        effective = self._effective_baselines_for_totals([self._row_to_baseline(r) for r in rows], has_pcvr)
+        return [
+            b for b in effective
+            if (not platform or platform == "all" or b["platform"] == platform.lower())
+            and (not category or category == "all" or b["category"] == category.lower())
+        ]
 
     def get_overview(
         self,
@@ -1257,21 +1542,10 @@ class VRTimeStore:
                 """,
                 params,
             ).fetchall()
-            raw_baseline_rows = conn.execute(
-                f"""
-                SELECT * FROM legacy_baselines
-                WHERE {where_sql}
-                """,
-                params,
-            ).fetchall()
+            all_baselines = self._stats_baselines(conn, user_id, platform, category, has_pcvr)
 
         all_sessions = self._effective_sessions_for_totals(
             [self._row_to_session(r) for r in raw_session_rows],
-            suppress_streaming_transport=has_pcvr,
-        )
-        all_baselines = self._effective_baselines_for_totals(
-            all_sessions,
-            [self._row_to_baseline(r) for r in raw_baseline_rows],
             suppress_streaming_transport=has_pcvr,
         )
 
@@ -1333,7 +1607,7 @@ class VRTimeStore:
         )
         lifetime_ms = exact_all_ms + legacy_ms
         lifetime_stream_ms = exact_stream_ms + legacy_stream_ms
-        streaming_share = round((lifetime_stream_ms / lifetime_ms) * 100) if lifetime_ms > 0 else 0
+        streaming_share = lifetime_stream_ms * 100 // lifetime_ms if lifetime_ms > 0 else 0
 
         top_apps = self.get_apps(platform=platform, category=category, user_id=user_id)[:8]
 
@@ -1392,9 +1666,9 @@ class VRTimeStore:
         grouped: dict[str, dict[str, Any]] = {}
         for s in sessions:
             pkg = s["packageName"]
-            cid, cname, _ = resolve_canonical_game(pkg, s["appName"], custom_aliases)
+            cid, cname, is_custom = resolve_canonical_game(pkg, s["appName"], custom_aliases)
             norm = normalize_title_key(cname)
-            if cid.startswith("pkg:") and len(norm) >= 3 and norm in title_to_cid:
+            if not is_custom and cid.startswith("pkg:") and len(norm) >= 3 and norm in title_to_cid:
                 cid = title_to_cid[norm]
                 cname = grouped[cid]["appName"]
             elif len(norm) >= 3 and norm not in title_to_cid:
@@ -1463,6 +1737,7 @@ class VRTimeStore:
 
         return {
             "date": date_str,
+            "tzOffsetMinutes": self.tz_offset_minutes,
             "totalMs": total_ms,
             "standaloneMs": total_ms - streaming_ms,
             "streamingMs": streaming_ms,
@@ -1495,21 +1770,10 @@ class VRTimeStore:
                 params,
             ).fetchall()
 
-            raw_baseline_rows = conn.execute(
-                f"""
-                SELECT * FROM legacy_baselines
-                WHERE {where_sql}
-                """,
-                params,
-            ).fetchall()
+            effective_baselines = self._stats_baselines(conn, user_id, platform, category, has_pcvr)
 
         effective_sessions = self._effective_sessions_for_totals(
             [self._row_to_session(r) for r in raw_session_rows],
-            suppress_streaming_transport=has_pcvr,
-        )
-        effective_baselines = self._effective_baselines_for_totals(
-            effective_sessions,
-            [self._row_to_baseline(r) for r in raw_baseline_rows],
             suppress_streaming_transport=has_pcvr,
         )
 
@@ -1520,7 +1784,7 @@ class VRTimeStore:
         def resolve_group(pkg: str, app_name: str) -> tuple[str, str, bool]:
             cid, cname, is_custom = resolve_canonical_game(pkg, app_name, custom_aliases)
             norm = normalize_title_key(cname)
-            if cid.startswith("pkg:") and len(norm) >= 3 and norm in title_to_cid:
+            if not is_custom and cid.startswith("pkg:") and len(norm) >= 3 and norm in title_to_cid:
                 existing_cid = title_to_cid[norm]
                 return existing_cid, merged[existing_cid]["appName"], False
             if len(norm) >= 3 and norm not in title_to_cid:
@@ -1533,6 +1797,7 @@ class VRTimeStore:
                     "canonicalId": cid,
                     "packageName": pkg,
                     "packages": [],
+                    "customPackages": [],
                     "appName": display_name,
                     "category": cat,
                     "exactMs": 0,
@@ -1552,8 +1817,9 @@ class VRTimeStore:
             cur = merged[cid]
             if pkg not in cur["packages"]:
                 cur["packages"].append(pkg)
-            if is_custom:
-                cur["isCustomMerged"] = True
+                if is_custom:
+                    cur["isCustomMerged"] = True
+                    cur["customPackages"].append(pkg)
             return cur
 
         for s in effective_sessions:
@@ -1634,6 +1900,7 @@ class VRTimeStore:
             "durationMs": r["duration_ms"],
             "localDate": r["local_date"],
             "streamingClient": r["streaming_client"],
+            "revision": r["revision"],
             "updatedAtMs": r["updated_at_ms"],
             "deleted": bool(r["deleted"]),
         }
@@ -1649,6 +1916,10 @@ class VRTimeStore:
             "durationMs": r["duration_ms"],
             "source": r["source"],
             "note": r["note"],
+            "revision": r["revision"],
+            "cumulativeMs": r["cumulative_ms"],
+            "coveredFromMs": r["covered_from_ms"],
+            "coveredUntilMs": r["covered_until_ms"],
             "updatedAtMs": r["updated_at_ms"],
             "deleted": bool(r["deleted"]),
         }
@@ -1809,30 +2080,29 @@ class LanDiscoveryResponder:
 
 
 class PCVRAutoWatcher:
-    """
-    Zero-config background daemon inside vrtime_server.py that watches SteamVR logs
-    (`gameprocess_log.txt` & `vrmonitor.txt`) every 20s and automatically syncs both
-    live ongoing streaming games and completed sessions into the bound local user account.
-    """
+    """Sync this PC only after its owner explicitly opts in on the local dashboard."""
 
     def __init__(self, store: VRTimeStore, interval_sec: int = 20, enabled: bool = True) -> None:
         self.store = store
         self.interval_sec = max(5, interval_sec)
-        self._enabled = enabled
+        self.available = enabled
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._lock = threading.RLock()
         self._thread: threading.Thread | None = None
-        self._last_sync_at_ms: int = 0
-        self._last_log_sig: tuple[tuple[str, float, int], ...] = ()
-        self._last_session_sig: dict[tuple[str, str], tuple[int, int]] = {}
-        self._last_baseline_sig: dict[tuple[str, str], int] = {}
+        self._reset()
+
+    def _reset(self) -> None:
+        self._last_sync_at_ms = 0
+        self._last_log_sig: tuple[tuple[str, int, int], ...] | None = None
+        self._sessions: dict[str, dict[str, Any]] = {}
+        self._baselines: dict[str, dict[str, Any]] = {}
         self._live_games: list[str] = []
-        self._last_error: str = ""
-        self._synced_total_sessions: int = 0
+        self._pending_live = False
+        self._last_error = ""
 
     def start(self) -> None:
-        if self._thread is not None:
+        if self._thread is not None or not self.available:
             return
         self._thread = threading.Thread(target=self._loop, name="vrtime-pcvr-watcher", daemon=True)
         self._thread.start()
@@ -1841,48 +2111,36 @@ class PCVRAutoWatcher:
         self._stop.set()
         self._wake.set()
 
-    def bind_user(self, user_id: str, enable: bool = True) -> None:
-        if not user_id or user_id == LEGACY_USER_ID:
-            return
-        self.store.set_setting("pcvr_auto_user_id", user_id)
-        if enable:
-            self.store.set_setting("pcvr_auto_enabled", "1")
-            with self._lock:
-                self._enabled = True
-        self.trigger_now()
-
-    def set_enabled(self, enabled: bool, user_id: str | None = None) -> None:
-        if user_id and user_id != LEGACY_USER_ID:
-            self.store.set_setting("pcvr_auto_user_id", user_id)
-        self.store.set_setting("pcvr_auto_enabled", "1" if enabled else "0")
+    def set_enabled(self, enabled: bool, user_id: str) -> None:
+        if not self.available or not user_id or user_id == LEGACY_USER_ID:
+            raise PermissionError("本机 SteamVR 绑定不可用")
         with self._lock:
-            self._enabled = enabled
-        if enabled:
-            self.trigger_now()
+            target = self.store.resolve_auto_pcvr_user()
+            if target and target["userId"] != user_id:
+                raise PermissionError("请先使用原账号解除本机 SteamVR 绑定")
+            if not enabled and not target:
+                raise PermissionError("当前账号未绑定本机 SteamVR")
+            if enabled and target:
+                return
+            self.store.set_setting("pcvr_bound_user_id", user_id if enabled else "")
+            self._reset()
+            self._wake.set()
 
-    def trigger_now(self) -> None:
+    def status(self, user_id: str) -> dict[str, Any]:
         with self._lock:
-            self._last_log_sig = ()
-        self._wake.set()
-
-    def is_enabled(self) -> bool:
-        stored = self.store.get_setting("pcvr_auto_enabled", "")
-        if stored in {"0", "1"}:
-            return stored == "1"
-        with self._lock:
-            return self._enabled
-
-    def status(self) -> dict[str, Any]:
-        target = self.store.resolve_auto_pcvr_user()
-        with self._lock:
+            target = self.store.resolve_auto_pcvr_user() if self.available else None
+            mine = target is not None and target["userId"] == user_id
             return {
-                "enabled": self.is_enabled(),
-                "boundUser": target,
-                "liveGames": list(self._live_games),
-                "lastSyncAtMs": self._last_sync_at_ms,
-                "syncedSessionCount": self._synced_total_sessions,
+                "available": self.available and (not target or mine),
+                "bound": target is not None,
+                "boundToMe": mine,
+                "enabled": mine,
+                "boundUser": target if mine else None,
+                "liveGames": list(self._live_games) if mine else [],
+                "lastSyncAtMs": self._last_sync_at_ms if mine else 0,
+                "syncedSessionCount": len(self._sessions) if mine else 0,
                 "intervalSec": self.interval_sec,
-                "lastError": self._last_error,
+                "lastError": self._last_error if mine else "",
             }
 
     def _load_recover_module(self):
@@ -1893,90 +2151,83 @@ class PCVRAutoWatcher:
 
         return vrtime_recover
 
-    def run_tick(self, force: bool = False) -> dict[str, Any]:
-        if not self.is_enabled():
-            return {"skipped": "disabled"}
-        target = self.store.resolve_auto_pcvr_user()
-        if not target:
-            return {"skipped": "no_bound_user"}
-        uid = target["userId"]
-
-        try:
-            vrtime_recover = self._load_recover_module()
-            roots = vrtime_recover.discover_steam_roots()
-            sig_items: list[tuple[str, float, int]] = []
-            for r in roots:
-                for rel in ("logs/gameprocess_log.txt", "logs/vrmonitor.txt"):
-                    fp = r / rel
-                    if fp.exists():
-                        st = fp.stat()
-                        sig_items.append((str(fp), st.st_mtime, st.st_size))
-            sig = tuple(sig_items)
-
-            with self._lock:
-                has_live = len(self._live_games) > 0
-                unchanged = (not force) and (not has_live) and (sig == self._last_log_sig)
-            if unchanged:
-                return {"skipped": "unchanged"}
-
-            pcvr_sessions, pcvr_baselines, meta = vrtime_recover.recover_all_local_pcvr(include_live=True)
-            live_games = list(meta.get("liveGames") or [])
-
-            # Diff-filter so unchanged historical sessions aren't re-written every 20s
-            changed_sessions = []
-            changed_baselines = []
-            with self._lock:
-                for s in pcvr_sessions:
-                    key = (uid, s["sessionId"])
-                    val = (int(s["endTimeMs"]), int(s["durationMs"]))
-                    prev = self._last_session_sig.get(key)
-                    if prev is None or abs(val[1] - prev[1]) >= 10_000 or abs(val[0] - prev[0]) >= 10_000:
-                        changed_sessions.append(s)
-                        self._last_session_sig[key] = val
-                for b in pcvr_baselines:
-                    key = (uid, b["baselineId"])
-                    val_b = int(b["durationMs"])
-                    if self._last_baseline_sig.get(key) != val_b:
-                        changed_baselines.append(b)
-                        self._last_baseline_sig[key] = val_b
-
-            accepted = 0
-            if changed_sessions or changed_baselines:
-                res = self.store.push_sync(
-                    {
-                        "device": {
-                            "deviceId": "pc-steamvr",
-                            "deviceName": "PCVR (SteamVR)",
-                            "platform": "pcvr",
-                            "appVersion": APP_VERSION,
-                        },
-                        "sessions": changed_sessions,
-                        "baselines": changed_baselines,
-                    },
-                    user_id=uid,
-                )
-                accepted = int(res.get("accepted") or 0)
-
-            with self._lock:
-                self._last_log_sig = sig
-                self._live_games = live_games
-                self._last_error = ""
-                if accepted > 0 or self._last_sync_at_ms == 0:
-                    self._last_sync_at_ms = now_ms()
-                    self._synced_total_sessions = len(pcvr_sessions)
-
-            return {"pushedSessions": len(changed_sessions), "pushedBaselines": len(changed_baselines), "liveGames": live_games}
-        except Exception as exc:
-            with self._lock:
+    def run_tick(self, force: bool = False, user_id: str | None = None) -> dict[str, Any]:
+        # A manual scan, an automatic tick and an unbind must never overlap.
+        with self._lock:
+            try:
+                target = self.store.resolve_auto_pcvr_user() if self.available else None
+                if user_id is not None and (not target or target["userId"] != user_id):
+                    return {"skipped": "not_owner"}
+                if not target:
+                    return {"skipped": "no_bound_user" if self.available else "disabled"}
+                return self._scan(target["userId"], force)
+            except Exception as exc:
+                self._last_log_sig = None
                 self._last_error = str(exc)
-            return {"error": str(exc)}
+                return {"error": self._last_error}
+
+    def _scan(self, uid: str, force: bool) -> dict[str, Any]:
+        recover = self._load_recover_module()
+        sig = recover.pcvr_source_signature(recover.discover_steam_roots())
+        if not force and not self._live_games and not self._pending_live and sig == self._last_log_sig:
+            return {"skipped": "unchanged"}
+
+        sessions, baselines, meta = recover.recover_all_local_pcvr(include_live=True)
+        # updatedAtMs is generated at scan time. Keep every actual snapshot field,
+        # including cumulativeMs and its coverage even when the remainder did not change.
+        new_sessions = {s["sessionId"]: dict(s) for s in sessions}
+        new_baselines = {
+            b["baselineId"]: {k: v for k, v in b.items() if k != "updatedAtMs"}
+            for b in baselines
+        }
+        changed_sessions = [s for sid, s in new_sessions.items() if self._sessions.get(sid) != s]
+        changed_baselines = [b for bid, b in new_baselines.items() if self._baselines.get(bid) != b]
+        accepted = accepted_baselines = conflicts = 0
+        if changed_sessions or changed_baselines:
+            res = self.store.push_sync(
+                {
+                    "device": {
+                        "deviceId": "pc-steamvr",
+                        "deviceName": "PCVR (SteamVR)",
+                        "platform": "pcvr",
+                        "appVersion": APP_VERSION,
+                    },
+                    "sessions": changed_sessions,
+                    "baselines": changed_baselines,
+                },
+                user_id=uid,
+            )
+            accepted = res["accepted"]
+            accepted_baselines = res["acceptedBaselines"]
+            conflicts = res.get("conflicts", 0)
+            # A conflict can be a deliberate deletion. Respect it, and retry invalid
+            # or unacknowledged rows without advancing the in-memory checkpoint.
+            acknowledged = accepted + accepted_baselines + conflicts
+            if res.get("rejected") or acknowledged != len(changed_sessions) + len(changed_baselines):
+                raise ValueError("SteamVR 数据未全部入库，将重试")
+
+        self._sessions = new_sessions
+        self._baselines = new_baselines
+        self._last_log_sig = sig
+        self._live_games = list(meta.get("liveGames") or [])
+        self._pending_live = bool(meta.get("hasPendingLive"))
+        self._last_sync_at_ms = now_ms()
+        self._last_error = ""
+        return {
+            "acceptedSessions": accepted,
+            "acceptedBaselines": accepted_baselines,
+            "conflicts": conflicts,
+            "activeDays": len({s.get("localDate") for s in sessions if s.get("localDate")}),
+            "games": sorted({s["appName"] for s in sessions + baselines if s.get("appName")}),
+            "meta": meta,
+            "liveGames": self._live_games,
+        }
 
     def _loop(self) -> None:
-        # Initial quick scan shortly after startup
         self._wake.wait(timeout=2.0)
         while not self._stop.is_set():
             self._wake.clear()
-            self.run_tick(force=False)
+            self.run_tick()
             self._wake.wait(timeout=self.interval_sec)
 
 
@@ -2039,16 +2290,30 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
 
     def _resolve_user(self) -> dict[str, Any] | None:
         raw_token = self._extract_bearer()
-        if raw_token:
-            user = self.server.store.authenticate_token(raw_token)
-            if user:
-                return user
-            if self.server.sync_token and hmac.compare_digest(raw_token, self.server.sync_token):
-                return self.server.store.get_legacy_user()
+        if not raw_token:
             return None
-        if not self.server.sync_token:
+        user = self.server.store.authenticate_token(raw_token)
+        if user:
+            return user
+        if self.server.sync_token and hmac.compare_digest(raw_token.encode(), self.server.sync_token.encode()):
             return self.server.store.get_legacy_user()
         return None
+
+    def _is_local_pcvr_request(self) -> bool:
+        # A local reverse proxy also connects over loopback. Require a direct
+        # dashboard host and reject forwarded and cross-origin browser requests.
+        if not self.client_address or self.client_address[0] not in {"127.0.0.1", "::1"}:
+            return False
+        if any(h.lower().startswith("x-forwarded-") or h.lower() in {"forwarded", "x-real-ip", "via"}
+               for h in self.headers):
+            return False
+        host = self.headers.get("Host", "").lower()
+        port = self.server.server_port
+        hosts = {"localhost", "127.0.0.1", "[::1]"}
+        if host not in {f"{h}:{port}" for h in hosts} and not (port == 80 and host in hosts):
+            return False
+        origin = self.headers.get("Origin")
+        return origin is None or origin.lower() == f"http://{host}"
 
     def _read_json_body(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length") or 0)
@@ -2112,6 +2377,7 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
                     "app": "VRTime",
                     "version": APP_VERSION,
                     "authModes": ["account"],
+                    "syncVersion": 2,
                     "serverTimeMs": now_ms(),
                 },
             )
@@ -2134,7 +2400,9 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/v1/sync/pull":
                 since = int((qs.get("since") or ["0"])[0])
                 exclude = (qs.get("exclude_device") or [""])[0]
-                self._send_json(HTTPStatus.OK, self.server.store.pull_sync(since, exclude, user_id=uid))
+                revision = int(qs["sinceRevision"][0]) if "sinceRevision" in qs else None
+                result = self.server.store.pull_sync(since, exclude, user_id=uid, since_revision=revision)
+                self._send_json(HTTPStatus.OK, result)
             elif path == "/api/v1/baselines":
                 platform = (qs.get("platform") or ["all"])[0]
                 category = (qs.get("category") or ["all"])[0]
@@ -2183,16 +2451,11 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/v1/devices":
                 self._send_json(HTTPStatus.OK, {"devices": self.server.store.list_devices(user_id=uid)})
             elif path == "/api/v1/pcvr/watcher":
-                client_ip = (self.client_address[0] if self.client_address else "")
-                if client_ip not in {"127.0.0.1", "::1"}:
-                    self._send_json(HTTPStatus.OK, {"enabled": False, "localOnly": True})
-                    return
-                if self.server.pcvr_watcher is None:
-                    self._send_json(HTTPStatus.OK, {"enabled": False, "available": False})
-                    return
-                st = self.server.pcvr_watcher.status()
-                st["available"] = True
-                self._send_json(HTTPStatus.OK, st)
+                watcher = self.server.pcvr_watcher
+                if not watcher or user.get("isLegacy") or not self._is_local_pcvr_request():
+                    self._send_json(HTTPStatus.OK, {"enabled": False, "available": False, "localOnly": True})
+                else:
+                    self._send_json(HTTPStatus.OK, watcher.status(uid))
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
         except ValueError as exc:
@@ -2232,7 +2495,6 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
         if path in {"/api/v1/auth/register", "/api/v1/auth/login"}:
             try:
                 body = self._read_json_body()
-                client_ip = self.client_address[0] if self.client_address else ""
                 if path == "/api/v1/auth/register":
                     res = self.server.store.register_user(
                         username=str(body.get("username") or ""),
@@ -2251,11 +2513,6 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
                         device_id=str(body.get("deviceId") or ""),
                         device_name=str(body.get("deviceName") or ""),
                     )
-                if self.server.pcvr_watcher and is_local_or_lan_ip(client_ip):
-                    self.server.pcvr_watcher.bind_user(res["user"]["userId"], enable=True)
-                    # Run an immediate quick scan so a headset logging in over Wi-Fi/USB pulls
-                    # all PCVR SteamVR games in its very first post-login sync!
-                    self.server.pcvr_watcher.run_tick(force=True)
                 self._send_json(HTTPStatus.OK, res)
             except (ValueError, json.JSONDecodeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
@@ -2288,65 +2545,38 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
                     "device": body.get("device") or {
                         "deviceId": "web-import",
                         "deviceName": "历史导入",
-                        "platform": "pcvr",
+                        "platform": "android",
                         "appVersion": APP_VERSION,
                     },
                     "sessions": body.get("sessions") or [],
                     "baselines": body.get("baselines") or [],
                     "aliases": body.get("aliases") or [],
                 }
-                result = self.server.store.push_sync(import_payload, user_id=uid)
+                result = self.server.store.push_sync(import_payload, user_id=uid, importing=True)
                 self._send_json(HTTPStatus.OK, result)
-            elif path == "/api/v1/pcvr/scan-local":
-                # Restrict local SteamVR filesystem scan strictly to loopback requests
-                client_ip = (self.client_address[0] if self.client_address else "")
-                if client_ip not in {"127.0.0.1", "::1"}:
-                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "仅允许本机回环请求扫描本地 SteamVR 日志"})
+            elif path in {"/api/v1/pcvr/watcher", "/api/v1/pcvr/scan-local"}:
+                watcher = self.server.pcvr_watcher
+                if not watcher or not watcher.available or user.get("isLegacy") or not self._is_local_pcvr_request():
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "请在允许同步的本机打开 VRTime 并登录个人账号"})
                     return
-                tools_dir = str((BASE_DIR.parent / "tools").resolve())
-                if tools_dir not in sys.path:
-                    sys.path.insert(0, tools_dir)
-                import vrtime_recover  # type: ignore
-
-                pcvr_sessions, pcvr_baselines, meta = vrtime_recover.recover_all_local_pcvr()
-                import_payload = {
-                    "device": {
-                        "deviceId": "pc-steamvr",
-                        "deviceName": "PCVR (SteamVR)",
-                        "platform": "pcvr",
-                        "appVersion": APP_VERSION,
-                    },
-                    "sessions": pcvr_sessions,
-                    "baselines": pcvr_baselines,
-                }
-                sync_res = self.server.store.push_sync(import_payload, user_id=uid)
-                if self.server.pcvr_watcher and not user.get("isLegacy"):
-                    self.server.pcvr_watcher.bind_user(uid, enable=True)
-                active_days = len({s["localDate"] for s in pcvr_sessions})
-                games = sorted({s["appName"] for s in pcvr_sessions} | {b["appName"] for b in pcvr_baselines})
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "acceptedSessions": sync_res["accepted"],
-                        "acceptedBaselines": sync_res["acceptedBaselines"],
-                        "activeDays": active_days,
-                        "games": games,
-                        "meta": meta,
-                    },
-                )
-            elif path == "/api/v1/pcvr/watcher":
-                client_ip = (self.client_address[0] if self.client_address else "")
-                if client_ip not in {"127.0.0.1", "::1"}:
-                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "仅允许本机回环请求管理自动监听"})
-                    return
-                if self.server.pcvr_watcher is None:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "PCVR 自动监听未启用"})
-                    return
-                enabled = bool(body.get("enabled", True))
-                self.server.pcvr_watcher.set_enabled(enabled, user_id=None if user.get("isLegacy") else uid)
-                st = self.server.pcvr_watcher.status()
-                st["available"] = True
-                self._send_json(HTTPStatus.OK, st)
+                if path == "/api/v1/pcvr/watcher":
+                    enabled = body.get("enabled")
+                    if not isinstance(enabled, bool):
+                        raise ValueError("请明确选择开启或关闭 SteamVR 同步")
+                    try:
+                        watcher.set_enabled(enabled, uid)
+                    except PermissionError as exc:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+                        return
+                    self._send_json(HTTPStatus.OK, watcher.status(uid))
+                else:
+                    result = watcher.run_tick(force=True, user_id=uid)
+                    if result.get("skipped") == "not_owner":
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "请先绑定本机 SteamVR"})
+                    elif "error" in result:
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, result)
+                    else:
+                        self._send_json(HTTPStatus.OK, result)
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Endpoint not found"})
         except (ValueError, json.JSONDecodeError) as exc:
@@ -2403,7 +2633,7 @@ def main() -> None:
     print(f"[VRTime] Server v{APP_VERSION} listening on http://{host}:{port}")
     if lan_ok:
         print(f"[VRTime] LAN Wi-Fi auto-discovery active on UDP :{discovery_port}")
-    if auto_watch:
+    if auto_watch and store.resolve_auto_pcvr_user():
         print(f"[VRTime] SteamVR auto-sync watcher active (every {watch_interval}s)")
     if enable_emu:
         print(f"[VRTime] Live Android Emulator view enabled at http://127.0.0.1:{port}/emulator")

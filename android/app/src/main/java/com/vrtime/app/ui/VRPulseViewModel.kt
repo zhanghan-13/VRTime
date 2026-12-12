@@ -4,13 +4,19 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.vrtime.app.BuildConfig
 import com.vrtime.app.data.DataExporter
 import com.vrtime.app.data.ExportFormat
 import com.vrtime.app.data.SettingsStore
 import com.vrtime.app.data.VRPulseDatabase
 import com.vrtime.app.data.toDomain
-import com.vrtime.app.data.toEntity
+import com.vrtime.app.sync.SyncRepository
+import com.vrtime.app.sync.ChooseHeadset
+import androidx.room.withTransaction
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import com.vrtime.app.model.AccountProfile
 import com.vrtime.app.model.AppCategory
 import com.vrtime.app.model.AppSortMode
@@ -70,6 +76,7 @@ data class VRPulseUiState(
     val allApps: List<AppStat> = emptyList(),
     val isAuthenticating: Boolean = false,
     val isSyncing: Boolean = false,
+    val previousHeadsets: Map<String, String> = emptyMap(),
     val isCollecting: Boolean = false,
     val isScanningHistory: Boolean = false,
     val isExporting: Boolean = false,
@@ -80,9 +87,8 @@ data class VRPulseUiState(
 
 class VRPulseViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
-    private val db = VRPulseDatabase.getInstance(application)
-    private val dao = db.sessionDao()
-    private val baselineDao = db.legacyBaselineDao()
+    private val repository = SyncRepository(application)
+    private var foregroundSync: Job? = null
     private val settingsStore = SettingsStore(application)
     private val collector = UsageStatsCollector(application)
     private val syncClient = CloudSyncClient()
@@ -109,23 +115,17 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         observeData()
         updateBackgroundSyncSchedule(configFlow.value)
         startForegroundAutoSyncLoop()
-        viewModelScope.launch {
-            // One-time cleanup of any legacy demo rows from older builds
-            withContext(Dispatchers.IO) {
-                dao.clearDemoSessions()
-                baselineDao.clearDemoBaselines()
-            }
-            if (collector.hasUsageStatsPermission()) {
-                val hasBaselines = withContext(Dispatchers.IO) {
-                    baselineDao.getAllBaselines().isNotEmpty()
-                }
-                if (!hasBaselines) {
-                    scanHeadsetHistoryNow()
-                } else {
-                    collectUsageNow(silent = true)
-                }
-            }
-            maybeAutoSyncInBackground(force = true)
+        refreshData(force = true)
+    }
+
+    private fun refreshData(force: Boolean = false) {
+        val cfg = configFlow.value
+        val now = System.currentTimeMillis()
+        if (cfg.isAccountLoggedIn && (force || now - lastAutoSyncAtMs >= 45_000L)) {
+            maybeAutoSyncInBackground(force)
+        } else if (cfg.collectFromMs != Long.MAX_VALUE && collector.hasUsageStatsPermission() &&
+            now - lastCollectAtMs >= 5_000L && !_uiState.value.isSyncing) {
+            collectUsageNow(silent = true)
         }
     }
 
@@ -148,14 +148,6 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun rememberDiscoveredLanUrl(lanUrl: String) {
-        val clean = lanUrl.trim().trimEnd('/')
-        if (clean.isBlank() || clean == configFlow.value.discoveredLanUrl) return
-        val next = configFlow.value.copy(discoveredLanUrl = clean)
-        settingsStore.save(next)
-        configFlow.value = next
-    }
-
     private fun maybeAutoSyncInBackground(force: Boolean = false) {
         val cfg = configFlow.value
         if (!cfg.isAccountLoggedIn) return
@@ -166,77 +158,102 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         syncNow(silent = true)
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private fun observeData() {
-        val unsyncedTotalFlow = combine(
-            dao.observeUnsyncedCount(),
-            baselineDao.observeUnsyncedCount()
-        ) { sCount, bCount -> sCount + bCount }
-
-        val dataFlow = combine(
-            dao.observeAllSessions(),
-            baselineDao.observeAllBaselines(),
-            unsyncedTotalFlow
-        ) { sessions, baselines, unsynced -> Triple(sessions, baselines, unsynced) }
-
         viewModelScope.launch {
-            combine(
-                dataFlow,
-                filterFlow,
-                selectedDateFlow,
-                configFlow
-            ) { (sessionEntities, baselineEntities, unsyncedCount), filter, selDate, cfg ->
-                val activeSessions = sessionEntities.map { it.toDomain() }
-                val activeBaselines = baselineEntities.map { it.toDomain() }
+            configFlow.map { it.profileId }.distinctUntilChanged().flatMapLatest { profile ->
+                val db = VRPulseDatabase.getInstance(appContext, profile)
+                val sessions = db.sessionDao()
+                val baselines = db.legacyBaselineDao()
+                val unsynced = combine(
+                    sessions.observeUnsyncedCount(), baselines.observeUnsyncedCount()
+                ) { s, b -> s + b }
+                val data = combine(
+                    sessions.observeAllSessions(), baselines.observeAllBaselines(), unsynced
+                ) { s, b, count -> Triple(s, b, count) }
+                val profileConfig = combine(
+                    configFlow, db.syncDao().observeState(), db.syncDao().observeAliases()
+                ) { config, sync, aliases ->
+                    val cfg = config.copy(
+                        profileId = profile,
+                        lastPullRevision = sync?.revision ?: 0,
+                        lastSyncAtMs = sync?.lastSyncAtMs ?: 0,
+                        customGameAliases = aliases.filterNot { it.deleted }.associate { it.packageName to it.toDomain() }
+                    )
+                    cfg to aliases.count { !it.synced }
+                }
+                combine(data, filterFlow, selectedDateFlow, profileConfig) { rows, filter, selDate, account ->
+                    val (sessionEntities, baselineEntities, unsyncedCount) = rows
+                    val (cfg, dirtyAliases) = account
+                    val activeSessions = sessionEntities.map { it.toDomain() }
+                    val activeBaselines = baselineEntities.map { it.toDomain() }
 
-                // Deduplicate / suppress streaming-transport connectors (e.g. PICO 互联) against
-                // the FULL account dataset FIRST before applying platform filters (`PICO`/`Quest`/etc.)
-                // so switching to the `PICO` tab never resurrects superseded streaming-connector time.
-                val effectiveAllSessions = SessionAggregator.effectiveSessionsForTotals(activeSessions)
-                val effectiveAllBaselines = SessionAggregator.effectiveBaselinesForTotals(
-                    sessions = effectiveAllSessions,
-                    baselines = activeBaselines
-                )
-                val filteredSessions = SessionAggregator.filterSessions(effectiveAllSessions, filter)
-                val filteredBaselines = SessionAggregator.filterBaselines(effectiveAllBaselines, filter)
-                val today = LocalDate.now()
-                val summary = SessionAggregator.computeSummary(
-                    sessions = filteredSessions,
-                    baselines = filteredBaselines,
-                    today = today,
-                    windowDays = 182
-                )
-                val heatmap = SessionAggregator.computeHeatmapMap(filteredSessions)
-                val daySessions = filteredSessions
-                    .filter { it.localDate == selDate }
-                    .sortedBy { it.startTimeMs }
-                val dayApps = SessionAggregator.groupDaySessions(
-                    sessions = daySessions,
-                    customAliases = cfg.customGameAliases
-                )
-                val apps = SessionAggregator.computeAppStats(
-                    sessions = filteredSessions,
-                    baselines = filteredBaselines,
-                    customAliases = cfg.customGameAliases
-                )
+                    // Deduplicate / suppress streaming-transport connectors (e.g. PICO 互联) against
+                    // the FULL account dataset FIRST before applying platform filters (`PICO`/`Quest`/etc.)
+                    // so switching to the `PICO` tab never resurrects superseded streaming-connector time.
+                    val effectiveAllSessions = SessionAggregator.effectiveSessionsForTotals(activeSessions)
+                    val effectiveAllBaselines = SessionAggregator.effectiveBaselinesForTotals(
+                        sessions = effectiveAllSessions,
+                        baselines = activeBaselines
+                    )
+                    val filteredSessions = SessionAggregator.filterSessions(effectiveAllSessions, filter)
+                    val filteredBaselines = SessionAggregator.filterBaselines(effectiveAllBaselines, filter)
+                    val today = LocalDate.now()
+                    val summary = SessionAggregator.computeSummary(
+                        sessions = filteredSessions,
+                        baselines = filteredBaselines,
+                        today = today,
+                        windowDays = 182,
+                        preprocessed = true
+                    )
+                    val heatmap = SessionAggregator.computeHeatmapMap(filteredSessions)
+                    val daySessions = filteredSessions
+                        .filter { it.localDate == selDate }
+                        .sortedBy { it.startTimeMs }
+                    val dayApps = SessionAggregator.groupDaySessions(
+                        sessions = daySessions,
+                        customAliases = cfg.customGameAliases
+                    )
+                    val apps = SessionAggregator.computeAppStats(
+                        sessions = filteredSessions,
+                        baselines = filteredBaselines,
+                        preprocessed = true,
+                        customAliases = cfg.customGameAliases
+                    )
 
-                _uiState.value.copy(
-                    filterMode = filter,
-                    selectedDate = selDate,
-                    config = cfg,
-                    unsyncedCount = unsyncedCount,
-                    totalSessionCount = effectiveAllSessions.size,
-                    baselines = effectiveAllBaselines,
-                    summary = summary,
-                    heatmap = heatmap,
-                    selectedDaySessions = daySessions,
-                    selectedDayApps = dayApps,
-                    allApps = apps,
-                    selectedAppId = _uiState.value.selectedAppId
-                        ?.takeIf { id -> apps.any { it.canonicalId == id } }
-                        ?: apps.firstOrNull()?.canonicalId
-                )
-            }.collect { next ->
-                _uiState.value = next
+                    _uiState.value.copy(
+                        filterMode = filter,
+                        selectedDate = selDate,
+                        config = cfg,
+                        unsyncedCount = unsyncedCount + dirtyAliases,
+                        totalSessionCount = effectiveAllSessions.size,
+                        baselines = effectiveAllBaselines,
+                        summary = summary,
+                        heatmap = heatmap,
+                        selectedDaySessions = daySessions,
+                        selectedDayApps = dayApps,
+                        allApps = apps,
+                        selectedAppId = _uiState.value.selectedAppId
+                            ?.takeIf { id -> apps.any { it.canonicalId == id } }
+                            ?: apps.firstOrNull()?.canonicalId
+                    )
+                }
+            }.flowOn(Dispatchers.Default).collect { next ->
+                val active = configFlow.value
+                if (next.config.profileId == active.profileId && next.config.syncToken == active.syncToken &&
+                    next.config.deviceId == active.deviceId) {
+                    _uiState.update { current ->
+                        current.copy(
+                            config = next.config, filterMode = next.filterMode, selectedDate = next.selectedDate,
+                            unsyncedCount = next.unsyncedCount, totalSessionCount = next.totalSessionCount,
+                            baselines = next.baselines, summary = next.summary, heatmap = next.heatmap,
+                            selectedDaySessions = next.selectedDaySessions, selectedDayApps = next.selectedDayApps,
+                            allApps = next.allApps,
+                            selectedAppId = current.selectedAppId?.takeIf { id -> next.allApps.any { it.canonicalId == id } }
+                                ?: next.selectedAppId
+                        )
+                    }
+                }
             }
         }
     }
@@ -255,21 +272,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         syncTodayDateIfRolledOver()
         val granted = collector.hasUsageStatsPermission()
         _uiState.update { it.copy(hasUsagePermission = granted) }
-        if (granted) {
-            viewModelScope.launch {
-                val hasBaselines = withContext(Dispatchers.IO) {
-                    baselineDao.getAllBaselines().isNotEmpty()
-                }
-                if (!hasBaselines) {
-                    scanHeadsetHistoryNow()
-                } else {
-                    collectUsageNow(silent = true)
-                }
-                maybeAutoSyncInBackground(force = false)
-            }
-        } else {
-            maybeAutoSyncInBackground(force = false)
-        }
+        refreshData()
     }
 
     fun onWindowFocusGained() {
@@ -278,27 +281,13 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         if (granted != _uiState.value.hasUsagePermission) {
             _uiState.update { it.copy(hasUsagePermission = granted) }
         }
-        val now = System.currentTimeMillis()
-        if (granted && !_uiState.value.isCollecting && now - lastCollectAtMs >= 5_000L) {
-            collectUsageNow(silent = true)
-        }
-        maybeAutoSyncInBackground(force = false)
+        refreshData()
     }
 
     fun selectTab(tab: NavTab) {
         syncTodayDateIfRolledOver()
         _uiState.update { it.copy(activeTab = tab) }
-        val now = System.currentTimeMillis()
-        if ((tab == NavTab.OVERVIEW || tab == NavTab.APPS) &&
-            collector.hasUsageStatsPermission() &&
-            !_uiState.value.isCollecting &&
-            now - lastCollectAtMs >= 15_000L
-        ) {
-            collectUsageNow(silent = true)
-        }
-        if (tab == NavTab.OVERVIEW || tab == NavTab.APPS) {
-            maybeAutoSyncInBackground(force = false)
-        }
+        if (tab == NavTab.OVERVIEW || tab == NavTab.APPS) refreshData()
     }
 
     fun selectFilter(mode: FilterMode) {
@@ -338,7 +327,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
             deviceName = deviceName.trim().ifBlank { configFlow.value.deviceName },
             platform = platform
         )
-        settingsStore.save(updated)
+        settingsStore.saveDevice(updated)
         configFlow.value = updated
         showBanner("设备信息已保存")
     }
@@ -347,6 +336,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     // Account Auth (Direct Password Login & Registration)
     // ------------------------------------------------------------------
     fun loginWithPassword(account: String, password: String) {
+        if (_uiState.value.isAuthenticating) return
         if (account.isBlank() || password.isBlank()) {
             showBanner("请输入用户名/邮箱与密码", isError = true)
             return
@@ -359,9 +349,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                 account = account,
                 password = password,
                 deviceId = cfg.deviceId,
-                deviceName = cfg.deviceName,
-                cachedLanUrl = cfg.discoveredLanUrl,
-                onLanServerDiscovered = ::rememberDiscoveredLanUrl
+                deviceName = cfg.deviceName
             )
             _uiState.update { it.copy(isAuthenticating = false) }
             result.onSuccess { auth ->
@@ -373,6 +361,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun registerAccount(username: String, password: String, email: String, displayName: String) {
+        if (_uiState.value.isAuthenticating) return
         if (username.isBlank() || password.length < 6) {
             showBanner("请输入用户名与至少 6 位密码", isError = true)
             return
@@ -387,9 +376,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                 email = email,
                 displayName = displayName,
                 deviceId = cfg.deviceId,
-                deviceName = cfg.deviceName,
-                cachedLanUrl = cfg.discoveredLanUrl,
-                onLanServerDiscovered = ::rememberDiscoveredLanUrl
+                deviceName = cfg.deviceName
             )
             _uiState.update { it.copy(isAuthenticating = false) }
             result.onSuccess { auth ->
@@ -400,76 +387,69 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private suspend fun completeAccountBinding(token: String, user: AccountProfile) {
-        withContext(Dispatchers.IO) {
-            dao.clearDemoSessions()
-            baselineDao.clearDemoBaselines()
-            dao.markAllUnsynced()
-            baselineDao.markAllUnsynced()
+    private fun changeProfile(config: SyncConfig) {
+        foregroundSync?.cancel()
+        _uiState.update {
+            VRPulseUiState(
+                activeTab = it.activeTab,
+                hasUsagePermission = it.hasUsagePermission,
+                adbCommand = it.adbCommand,
+                config = config
+            )
         }
-        val nextCfg = configFlow.value.copy(
-            syncToken = token,
-            accountUserId = user.userId,
-            accountUsername = user.username,
-            accountDisplayName = user.displayName.ifBlank { user.username },
-            lastPullCursorMs = 0L
-        )
-        settingsStore.save(nextCfg)
-        configFlow.value = nextCfg
-        updateBackgroundSyncSchedule(nextCfg)
-        showBanner("登录成功：${nextCfg.accountDisplayName} (@${nextCfg.accountUsername})，已开启无感自动同步")
-        syncNow(silent = false)
+        configFlow.value = config
+        updateBackgroundSyncSchedule(config)
+    }
+
+    private fun completeAccountBinding(token: String, user: AccountProfile) {
+        changeProfile(settingsStore.bind(user, token))
+        showBanner("已登录 ${user.username}，自动同步已开启")
+        syncNow()
     }
 
     fun logoutAccount() {
-        val oldToken = configFlow.value.syncToken
-        val serverUrl = configFlow.value.serverUrl
-        val cachedLan = configFlow.value.discoveredLanUrl
+        val previous = configFlow.value
+        if (!previous.isAccountLoggedIn || _uiState.value.isAuthenticating) return
+        foregroundSync?.cancel()
         viewModelScope.launch {
-            if (oldToken.startsWith("vrt_")) {
-                syncClient.logout(serverUrl, oldToken, cachedLan)
+            _uiState.update { it.copy(isAuthenticating = true) }
+            try {
+                // Save the last events before closing the account's recording interval.
+                repository.collect(previous)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                // Logging out must also work when UsageStats is unavailable.
+            } finally {
+                _uiState.update { it.copy(isAuthenticating = false) }
             }
-            val cleared = configFlow.value.copy(
-                syncToken = "",
-                accountUserId = "",
-                accountUsername = "",
-                accountDisplayName = "",
-                lastPullCursorMs = 0L
-            )
-            settingsStore.save(cleared)
-            configFlow.value = cleared
-            updateBackgroundSyncSchedule(cleared)
-            showBanner("已退出当前账号")
+            if (configFlow.value.syncToken != previous.syncToken) return@launch
+            changeProfile(settingsStore.logout())
+            showBanner("已退出当前账号，游玩数据保留在原账号下")
+            syncClient.logout(previous.serverUrl, previous.syncToken)
         }
     }
 
-    // ------------------------------------------------------------------
-    // Cross-Platform Custom Game Merge
-    // ------------------------------------------------------------------
     fun mergeGames(source: AppStat, target: AppStat) {
         if (source.canonicalId == target.canonicalId) return
-        val nextAliases = configFlow.value.customGameAliases.toMutableMap()
-        for (pkg in source.packages) {
-            val key = pkg.trim().lowercase()
-            if (key.isNotEmpty()) {
-                nextAliases[key] = GameAlias(key, target.canonicalId, target.appName)
-            }
+        val cfg = configFlow.value
+        val changes = source.packages.map { pkg ->
+            GameAlias(pkg.trim().lowercase(), target.canonicalId, target.appName)
         }
-        val updated = configFlow.value.copy(customGameAliases = nextAliases)
-        settingsStore.save(updated)
-        configFlow.value = updated
-        _uiState.update { it.copy(selectedAppId = target.canonicalId) }
-        showBanner("已将「${source.appName}」合并到「${target.appName}」（下次同步将自动同步到云端）")
+        viewModelScope.launch {
+            repository.updateAliases(cfg, changes)
+            _uiState.update { it.copy(selectedAppId = target.canonicalId) }
+            showBanner("已将「${source.appName}」合并到「${target.appName}」")
+        }
     }
 
     fun unmergePackage(packageName: String) {
-        val key = packageName.trim().lowercase()
-        if (!configFlow.value.customGameAliases.containsKey(key)) return
-        val nextAliases = configFlow.value.customGameAliases - key
-        val updated = configFlow.value.copy(customGameAliases = nextAliases)
-        settingsStore.save(updated)
-        configFlow.value = updated
-        showBanner("已解除 $packageName 的自定义合并")
+        val cfg = configFlow.value
+        val alias = _uiState.value.config.customGameAliases[packageName.trim().lowercase()] ?: return
+        viewModelScope.launch {
+            repository.updateAliases(cfg, listOf(alias.copy(deleted = true)))
+            showBanner("已解除 $packageName 的自定义合并")
+        }
     }
 
     fun addCustomStreamingPackage(pkg: String) {
@@ -478,7 +458,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         val updated = configFlow.value.copy(
             customStreamingPackages = configFlow.value.customStreamingPackages + clean
         )
-        settingsStore.save(updated)
+        settingsStore.saveDevice(updated)
         configFlow.value = updated
         showBanner("已将 $clean 加入串流白名单")
     }
@@ -487,76 +467,48 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         val updated = configFlow.value.copy(
             customStreamingPackages = configFlow.value.customStreamingPackages - pkg
         )
-        settingsStore.save(updated)
+        settingsStore.saveDevice(updated)
         configFlow.value = updated
     }
 
-    fun collectUsageNow(silent: Boolean = false) {
-        syncTodayDateIfRolledOver()
-        if (!collector.hasUsageStatsPermission()) {
-            if (!silent) showBanner("尚未获得使用情况访问权限，请先授权或通过 ADB 授予", isError = true)
-            return
-        }
-        lastCollectAtMs = System.currentTimeMillis()
-        viewModelScope.launch {
-            _uiState.update { it.copy(isCollecting = true) }
-            val sessions = withContext(Dispatchers.IO) {
-                val existing = dao.getAllSessions().map { it.toDomain() }
-                val collected = collector.collectRecentSessions(configFlow.value, lookbackDays = 10)
-                val (toUpsert, toDelete) = SessionAggregator.reconcileWithExisting(existing, collected)
-                if (toDelete.isNotEmpty()) {
-                    dao.deleteByIds(toDelete)
-                }
-                if (toUpsert.isNotEmpty()) {
-                    dao.upsertAll(toUpsert.map { it.toEntity(syncedOverride = false) })
-                }
-                collected
-            }
-            lastCollectAtMs = System.currentTimeMillis()
-            _uiState.update { it.copy(isCollecting = false) }
-            if (!silent) {
-                showBanner("已刷新，采集到 ${sessions.size} 条近 10 天精确游玩会话")
-            }
-        }
-    }
+    fun collectUsageNow(silent: Boolean = false) = collectUsage(history = false, silent = silent)
 
-    fun scanHeadsetHistoryNow() {
+    fun scanHeadsetHistoryNow() = collectUsage(history = true, silent = false)
+
+    private fun collectUsage(history: Boolean, silent: Boolean) {
         syncTodayDateIfRolledOver()
-        if (!collector.hasUsageStatsPermission()) {
-            showBanner("尚未获得使用情况访问权限，请先授权后再扫描头显存量", isError = true)
+        val cfg = configFlow.value
+        if (cfg.collectFromMs == Long.MAX_VALUE) {
+            if (!silent) showBanner("请登录账号后继续采集头显数据")
             return
         }
+        if (!collector.hasUsageStatsPermission()) {
+            if (!silent) showBanner("请先授予使用情况访问权限", isError = true)
+            return
+        }
+        if (_uiState.value.isCollecting || _uiState.value.isScanningHistory) return
         lastCollectAtMs = System.currentTimeMillis()
         viewModelScope.launch {
-            _uiState.update { it.copy(isScanningHistory = true) }
-            val scan = withContext(Dispatchers.IO) {
-                val existing = dao.getAllSessions().map { it.toDomain() }
-                val res = collector.scanHeadsetHistory(configFlow.value, existing)
-                val incoming = res.recentSessions + res.dailyFallbackSessions
-                val (toUpsert, toDelete) = SessionAggregator.reconcileWithExisting(existing, incoming)
-                if (toDelete.isNotEmpty()) {
-                    dao.deleteByIds(toDelete)
+            _uiState.update { it.copy(isCollecting = !history, isScanningHistory = history) }
+            try {
+                val scan = repository.collect(cfg, history)
+                if (cfg.profileId != configFlow.value.profileId || silent) return@launch
+                when {
+                    history && !scan.scanCompleted -> showBanner("未读取到可用历史记录，已保留原数据")
+                    history -> showBanner(
+                        "已扫描 ${scan.recentSessions.size} 条近期记录、${scan.dailyFallbackSessions.size} 条日汇总和 ${scan.legacyBaselines.size} 项存量"
+                    )
+                    else -> showBanner("已刷新，采集到 ${scan.recentSessions.size} 条近期记录")
                 }
-                if (toUpsert.isNotEmpty()) {
-                    dao.upsertAll(toUpsert.map { it.toEntity(syncedOverride = false) })
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                if (!silent) showBanner("采集失败：${error.message}", isError = true)
+            } finally {
+                if (cfg.profileId == configFlow.value.profileId) {
+                    _uiState.update { it.copy(isCollecting = false, isScanningHistory = false) }
                 }
-                if (res.legacyBaselines.isNotEmpty()) {
-                    baselineDao.upsertAll(res.legacyBaselines.map { it.toEntity(syncedOverride = false) })
-                }
-                res
             }
-            _uiState.update { it.copy(isScanningHistory = false) }
-            val totalBaselineHrs = scan.legacyBaselines.sumOf { it.durationMs } / 3_600_000.0
-            showBanner(
-                String.format(
-                    Locale.US,
-                    "存量扫描完成：近期精确 %d 条，历史日汇总 %d 条，近 2 年存量基线 %d 项 (%.1fh)",
-                    scan.recentSessions.size,
-                    scan.dailyFallbackSessions.size,
-                    scan.legacyBaselines.size,
-                    totalBaselineHrs
-                )
-            )
         }
     }
 
@@ -568,7 +520,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     ) {
         val cleanName = appName.trim()
         val hours = hoursText.trim().toDoubleOrNull()
-        if (cleanName.isBlank() || hours == null || hours <= 0.0) {
+        if (cleanName.isBlank() || hours == null || !hours.isFinite() || hours * 3_600_000.0 < 1.0 || hours * 3_600_000.0 >= 253_402_214_400_000.0) {
             showBanner("请输入有效的应用名称与历史小时数（如 120.5）", isError = true)
             return
         }
@@ -590,28 +542,28 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
             synced = false
         )
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                baselineDao.upsertAll(listOf(baseline.toEntity(syncedOverride = false)))
-            }
+            repository.saveBaseline(configFlow.value, baseline)
             showBanner("已添加历史存量：$cleanName（${String.format(Locale.US, "%.1fh", hours)}）")
         }
     }
 
     fun deleteBaseline(baselineId: String) {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                baselineDao.deleteById(baselineId)
-            }
+            repository.deleteBaseline(configFlow.value, baselineId)
             showBanner("已移除该条历史存量记录")
         }
     }
 
-    private suspend fun getExportableData(): Pair<List<PlaySession>, List<LegacyBaseline>> =
-        withContext(Dispatchers.IO) {
-            val allSessions = dao.getAllSessions().map { it.toDomain() }
-            val allBaselines = baselineDao.getAllBaselines().map { it.toDomain() }
-            allSessions to allBaselines
+    private suspend fun getExportableData(): Pair<List<PlaySession>, List<LegacyBaseline>> {
+        val db = VRPulseDatabase.getInstance(appContext, configFlow.value.profileId)
+        return db.withTransaction {
+            val sessions = db.sessionDao().getAllSessions().map { it.toDomain() }
+            val baselines = db.legacyBaselineDao().allIncludingDeleted()
+                .filterNot { it.deleted }
+                .map { it.toDomain() }
+            sessions to baselines
         }
+    }
 
     fun exportToDownloads(format: ExportFormat) {
         viewModelScope.launch {
@@ -657,117 +609,71 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun importBackupUri(uri: Uri) {
+        val cfg = configFlow.value
         viewModelScope.launch {
             _uiState.update { it.copy(isExporting = true) }
-            val result = withContext(Dispatchers.IO) {
-                DataExporter.importFromUri(appContext, uri)
+            try {
+                val bundle = withContext(Dispatchers.IO) { DataExporter.importFromUri(appContext, uri).getOrThrow() }
+                repository.importBackup(cfg, bundle)
+                showBanner("已处理 ${bundle.sessions.size} 条会话，${bundle.baselines.size} 条历史存量")
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                showBanner("导入失败：${error.message}", isError = true)
+            } finally {
+                _uiState.update { it.copy(isExporting = false) }
             }
-            result.onSuccess { bundle ->
-                withContext(Dispatchers.IO) {
-                    if (bundle.sessions.isNotEmpty()) {
-                        dao.upsertAll(bundle.sessions.map { it.toEntity(syncedOverride = false) })
-                    }
-                    if (bundle.baselines.isNotEmpty()) {
-                        baselineDao.upsertAll(bundle.baselines.map { it.toEntity(syncedOverride = false) })
-                    }
-                }
-                showBanner(
-                    "导入成功：${bundle.sessions.size} 条精确会话，${bundle.baselines.size} 条历史存量"
-                )
-            }.onFailure { err ->
-                showBanner("导入失败：${err.message ?: "JSON 格式不受支持"}", isError = true)
+        }
+    }
+
+    fun selectHeadset(deviceId: String) {
+        val config = configFlow.value
+        if (_uiState.value.previousHeadsets.isEmpty() || _uiState.value.isAuthenticating) return
+        if (deviceId != config.deviceId && deviceId !in _uiState.value.previousHeadsets) return
+        viewModelScope.launch {
+            try {
+                _uiState.update { it.copy(isAuthenticating = true) }
+                val selected = repository.selectDevice(config, deviceId)
+                if (configFlow.value.syncToken != selected.syncToken) return@launch
+                configFlow.value = selected
+                _uiState.update { it.copy(previousHeadsets = emptyMap(), isAuthenticating = false) }
+                syncNow()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                showBanner("无法绑定设备：${error.message}", true)
+            } finally {
+                if (configFlow.value.syncToken == config.syncToken) _uiState.update { it.copy(isAuthenticating = false) }
             }
-            _uiState.update { it.copy(isExporting = false) }
         }
     }
 
     fun syncNow(silent: Boolean = false) {
-        val currentCfg = configFlow.value
-        if (currentCfg.syncToken.isBlank()) {
-            if (!silent) {
-                selectTab(NavTab.SYNC)
-                showBanner("请先登录账号后再同步", isError = true)
-            }
+        val cfg = configFlow.value
+        if (!cfg.isAccountLoggedIn) {
+            if (!silent) showBanner("请先登录账号后再同步", isError = true)
             return
         }
-        if (_uiState.value.isSyncing) return
+        if (foregroundSync?.isActive == true || _uiState.value.isAuthenticating || _uiState.value.previousHeadsets.isNotEmpty()) return
         lastAutoSyncAtMs = System.currentTimeMillis()
-        viewModelScope.launch {
+        lastCollectAtMs = lastAutoSyncAtMs
+        foregroundSync = viewModelScope.launch {
             _uiState.update { it.copy(isSyncing = true) }
-            if (collector.hasUsageStatsPermission()) {
-                syncTodayDateIfRolledOver()
-                withContext(Dispatchers.IO) {
-                    val existing = dao.getAllSessions().map { it.toDomain() }
-                    val fresh = collector.collectRecentSessions(configFlow.value, lookbackDays = 10)
-                    val (toUpsert, toDelete) = SessionAggregator.reconcileWithExisting(existing, fresh)
-                    if (toDelete.isNotEmpty()) {
-                        dao.deleteByIds(toDelete)
-                    }
-                    if (toUpsert.isNotEmpty()) {
-                        dao.upsertAll(toUpsert.map { it.toEntity(syncedOverride = false) })
-                    }
+            try {
+                val r = repository.sync(cfg)
+                if (!silent && cfg.profileId == configFlow.value.profileId) {
+                    val conflicts = if (r.conflicts > 0) "，${r.conflicts} 项冲突已重新核对云端记录" else ""
+                    showBanner("同步完成：会话上传 ${r.pushed}、拉取 ${r.pulled}，存量上传 ${r.pushedBaselines}、拉取 ${r.pulledBaselines}$conflicts")
                 }
-                lastCollectAtMs = System.currentTimeMillis()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (choice: ChooseHeadset) {
+                _uiState.update { it.copy(previousHeadsets = choice.devices) }
+            } catch (error: Exception) {
+                if (!silent || error.message?.contains("升级 VRTime") == true) showBanner("同步失败：${error.message}", isError = true)
+            } finally {
+                if (cfg.profileId == configFlow.value.profileId) _uiState.update { it.copy(isSyncing = false) }
             }
-
-            val cfg = configFlow.value
-            val unsyncedSessions = withContext(Dispatchers.IO) {
-                dao.getUnsyncedSessions().map { it.toDomain() }
-            }
-            val unsyncedBaselines = withContext(Dispatchers.IO) {
-                baselineDao.getUnsyncedBaselines().map { it.toDomain() }
-            }
-
-            var discoveredLan = cfg.discoveredLanUrl
-            val result = syncClient.syncBidirectional(
-                config = cfg,
-                unsyncedSessions = unsyncedSessions,
-                unsyncedBaselines = unsyncedBaselines,
-                onLanServerDiscovered = { lanUrl ->
-                    discoveredLan = lanUrl
-                }
-            )
-            result.onSuccess { bundle ->
-                withContext(Dispatchers.IO) {
-                    val pushedSessionIds = unsyncedSessions.map { it.sessionId }
-                    if (pushedSessionIds.isNotEmpty()) {
-                        dao.markSynced(pushedSessionIds)
-                    }
-                    val pushedBaselineIds = unsyncedBaselines.map { it.baselineId }
-                    if (pushedBaselineIds.isNotEmpty()) {
-                        baselineDao.markSynced(pushedBaselineIds)
-                    }
-                    if (bundle.pulledSessions.isNotEmpty()) {
-                        dao.upsertAll(bundle.pulledSessions.map { it.toEntity(syncedOverride = true) })
-                    }
-                    if (bundle.pulledBaselines.isNotEmpty()) {
-                        baselineDao.upsertAll(bundle.pulledBaselines.map { it.toEntity(syncedOverride = true) })
-                    }
-                }
-                val mergedAliases = cfg.customGameAliases.toMutableMap()
-                for (a in bundle.pulledAliases) {
-                    mergedAliases[a.packageName.lowercase()] = a
-                }
-                val nextCfg = cfg.copy(
-                    discoveredLanUrl = discoveredLan,
-                    lastSyncAtMs = System.currentTimeMillis(),
-                    lastPullCursorMs = bundle.result.serverTimeMs,
-                    customGameAliases = mergedAliases
-                )
-                settingsStore.save(nextCfg)
-                configFlow.value = nextCfg
-                val r = bundle.result
-                if (!silent) {
-                    showBanner(
-                        "云端同步完成：会话 上传${r.pushed}/拉取${r.pulled}，历史存量 上传${r.pushedBaselines}/拉取${r.pulledBaselines}"
-                    )
-                }
-            }.onFailure { err ->
-                if (!silent) {
-                    showBanner("同步失败：${err.message ?: "请检查网络或重新绑定账号"}", isError = true)
-                }
-            }
-            _uiState.update { it.copy(isSyncing = false) }
         }
     }
 

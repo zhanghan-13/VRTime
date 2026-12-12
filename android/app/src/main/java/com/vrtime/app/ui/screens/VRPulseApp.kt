@@ -21,6 +21,10 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -52,6 +56,30 @@ private val syncTimeFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd 
 @Composable
 fun VRPulseApp(viewModel: VRPulseViewModel) {
     val state by viewModel.uiState.collectAsState()
+
+    if (state.previousHeadsets.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = {},
+            containerColor = VRColors.Surface,
+            title = { Text("是否在这台头显上重装过 VRTime？", color = VRColors.TextPrimary) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text("如果是重装，请选择原设备以免重复累计历史。不同头显请作为新设备同步。", color = VRColors.TextSecondary)
+                    for ((id, name) in state.previousHeadsets) {
+                        TextButton(onClick = { viewModel.selectHeadset(id) }) {
+                            Text("沿用 $name · ${id.takeLast(6)}", color = VRColors.Emerald)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.selectHeadset(state.config.deviceId) }) {
+                    Text("作为新设备同步", color = VRColors.Emerald)
+                }
+            },
+            dismissButton = { TextButton(onClick = viewModel::logoutAccount) { Text("退出账号") } }
+        )
+    }
 
     BoxWithConstraints(
         modifier = Modifier

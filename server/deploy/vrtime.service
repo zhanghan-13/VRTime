@@ -8,8 +8,9 @@ WorkingDirectory=/opt/vrtime/server
 Environment=VRTIME_HOST=127.0.0.1
 Environment=VRTIME_PORT=8787
 Environment=VRTIME_DB_PATH=/opt/vrtime/data/vrtime.db
-Environment=VRTIME_SYNC_TOKEN=replace-with-your-strong-secret-key
+Environment=VRTIME_SYNC_TOKEN=
 Environment=VRTIME_TZ_OFFSET_MINUTES=480
+Environment=VRTIME_AUTO_PCVR_WATCH=0
 ExecStart=/usr/bin/python3 /opt/vrtime/server/vrtime_server.py
 Restart=always
 RestartSec=3

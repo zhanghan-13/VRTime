@@ -20,3 +20,8 @@ server/.env
 *.db
 *.db-shm
 *.db-wal
+
+# Local VRTime recovery exports and delivery markers
+vrtime-recovery.json
+vrtime-pcvr.json
+*.json.pending

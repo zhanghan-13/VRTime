@@ -16,16 +16,21 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime as dt
+import hashlib
+import hmac
+import http.client
 import json
 import os
 import re
 import sys
+import tempfile
 import time
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 # 常见 SteamVR / PCVR 游戏 AppID 映射（可通过 --steam-appids 追加自定义 AppID）
 KNOWN_STEAMVR_APPS: dict[str, str] = {
@@ -327,6 +332,83 @@ def discover_steam_vdfs(explicit_path: str | None = None) -> list[Path]:
     return found
 
 
+def _vrchat_log_dir() -> Path:
+    return Path.home() / "AppData" / "LocalLow" / "VRChat" / "VRChat"
+
+
+def pcvr_source_signature(
+    steam_roots: list[Path], vrchat_dir: Path | None = None, extra_paths: list[Path] | None = None,
+) -> tuple[tuple[str, int, int], ...]:
+    """Watch every source that can change independently of a Steam game launch."""
+    paths = set((vrchat_dir or _vrchat_log_dir()).glob("output_log_*.txt"))
+    paths.update(extra_paths or ())
+    for root in steam_roots:
+        paths.add(root / "localconfig.vdf")
+        paths.update((root / "userdata").glob("*/config/localconfig.vdf"))
+        paths.add(root / "config" / "steamapps.vrmanifest")
+        paths.update((root / "config" / "vrappconfig").glob("steam.app.*.vrappconfig"))
+        for name in ("gameprocess_log.txt", "gameprocess_log.previous.txt", "vrmonitor.txt", "vrmonitor.previous.txt"):
+            paths.add(root / "logs" / name)
+    signature = []
+    for path in sorted(paths):
+        try:
+            stat = path.stat()
+        except FileNotFoundError:  # A log may rotate while scanning.
+            continue
+        signature.append((str(path), stat.st_mtime_ns, stat.st_size))
+    return tuple(signature)
+
+
+def _steam_snapshot(appid: str, name: str, mins: int, cutoff_ms: int, source: str) -> dict[str, Any]:
+    return {
+        "baselineId": f"steam_import:pcvr:steam:{appid}",
+        "platform": "pcvr",
+        "packageName": f"steam:{appid}",
+        "appName": name,
+        "category": "streaming",
+        "cumulativeMs": mins * 60_000,
+        "coveredFromMs": 0,
+        "coveredUntilMs": cutoff_ms,
+        "durationMs": mins * 60_000,
+        "source": "steam_import",
+        "note": f"{source}（累计 {mins / 60.0:.1f}h）",
+        "updatedAtMs": int(time.time() * 1000),
+    }
+
+
+def _reconcile_steam_baselines(
+    snapshots: list[dict[str, Any]], sessions: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    # Local and Web API data are two estimates of the same lifetime counter.
+    by_package: dict[str, dict[str, Any]] = {}
+    for item in snapshots:
+        pkg = item["packageName"]
+        prev = by_package.get(pkg)
+        if prev is None or (item["cumulativeMs"], item["coveredUntilMs"]) > (
+            prev["cumulativeMs"], prev["coveredUntilMs"]
+        ):
+            by_package[pkg] = {**item, "durationMs": item["cumulativeMs"]}
+
+    # v2 readers only understand durationMs. Keep the cumulative snapshot even
+    # at zero remainder so the server can reconcile older, already stored logs.
+    seen: set[str] = set()
+    for s in sessions:
+        b = by_package.get(s.get("packageName"))
+        if b is None or s.get("deleted") or s.get("platform", "pcvr") != "pcvr":
+            continue
+        sid = s.get("sessionId")
+        if sid:
+            if sid in seen:
+                continue
+            seen.add(sid)
+        start = int(s.get("startTimeMs", 0))
+        duration = max(0, int(s.get("durationMs") or 0))
+        end = int(s.get("endTimeMs", start + duration))
+        covered = max(0, min(end, b["coveredUntilMs"]) - start)
+        b["durationMs"] = max(0, b["durationMs"] - min(covered, duration))
+    return sorted(by_package.values(), key=lambda b: b["cumulativeMs"], reverse=True)
+
+
 def recover_steam_local(
     vdf_paths: list[Path],
     extra_appids: set[str] | None = None,
@@ -335,14 +417,11 @@ def recover_steam_local(
     app_names: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     allowed = (set(KNOWN_STEAMVR_APPS.keys()) - {"250820"}) | (extra_appids or set())
-    exact_ms_by_pkg: dict[str, int] = {}
-    for s in recovered_sessions or []:
-        pkg = str(s.get("packageName") or "")
-        exact_ms_by_pkg[pkg] = exact_ms_by_pkg.get(pkg, 0) + int(s.get("durationMs") or 0)
-
-    merged: dict[str, int] = {}
+    snapshots = []
+    names = app_names or KNOWN_STEAMVR_APPS
     for p in vdf_paths:
         try:
+            cutoff = min(p.stat().st_mtime_ns // 1_000_000, int(time.time() * 1000))
             text = p.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
@@ -355,38 +434,9 @@ def recover_steam_local(
                 continue
             if not include_all and appid not in allowed:
                 continue
-            merged[appid] = max(merged.get(appid, 0), mins)
-
-    baselines: list[dict[str, Any]] = []
-    now = int(time.time() * 1000)
-    names_map = app_names or KNOWN_STEAMVR_APPS
-    for appid, mins in sorted(merged.items(), key=lambda kv: kv[1], reverse=True):
-        pkg = f"steam:{appid}"
-        total_ms = mins * 60_000
-        already_ms = exact_ms_by_pkg.get(pkg, 0)
-        remainder_ms = total_ms - already_ms
-        if remainder_ms < 60_000:
-            continue
-        name = names_map.get(appid, KNOWN_STEAMVR_APPS.get(appid, f"Steam App {appid}"))
-        note = (
-            f"Steam 本地记录导入（累计 {mins / 60.0:.1f}h，已自动扣除精确日志 {already_ms / 3_600_000.0:.1f}h 防重复）"
-            if already_ms > 0
-            else f"Steam 本地记录导入 ({mins / 60.0:.1f}h)"
-        )
-        baselines.append(
-            {
-                "baselineId": f"steam_import:pcvr:steam:{appid}",
-                "platform": "pcvr",
-                "packageName": pkg,
-                "appName": name,
-                "category": "streaming",
-                "durationMs": remainder_ms,
-                "source": "steam_import",
-                "note": note,
-                "updatedAtMs": now,
-            }
-        )
-    return baselines
+            name = names.get(appid, KNOWN_STEAMVR_APPS.get(appid, f"Steam App {appid}"))
+            snapshots.append(_steam_snapshot(appid, name, mins, cutoff, "Steam 本地记录导入"))
+    return _reconcile_steam_baselines(snapshots, recovered_sessions or [])
 
 
 # ---------------------------------------------------------------------------
@@ -536,7 +586,7 @@ def _friendly_hmd_descriptor(vendor: str, model: str) -> tuple[str, str]:
 
 
 def _split_active_segments_by_day(
-    segments: list[tuple[int, int]], tz: dt.timezone = DEFAULT_TZ
+    segments: list[tuple[int, int]], tz: dt.tzinfo = DEFAULT_TZ
 ) -> list[tuple[int, int, int, str]]:
     """Split active intervals across midnight -> list of (startMs, endMs, activeMs, localDate)."""
     by_date: dict[str, list[tuple[int, int]]] = {}
@@ -561,6 +611,70 @@ def _split_active_segments_by_day(
     return out
 
 
+def _session_part(item: dict[str, Any], start: int, end: int, date: str) -> dict[str, Any]:
+    """Import sources encode the start timestamp as the final part of the id."""
+    return {
+        **item,
+        "sessionId": f"{item['sessionId'].rsplit(':', 1)[0]}:{start}",
+        "startTimeMs": start,
+        "endTimeMs": end,
+        "durationMs": end - start,
+        "localDate": date,
+    }
+
+
+def _split_imported_session(
+    item: dict[str, Any], tz: dt.tzinfo = DEFAULT_TZ
+) -> list[dict[str, Any]]:
+    span = (item["startTimeMs"], item["endTimeMs"])
+    return [_session_part(item, s, e, day) for s, e, _, day in _split_active_segments_by_day([span], tz)]
+
+
+def _deduplicate_sessions(sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep SteamVR first, then uncovered VRChat logs, then SRUM estimates."""
+    transport_pkgs = {p for p, _ in SRUM_VR_EXECUTABLES.values() if not p.startswith("steam:")} | {"steam:250820"}
+
+    def priority(s: dict[str, Any]) -> tuple[int, int]:
+        if s["sessionId"].startswith("srum:"):
+            rank = 3 if s["packageName"] in transport_pkgs else 2
+        else:
+            rank = 1 if s["sessionId"].startswith("pc-vrchat:") else 0
+        return rank, -s["durationMs"]
+
+    seen: set[str] = set()
+    by_game: dict[tuple[str, str], list[tuple[int, int]]] = {}
+    by_day: dict[str, list[tuple[int, int]]] = {}
+    result = []
+    for item in sorted(sessions, key=priority):
+        if item["sessionId"] in seen:
+            continue
+        seen.add(item["sessionId"])
+        if item["platform"] != "pcvr":
+            result.append(item)
+            continue
+        day, pkg = item["localDate"], item["packageName"]
+        game_spans = by_game.setdefault((day, pkg), [])
+        day_spans = by_day.setdefault(day, [])
+        start, end = item["startTimeMs"], item["endTimeMs"]
+        # A streaming client is a fallback only for periods with no game data.
+        covered = day_spans if pkg in transport_pkgs else game_spans
+        if item["sessionId"].startswith("steamvr:"):
+            # SteamVR duration already excludes standby and restart gaps.
+            result.append(item)
+        else:
+            for s, e in _subtract_intervals(start, end, sorted(covered)):
+                result.append(_session_part(item, s, e, day))
+        game_spans.append((start, end))
+        day_spans.append((start, end))
+    return sorted(result, key=lambda s: s["startTimeMs"])
+
+
+class _GameRun(NamedTuple):
+    spans: list[tuple[int, int]]
+    vendor: str
+    model: str
+
+
 def recover_steam_gameprocess_logs(
     steam_roots: list[Path],
     extra_appids: set[str] | None = None,
@@ -570,6 +684,7 @@ def recover_steam_gameprocess_logs(
     live_now_ms: int | None = None,
     pid_checker: Any = None,
     live_games_out: list[str] | None = None,
+    pending_games_out: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Recover exact per-day, per-game PCVR streaming sessions from Steam's
@@ -666,36 +781,51 @@ def recover_steam_gameprocess_logs(
                 if not info["is_vr"] or aid not in allowed_vr:
                     continue
                 elapsed = now_ts_ms - info["start_ms"]
-                if not (min_duration_ms <= elapsed <= MAX_LIVE_PCVR_MS):
+                if not (0 <= elapsed <= MAX_LIVE_PCVR_MS):
                     continue
                 pids = info.get("pids") or set()
                 if pids and any(is_alive(p) for p in pids):
+                    if elapsed < min_duration_ms:
+                        if pending_games_out is not None:
+                            pending_games_out.append(aid)
+                        continue
                     completed.append((aid, info["start_ms"], now_ts_ms, info["vendor"], info["model"]))
                     if live_games_out is not None:
                         live_games_out.append(names_map.get(aid, KNOWN_STEAMVR_APPS.get(aid, f"Steam App {aid}")))
 
         # Coalesce rapid restarts / crash-relaunch of the same VR game within 5 minutes
         completed.sort(key=lambda x: x[1])
-        grouped_by_app: dict[str, list[tuple[int, int, str, str]]] = {}
+        grouped_by_app: dict[str, list[_GameRun]] = {}
         for aid, s_ms, e_ms, vend, mod in completed:
-            lst = grouped_by_app.setdefault(aid, [])
-            if lst and s_ms - lst[-1][1] <= 5 * 60_000:
-                prev_s, prev_e, prev_v, prev_m = lst[-1]
-                lst[-1] = (prev_s, max(prev_e, e_ms), prev_v or vend, prev_m or mod)
+            runs = grouped_by_app.setdefault(aid, [])
+            previous = runs[-1] if runs else None
+            if not previous or s_ms - previous.spans[-1][1] > 5 * 60_000:
+                runs.append(_GameRun([(s_ms, e_ms)], vend, mod))
+                continue
+            # Rotation can repeat launches. Merge overlapping ranges and keep
+            # genuine gaps separate, even though a rapid restart is one run.
+            last_start, last_end = previous.spans[-1]
+            if s_ms <= last_end:
+                previous.spans[-1] = (last_start, max(last_end, e_ms))
             else:
-                lst.append((s_ms, e_ms, vend, mod))
+                previous.spans.append((s_ms, e_ms))
+            runs[-1] = _GameRun(previous.spans, previous.vendor or vend, previous.model or mod)
 
-        for aid, spans in grouped_by_app.items():
+        for aid, runs in grouped_by_app.items():
             app_name = names_map.get(aid, KNOWN_STEAMVR_APPS.get(aid, f"Steam App {aid}"))
             pkg = f"steam:{aid}"
-            for s_ms, e_ms, vend, mod in spans:
-                active_segs = _subtract_intervals(s_ms, e_ms, standby_intervals)
+            for intervals, vend, mod in runs:
+                active_segs = [
+                    active_part
+                    for s_ms, e_ms in intervals
+                    for active_part in _subtract_intervals(s_ms, e_ms, standby_intervals)
+                ]
                 if not active_segs:
                     continue
                 device_name, stream_client = _friendly_hmd_descriptor(vend, mod)
+                if sum(e - s for s, e in active_segs) < min_duration_ms:
+                    continue
                 for p_start, p_end, act_ms, d_str in _split_active_segments_by_day(active_segs, tz=tz):
-                    if act_ms < min_duration_ms:
-                        continue
                     sid = f"steamvr:{pkg}:{p_start}"
                     if sid in seen_ids:
                         continue
@@ -726,6 +856,7 @@ def recover_all_local_pcvr(
     extra_appids: set[str] | None = None,
     include_all_steam: bool = False,
     include_live: bool = True,
+    vrchat_dir: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """
     One-shot local PCVR recovery:
@@ -738,30 +869,15 @@ def recover_all_local_pcvr(
     all_extra = (extra_appids or set()) | confirmed_vr
 
     live_games: list[str] = []
+    pending_games: list[str] = []
     steam_sessions = recover_steam_gameprocess_logs(
         roots,
         extra_appids=all_extra,
         include_live=include_live,
         live_games_out=live_games,
+        pending_games_out=pending_games,
     )
-    vrchat_sessions = recover_vrchat_logs(None)
-
-    # Deduplicate VRChat output_log sessions that already overlap with Steam gameprocess_log VRChat sessions
-    steam_vrc_spans = [
-        (s["startTimeMs"], s["endTimeMs"])
-        for s in steam_sessions
-        if s["packageName"] == "steam:438100"
-    ]
-    extra_vrc: list[dict[str, Any]] = []
-    for vs in vrchat_sessions:
-        overlapped = any(
-            min(vs["endTimeMs"], e) - max(vs["startTimeMs"], s) > 60_000
-            for s, e in steam_vrc_spans
-        )
-        if not overlapped:
-            extra_vrc.append(vs)
-
-    all_sessions = sorted(steam_sessions + extra_vrc, key=lambda x: x["startTimeMs"])
+    all_sessions = _deduplicate_sessions(steam_sessions + recover_vrchat_logs(vrchat_dir))
     vdfs = discover_steam_vdfs(explicit_steam_path)
     baselines = recover_steam_local(
         vdfs,
@@ -773,9 +889,10 @@ def recover_all_local_pcvr(
     meta = {
         "steamRoots": [str(r) for r in roots],
         "steamSessionCount": len(steam_sessions),
-        "vrchatExtraSessionCount": len(extra_vrc),
+        "vrchatExtraSessionCount": len(all_sessions) - len(steam_sessions),
         "baselineCount": len(baselines),
         "liveGames": sorted(set(live_games)),
+        "hasPendingLive": bool(pending_games),
     }
     return all_sessions, baselines, meta
 
@@ -790,36 +907,24 @@ def recover_steam_web_api(
         "https://api.steampowered.com/IPlayerService/GetOwnedGames/v0001/"
         f"?key={api_key}&steamid={steam_id}&include_appinfo=1&include_played_free_games=1&format=json"
     )
+    cutoff = int(time.time() * 1000)
     with urllib.request.urlopen(url, timeout=15) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     games = data.get("response", {}).get("games") or []
     allowed = set(KNOWN_STEAMVR_APPS.keys()) | (extra_appids or set())
     baselines: list[dict[str, Any]] = []
-    now = int(time.time() * 1000)
 
     for g in games:
         appid = str(g.get("appid") or "")
         mins = int(g.get("playtime_forever") or 0)
-        if not appid or mins <= 0:
+        if not appid or appid == "250820" or mins <= 0:
             continue
         name = str(g.get("name") or KNOWN_STEAMVR_APPS.get(appid) or f"Steam {appid}")
         is_vr_name = " vr" in f" {name.lower()}" or name.lower().endswith("vr")
         if not include_all and appid not in allowed and not is_vr_name:
             continue
-        baselines.append(
-            {
-                "baselineId": f"steam_import:pcvr:steam:{appid}",
-                "platform": "pcvr",
-                "packageName": f"steam:{appid}",
-                "appName": name,
-                "category": "streaming",
-                "durationMs": mins * 60_000,
-                "source": "steam_import",
-                "note": f"Steam Web API 导入 ({mins / 60.0:.1f}h)",
-                "updatedAtMs": now,
-            }
-        )
-    return baselines
+        baselines.append(_steam_snapshot(appid, name, mins, cutoff, "Steam Web API 导入"))
+    return _reconcile_steam_baselines(baselines, [])
 
 
 # ---------------------------------------------------------------------------
@@ -831,8 +936,7 @@ VRCHAT_TS_RE = re.compile(r"^(\d{4}\.\d{2}\.\d{2})\s+(\d{2}:\d{2}:\d{2})")
 
 def recover_vrchat_logs(log_dir: Path | None = None) -> list[dict[str, Any]]:
     if log_dir is None:
-        local_low = Path.home() / "AppData" / "LocalLow" / "VRChat" / "VRChat"
-        log_dir = local_low
+        log_dir = _vrchat_log_dir()
     if not log_dir.exists():
         return []
 
@@ -846,7 +950,10 @@ def recover_vrchat_logs(log_dir: Path | None = None) -> list[dict[str, Any]]:
                     m = VRCHAT_TS_RE.match(line)
                     if not m:
                         continue
-                    ts = dt.datetime.strptime(f"{m.group(1)} {m.group(2)}", "%Y.%m.%d %H:%M:%S")
+                    try:
+                        ts = dt.datetime.strptime(f"{m.group(1)} {m.group(2)}", "%Y.%m.%d %H:%M:%S")
+                    except ValueError:
+                        continue
                     if first_dt is None:
                         first_dt = ts
                     last_dt = ts
@@ -858,7 +965,7 @@ def recover_vrchat_logs(log_dir: Path | None = None) -> list[dict[str, Any]]:
             end_ms = to_ms(last_dt)
             dur_ms = end_ms - start_ms
             if dur_ms >= 60_000:
-                sessions.append(
+                sessions.extend(_split_imported_session(
                     {
                         "sessionId": f"pc-vrchat:steam:438100:{start_ms}",
                         "deviceId": "pc-forensics",
@@ -873,8 +980,8 @@ def recover_vrchat_logs(log_dir: Path | None = None) -> list[dict[str, Any]]:
                         "localDate": local_date_from_ms(start_ms),
                         "streamingClient": "VRChat Log",
                     }
-                )
-    return sessions
+                ))
+    return _deduplicate_sessions(sessions)
 
 
 # ---------------------------------------------------------------------------
@@ -917,7 +1024,7 @@ def recover_apple_health_xml(xml_path: Path) -> list[dict[str, Any]]:
         pkg = "com.picovr.fitness.history" if is_pico else "com.oculus.move.history"
         app_name = "PICO 运动中心记录" if is_pico else "Meta Move 历史记录"
 
-        sessions.append(
+        sessions.extend(_split_imported_session(
             {
                 "sessionId": f"apple-health:{plat}:{start_ms}",
                 "deviceId": f"health-import-{plat}",
@@ -931,8 +1038,9 @@ def recover_apple_health_xml(xml_path: Path) -> list[dict[str, Any]]:
                 "durationMs": dur_ms,
                 "localDate": start_dt.strftime("%Y-%m-%d"),
                 "streamingClient": "",
-            }
-        )
+            },
+            start_dt.tzinfo or DEFAULT_TZ,
+        ))
         elem.clear()
 
     return sessions
@@ -995,7 +1103,7 @@ def recover_meta_archive(archive_path: Path) -> list[dict[str, Any]]:
     for ts_sec, title, dur_sec in sorted(raw_events, key=lambda x: x[0]):
         start_ms = ts_sec * 1000
         # 若 Meta 仅记录了启动时间戳未附带时长，则默认按 15 分钟估算点亮热力图（保留标注）
-        dur_ms = (dur_sec if dur_sec >= 60 else 900) * 1000
+        dur_ms = (dur_sec if dur_sec > 0 else 900) * 1000
         clean_name = re.sub(r"^You played\s+", "", title, flags=re.IGNORECASE).strip() or "Meta Quest App"
         pkg = "meta.archive." + re.sub(r"[^a-z0-9]+", "_", clean_name.lower()).strip("_")
         sid = f"meta-dyi:{pkg}:{start_ms}"
@@ -1003,7 +1111,7 @@ def recover_meta_archive(archive_path: Path) -> list[dict[str, Any]]:
             continue
         seen.add(sid)
         is_stream = any(k in clean_name.lower() for k in ("virtual desktop", "steam link", "air link", "alvr"))
-        sessions.append(
+        sessions.extend(_split_imported_session(
             {
                 "sessionId": sid,
                 "deviceId": "meta-archive-import",
@@ -1018,7 +1126,7 @@ def recover_meta_archive(archive_path: Path) -> list[dict[str, Any]]:
                 "localDate": local_date_from_ms(start_ms),
                 "streamingClient": clean_name if is_stream else "",
             }
-        )
+        ))
     return sessions
 
 
@@ -1069,7 +1177,7 @@ def recover_srum_csv(csv_path: Path) -> list[dict[str, Any]]:
             pkg, app_name = matched
             end_ms = to_ms(ts_dt)
             start_ms = end_ms - dur_ms
-            sessions.append(
+            sessions.extend(_split_imported_session(
                 {
                     "sessionId": f"srum:{pkg}:{start_ms}",
                     "deviceId": "pc-srum-60d",
@@ -1084,16 +1192,34 @@ def recover_srum_csv(csv_path: Path) -> list[dict[str, Any]]:
                     "localDate": local_date_from_ms(start_ms),
                     "streamingClient": "Windows SRUM",
                 }
-            )
-    return sessions
+            ))
+    return _deduplicate_sessions(sessions)
 
 
 # ---------------------------------------------------------------------------
 # CLI & Push Helper
 # ---------------------------------------------------------------------------
 
+def _atomic_write(path: Path, data: bytes) -> None:
+    # Keep the temporary file on the same filesystem as the destination.
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    temp = Path(stream.name)
+    try:
+        with stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def push_bundle(push_url: str, sync_key: str, bundle: dict[str, Any]) -> dict[str, Any]:
     url = push_url.rstrip("/") + "/api/v1/import"
+    # Only a live upload can correct existing PCVR sessions downwards. An
+    # exported JSON file is a backup and must not carry this source marker.
+    if any(row.get("platform") == "pcvr" for key in ("sessions", "baselines") for row in bundle.get(key, [])):
+        bundle = {**bundle, "device": {"deviceId": "pc-steamvr", "deviceName": "PCVR (SteamVR)", "platform": "pcvr"}}
     raw = json.dumps(bundle, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -1158,27 +1284,54 @@ def main() -> None:
     parser.add_argument("--sync-key", default="", help="Bearer Token 或显式配置的 VRTIME_SYNC_TOKEN（未指定 --account 时使用）")
 
     args = parser.parse_args()
+    if args.push_url and (args.account is not None or args.password is not None):
+        if not (args.account or "").strip() or not args.password:
+            parser.error("使用账号推送时，请同时提供 --account 和 --password")
     extra_appids = {s.strip() for s in (args.steam_appids or "").split(",") if s.strip()}
+    requested_path = args.steam_vr_auto or args.steam_local
+    explicit = None if requested_path in (None, "AUTO") else requested_path
+    vrc_dir = None if args.vrchat_logs in (None, "AUTO") else Path(args.vrchat_logs)
+    pending: dict[str, Any] | None = None
+    token = "" if args.account else args.sync_key
+    out_path = Path(args.output)
+    marker = out_path.with_name(out_path.name + ".pending")
+    scope = b""
+    if args.watch and args.push_url and (args.account or args.sync_key):
+        identity = ["account", args.account] if args.account else ["key", args.sync_key]
+        scope = json.dumps([args.push_url.rstrip("/"), identity]).encode("utf-8")
 
-    def run_once(cached_token: str | None = None) -> str | None:
+    def fingerprint(data: bytes) -> bytes:
+        # Bind the exact export to this destination. Never write credentials
+        # or a second copy of the session history to the retry marker.
+        return hmac.new(scope, data, hashlib.sha256).hexdigest().encode("ascii")
+
+    def run_once() -> bool:
+        nonlocal pending, token
+        if marker.exists():
+            previous = out_path.read_bytes() if out_path.is_file() else b""
+            if not scope or not previous or not hmac.compare_digest(marker.read_bytes(), fingerprint(previous)):
+                parser.error("待传记录与当前服务器、账号或文件内容不符，已停止。请核对原文件或更换 -o 输出路径。")
+            pending = json.loads(previous)
         sessions: list[dict[str, Any]] = []
         baselines: list[dict[str, Any]] = []
+        poll_live = False
 
         if args.steam_vr_auto or args.watch:
-            explicit = None if (not args.steam_vr_auto or args.steam_vr_auto == "AUTO") else args.steam_vr_auto
             s_found, b_found, meta = recover_all_local_pcvr(
                 explicit_steam_path=explicit,
                 extra_appids=extra_appids,
                 include_all_steam=args.all_steam,
+                vrchat_dir=vrc_dir,
             )
+            poll_live = bool(meta["liveGames"] or meta["hasPendingLive"])
             print(
                 f"[SteamVR 真实游戏] 精确逐天会话 {meta['steamSessionCount']} 条"
-                f"（+ VRChat 日志 {meta['vrchatExtraSessionCount']} 条），剩余存量基线 {meta['baselineCount']} 项"
+                f"（+ VRChat 日志 {meta['vrchatExtraSessionCount']} 条），累计快照 {meta['baselineCount']} 项"
             )
             sessions.extend(s_found)
             baselines.extend(b_found)
         elif args.steam_local:
-            vdfs = discover_steam_vdfs(None if args.steam_local == "AUTO" else args.steam_local)
+            vdfs = discover_steam_vdfs(explicit)
             found = recover_steam_local(vdfs, extra_appids=extra_appids, include_all=args.all_steam)
             print(f"[Steam 本地] 扫描 {len(vdfs)} 个 VDF -> 抢救 {len(found)} 款游戏历史存量")
             baselines.extend(found)
@@ -1189,7 +1342,6 @@ def main() -> None:
             baselines.extend(found)
 
         if args.vrchat_logs and not (args.steam_vr_auto or args.watch):
-            vrc_dir = None if args.vrchat_logs == "AUTO" else Path(args.vrchat_logs)
             found = recover_vrchat_logs(vrc_dir)
             print(f"[VRChat 日志] 抢救 {len(found)} 条逐天精确会话")
             sessions.extend(found)
@@ -1209,6 +1361,16 @@ def main() -> None:
             print(f"[Windows SRUM 60天] 抢救 {len(found)} 条逐小时/逐天串流记录")
             sessions.extend(found)
 
+        # A log may rotate between a failed upload and our next attempt.
+        # Keep missing rows, but prefer freshly collected corrections by ID.
+        if pending is not None:
+            for rows, key, id_key in ((sessions, "sessions", "sessionId"), (baselines, "baselines", "baselineId")):
+                fresh = {row[id_key] for row in rows}
+                rows.extend(row for row in pending[key] if row[id_key] not in fresh)
+
+        # All import modes must reconcile against the final set of exact records.
+        sessions = _deduplicate_sessions(sessions)
+        baselines = _reconcile_steam_baselines(baselines, sessions)
         bundle = {
             "app": "VRTime",
             "schemaVersion": 2,
@@ -1219,41 +1381,64 @@ def main() -> None:
             "baselines": baselines,
         }
 
-        out_path = Path(args.output)
-        out_path.write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
+        raw = json.dumps(bundle, ensure_ascii=False, indent=2).encode("utf-8")
+        _atomic_write(out_path, raw)
+        if scope:
+            _atomic_write(marker, fingerprint(raw))
         print(f"[完成] 已保存 {len(sessions)} 条精确会话 + {len(baselines)} 条历史存量 -> {out_path.resolve()}")
 
-        token = cached_token or args.sync_key
         if args.push_url:
-            if not cached_token and args.account and args.password:
+            pending = bundle
+            if not token and args.account:
                 token = login_and_get_token(args.push_url, args.account, args.password)
             res = push_bundle(args.push_url, token, bundle)
+            if not isinstance(res, dict):
+                raise ValueError("服务端未返回导入结果")
+            counts = [res.get(key, 0) for key in ("accepted", "acceptedBaselines", "conflicts", "rejected")]
+            if any(type(count) is not int or count < 0 for count in counts):
+                raise ValueError("服务端返回的导入计数无效")
+            accepted, accepted_baselines, conflicts, rejected = counts
+            # Conflicts represent older snapshots or explicitly deleted rows.
+            if rejected or accepted + accepted_baselines + conflicts != len(sessions) + len(baselines):
+                raise ValueError(f"服务端未完整确认导入，拒收 {rejected} 条记录")
+            if scope and hmac.compare_digest(marker.read_bytes(), fingerprint(raw)):
+                marker.unlink()
+            pending = None
             print(f"[云端推送成功] 服务端已入库: {res}")
-        return token
+        return poll_live
 
     if args.watch:
         interval = max(10, int(args.watch))
         print(f"[PCVR 守护模式] 已启动，每 {interval}s 检查 SteamVR 游戏日志变更并自动同步（Ctrl+C 退出）")
-        roots = discover_steam_roots(
-            None if (not args.steam_vr_auto or args.steam_vr_auto == "AUTO") else args.steam_vr_auto
-        )
-        token = run_once(None)
-        last_sig: tuple[float, ...] = ()
+        last_sig = None
+        poll_live = False
         try:
             while True:
+                try:
+                    extra_paths = [Path(p) for p in (args.apple_health, args.srum_csv) if p]
+                    if explicit:
+                        extra_paths.extend(discover_steam_vdfs(explicit))
+                    if args.meta_archive:
+                        archive = Path(args.meta_archive)
+                        output = Path(args.output).resolve()
+                        files = archive.rglob("*.json") if archive.is_dir() else [archive]
+                        extra_paths.extend(path for path in files if path.resolve() != output)
+                    sig = pcvr_source_signature(discover_steam_roots(explicit), vrc_dir, extra_paths)
+                    if poll_live or sig != last_sig:
+                        poll_live = run_once()
+                        last_sig = sig
+                except (OSError, ValueError, http.client.HTTPException, ET.ParseError, zipfile.BadZipFile) as exc:
+                    if isinstance(exc, urllib.error.HTTPError):
+                        if exc.code == 401 and args.account:
+                            token = ""
+                        exc.close()
+                    print(f"[PCVR 守护模式] 采集或推送失败，将在 {interval}s 后重试: {exc}", file=sys.stderr)
+                    last_sig = None
                 time.sleep(interval)
-                sig = tuple(
-                    (r / "logs" / "gameprocess_log.txt").stat().st_mtime
-                    for r in roots
-                    if (r / "logs" / "gameprocess_log.txt").exists()
-                )
-                if sig != last_sig:
-                    last_sig = sig
-                    token = run_once(token)
         except KeyboardInterrupt:
             print("\n[PCVR 守护模式] 已安全停止。")
     else:
-        run_once(None)
+        run_once()
 
 
 if __name__ == "__main__":

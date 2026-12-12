@@ -9,26 +9,26 @@ import kotlinx.coroutines.flow.Flow
 @Dao
 interface SessionDao {
 
-    @Query("SELECT * FROM play_sessions ORDER BY startTimeMs DESC")
+    @Query("SELECT * FROM play_sessions WHERE deleted = 0 AND durationMs > 0 ORDER BY startTimeMs DESC")
     fun observeAllSessions(): Flow<List<SessionEntity>>
 
     @Query("SELECT * FROM play_sessions WHERE synced = 0 ORDER BY startTimeMs ASC")
     suspend fun getUnsyncedSessions(): List<SessionEntity>
 
-    @Query("SELECT * FROM play_sessions ORDER BY startTimeMs ASC")
+    @Query("SELECT * FROM play_sessions WHERE deleted = 0 AND durationMs > 0 ORDER BY startTimeMs ASC")
     suspend fun getAllSessions(): List<SessionEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(sessions: List<SessionEntity>)
 
-    @Query("UPDATE play_sessions SET synced = 1 WHERE sessionId IN (:ids)")
-    suspend fun markSynced(ids: List<String>)
+    @Query("SELECT * FROM play_sessions")
+    suspend fun allIncludingDeleted(): List<SessionEntity>
 
-    @Query("UPDATE play_sessions SET synced = 0")
-    suspend fun markAllUnsynced()
+    @Query("UPDATE play_sessions SET deleted = 1, synced = 0 WHERE sessionId IN (:ids) AND deleted = 0")
+    suspend fun markDeleted(ids: List<String>)
 
-    @Query("DELETE FROM play_sessions WHERE sessionId IN (:ids)")
-    suspend fun deleteByIds(ids: List<String>)
+    @Query("DELETE FROM play_sessions WHERE synced = 0 AND revision = 0 AND sessionId IN (:ids)")
+    suspend fun removeUnpublished(ids: List<String>)
 
     @Query("DELETE FROM play_sessions WHERE sessionId LIKE 'demo:%'")
     suspend fun clearDemoSessions()

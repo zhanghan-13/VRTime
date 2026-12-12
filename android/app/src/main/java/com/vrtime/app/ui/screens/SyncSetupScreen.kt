@@ -23,7 +23,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
@@ -51,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vrtime.app.data.DataExporter
 import com.vrtime.app.data.ExportFormat
+import com.vrtime.app.model.LegacyBaseline
 import com.vrtime.app.model.DevicePlatform
 import com.vrtime.app.model.StreamingCatalog
 import com.vrtime.app.ui.VRPulseUiState
@@ -85,18 +88,39 @@ fun SyncSetupScreen(
 
     var deviceName by remember(state.config.deviceName) { mutableStateOf(state.config.deviceName) }
     var platform by remember(state.config.platform) { mutableStateOf(state.config.platform) }
-    var isRegisterMode by remember { mutableStateOf(false) }
-    var loginAccount by remember { mutableStateOf("") }
-    var loginPassword by remember { mutableStateOf("") }
-    var regEmail by remember { mutableStateOf("") }
-    var regDisplayName by remember { mutableStateOf("") }
-    var customPkgInput by remember { mutableStateOf("") }
+    var isRegisterMode by remember(state.config.accountUserId) { mutableStateOf(false) }
+    var loginAccount by remember(state.config.accountUserId) { mutableStateOf("") }
+    var loginPassword by remember(state.config.accountUserId) { mutableStateOf("") }
+    var regEmail by remember(state.config.accountUserId) { mutableStateOf("") }
+    var regDisplayName by remember(state.config.accountUserId) { mutableStateOf("") }
+    var customPkgInput by remember(state.config.accountUserId) { mutableStateOf("") }
 
     // Manual historical baseline inputs
-    var manualName by remember { mutableStateOf("") }
-    var manualHours by remember { mutableStateOf("") }
-    var manualPlatform by remember { mutableStateOf(DevicePlatform.PICO) }
-    var manualStreaming by remember { mutableStateOf(false) }
+    var manualName by remember(state.config.accountUserId) { mutableStateOf("") }
+    var manualHours by remember(state.config.accountUserId) { mutableStateOf("") }
+    var manualPlatform by remember(state.config.accountUserId) { mutableStateOf(DevicePlatform.PICO) }
+    var manualStreaming by remember(state.config.accountUserId) { mutableStateOf(false) }
+
+    var pendingRemoval by remember(state.config.accountUserId) { mutableStateOf<LegacyBaseline?>(null) }
+    pendingRemoval?.let { item ->
+        AlertDialog(
+            onDismissRequest = { pendingRemoval = null },
+            title = { Text("移除这条历史存量？") },
+            text = {
+                val scope = if (state.config.isAccountLoggedIn) "删除会同步到同一账号的其他设备。" else ""
+                Text("将移除「${item.appName}」的 ${formatDuration(item.durationMs)} 历史存量。已有游玩明细不受影响。$scope")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingRemoval = null
+                    onDeleteBaseline(item.baselineId)
+                }) { Text("移除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRemoval = null }) { Text("取消") }
+            }
+        )
+    }
 
     val saveJsonLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -527,7 +551,11 @@ fun SyncSetupScreen(
                         color = VRColors.TextPrimary
                     )
                     Text(
-                        text = "一键扫描头显系统缓存：抢救近 10 天逐日明细 + 最多 2 年应用累计存量（自动扣除已有精确记录防重复），不污染每日热力图。",
+                        text = when (state.config.collectFromMs) {
+                            Long.MAX_VALUE -> "已退出账号，头显采集已暂停。登录后可继续记录。"
+                            0L -> "按系统保留范围读取近期明细和历史汇总。时长会自动去重，月度和年度存量不计入热力图。"
+                            else -> "仅采集本次登录后的记录，已保存的历史仍可查看。"
+                        },
                         fontSize = 12.sp,
                         color = VRColors.TextSecondary,
                         lineHeight = 18.sp
@@ -535,7 +563,7 @@ fun SyncSetupScreen(
 
                     Button(
                         onClick = onScanHeadsetHistory,
-                        enabled = !state.isScanningHistory,
+                        enabled = !state.isScanningHistory && state.config.collectFromMs != Long.MAX_VALUE,
                         colors = ButtonDefaults.buttonColors(containerColor = VRColors.SurfaceElevated),
                         border = BorderStroke(1.dp, VRColors.EmeraldDimBorder),
                         modifier = Modifier
@@ -632,7 +660,7 @@ fun SyncSetupScreen(
 
                     if (state.baselines.isNotEmpty()) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            state.baselines.take(6).forEach { b ->
+                            state.baselines.forEach { b ->
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -673,7 +701,7 @@ fun SyncSetupScreen(
                                             fontSize = 14.sp,
                                             color = VRColors.TextMuted,
                                             modifier = Modifier
-                                                .clickable { onDeleteBaseline(b.baselineId) }
+                                                .clickable { pendingRemoval = b }
                                                 .padding(horizontal = 4.dp)
                                         )
                                     }

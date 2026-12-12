@@ -57,6 +57,7 @@
     .btn { border-color: #2b374c; background: #151c29; color: var(--text); }
     .btn-primary { background: var(--accent-dim); border-color: #2ea043; color: #fff; }
     .btn-primary:hover { background: #2ea043; }
+    .btn:disabled { cursor: wait; opacity: .6; }
     .btn-pair { background: #16291d; border-color: #255838; color: #39d353; }
     .btn-pair:hover { background: #1d3927; color: #56e36d; }
     .account-bar {
@@ -239,6 +240,7 @@
       background: #0d121b; border: 1px solid #243043; border-radius: 6px;
       font-family: monospace; font-size: 11px; color: var(--text-2);
     }
+    .pkg-chip button { border: 0; padding: 0 3px; color: var(--danger); background: none; cursor: pointer; }
   </style>
 </head>
 <body>
@@ -274,7 +276,7 @@
       </div>
     </div>
 
-    <!-- Account & VR Headset Pairing Bar -->
+    <!-- Account & local SteamVR sync -->
     <div class="account-bar">
       <div class="account-left">
         <div class="avatar-pill" id="account-pill">
@@ -285,6 +287,7 @@
       </div>
       <div class="account-right">
         <span class="avatar-pill" id="pcvr-watch-pill" style="display:none;color:var(--accent);border-color:#255838;background:#132419;"></span>
+        <button class="btn" id="btn-bind-pcvr" style="display:none;">绑定本机 SteamVR</button>
         <button class="btn btn-pair" id="btn-scan-pcvr" style="display:none;">扫描本机 SteamVR 游戏</button>
         <button class="btn btn-primary" id="btn-open-auth">登录 / 注册账号</button>
         <button class="btn" id="btn-logout" style="display:none;">退出登录</button>
@@ -426,6 +429,10 @@
     let authTab = "login";
     let currentUser = null;
     let allAppsCache = [];
+    let authRequest = 0;
+    let overviewRequest = 0;
+    let dayRequest = 0;
+    let watcherRequest = 0;
     let token = localStorage.getItem("vrtime_token") || "";
     if (token === "vrtime-demo-key") {
       token = "";
@@ -477,16 +484,19 @@
 
     async function api(path, opts = {}) {
       const headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
-      if (token && opts.auth !== false) {
-        headers["Authorization"] = `Bearer ${token}`;
+      const owner = opts.auth === false ? "" : token;
+      if (owner) {
+        headers["Authorization"] = `Bearer ${owner}`;
       }
       const res = await fetch(path, { ...opts, headers });
+      if (res.status === 401 && owner && owner === token) clearSession(true);
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       return data;
     }
 
     function updateAccountUI() {
+      renderWatcher(null);
       const dot = document.getElementById("avatar-dot");
       const label = document.getElementById("account-label");
       const btnAuth = document.getElementById("btn-open-auth");
@@ -508,7 +518,10 @@
       }
     }
 
-    function resetDashboardForLoggedOut() {
+    function resetDashboard() {
+      ++overviewRequest;
+      ++dayRequest;
+      closeModal("game-modal");
       allAppsCache = [];
       dayGroupsCache = [];
       document.getElementById("devices-line").textContent = "Meta Quest · PICO · PCVR 跨平台多端同步";
@@ -526,25 +539,35 @@
       document.getElementById("hm-months").innerHTML = "";
       document.getElementById("day-heading").textContent = "当日游玩记录";
       document.getElementById("day-meta").textContent = "";
-      document.getElementById("day-list").innerHTML = `<div class="empty">请先登录或注册账号查看游玩记录</div>`;
-      document.getElementById("apps-list").innerHTML = `<div class="empty">请先登录或注册账号，并在头显 VRTime 内登录同一账号同步数据</div>`;
+      const empty = token ? "加载中..." : "请登录或注册账号查看游玩记录";
+      document.getElementById("day-list").innerHTML = `<div class="empty">${empty}</div>`;
+      document.getElementById("apps-list").innerHTML = `<div class="empty">${empty}</div>`;
+    }
+
+    function clearSession(expired = false) {
+      if (localStorage.getItem("vrtime_token") === token) localStorage.removeItem("vrtime_token");
+      token = "";
+      currentUser = null;
+      selectedDate = "";
+      updateAccountUI();
+      resetDashboard();
+      setStatus(expired ? "登录已过期，请重新登录" : "已退出账号", expired);
+      if (expired) openModal("auth-modal");
     }
 
     async function checkSession() {
-      if (!token) {
-        currentUser = null;
-        updateAccountUI();
-        return;
-      }
+      const owner = token;
       try {
         const me = await api("/api/v1/auth/me");
+        if (owner !== token) return false;
         currentUser = me.user;
-      } catch (_) {
-        currentUser = null;
-        token = "";
-        localStorage.removeItem("vrtime_token");
+        updateAccountUI();
+        return true;
+      } catch (e) {
+        // A network failure must not sign out a valid account.
+        if (owner === token) setStatus(`账号信息加载失败，请刷新重试：${e.message}`, true);
+        return false;
       }
-      updateAccountUI();
     }
 
     function switchAuthTab(tab) {
@@ -558,6 +581,7 @@
     }
 
     async function submitAuth() {
+      const request = ++authRequest;
       const errEl = document.getElementById("auth-err");
       errEl.textContent = "";
       try {
@@ -585,27 +609,40 @@
             })
           });
         }
+        if (request !== authRequest) return;
         token = res.token;
         currentUser = res.user;
         localStorage.setItem("vrtime_token", token);
         selectedDate = "";
+        resetDashboard();
+        document.getElementById("login-password").value = "";
+        document.getElementById("reg-password").value = "";
         updateAccountUI();
         closeModal("auth-modal");
         setStatus(`欢迎回来，${currentUser.displayName || currentUser.username}`);
         await loadOverview();
         await refreshWatcherBadge();
       } catch (e) {
-        errEl.textContent = e.message;
+        if (request === authRequest) errEl.textContent = e.message;
       }
     }
 
     async function downloadExport(fmt) {
+      const owner = token;
+      if (!owner) {
+        setStatus("请先登录账号", true);
+        openModal("auth-modal");
+        return;
+      }
       try {
         const res = await fetch(`/api/v1/export?format=${fmt}`, {
-          headers: { "Authorization": `Bearer ${token}` }
+          headers: { "Authorization": `Bearer ${owner}` }
         });
+        if (owner !== token) return;
+        if (res.status === 401) return clearSession(true);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const blob = await res.blob();
+        if (owner !== token) return;
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
@@ -616,7 +653,7 @@
         URL.revokeObjectURL(url);
         setStatus(`已导出 ${fmt.toUpperCase()} 文件`);
       } catch (e) {
-        setStatus(`导出失败：${e.message}`, true);
+        if (owner === token) setStatus(`导出失败：${e.message}`, true);
       }
     }
 
@@ -679,10 +716,14 @@
     }
 
     async function loadDay(dateStr) {
+      const request = ++dayRequest;
       selectedDate = dateStr;
       document.getElementById("day-heading").textContent = `${dateStr} 游玩记录`;
+      document.getElementById("day-meta").textContent = "";
+      document.getElementById("day-list").textContent = "加载中...";
       try {
         const data = await api(`/api/v1/stats/day?date=${encodeURIComponent(dateStr)}&${queryParams()}`);
+        if (request !== dayRequest) return;
         const groups = Array.isArray(data.apps) && data.apps.length
           ? data.apps
           : groupDaySessionsFallback(data.sessions || []);
@@ -697,7 +738,13 @@
           return;
         }
         const maxMs = groups[0].totalMs || 1;
-        const pad = n => String(n).padStart(2, "0");
+        const offset = data.tzOffsetMinutes ?? -new Date().getTimezoneOffset();
+        const clock = ms => {
+          const date = new Date(ms + offset * 60000).toISOString();
+          return date.startsWith(dateStr) ? date.slice(11, 16) : date.slice(5, 16).replace("T", " ");
+        };
+        const zone = "UTC" + (offset < 0 ? "−" : "+") + Math.floor(Math.abs(offset) / 60)
+          + ":" + String(Math.abs(offset) % 60).padStart(2, "0");
         const devTagCls = plat => plat === "quest" ? "tag-quest" : (plat === "pcvr" ? "tag-pcvr" : "tag-pico");
         const platColor = plat => plat === "quest" ? "var(--quest)" : (plat === "pcvr" ? "var(--stream)" : (plat === "pico" ? "var(--pico)" : "var(--accent)"));
 
@@ -711,9 +758,7 @@
           const hasHistory = allAppsCache.some(a => a.canonicalId === g.canonicalId);
 
           const segsHtml = (g.sessions || []).map(s => {
-            const st = new Date(s.startTimeMs);
-            const ed = new Date(s.endTimeMs);
-            const range = `${pad(st.getHours())}:${pad(st.getMinutes())} – ${pad(ed.getHours())}:${pad(ed.getMinutes())}`;
+            const range = `${clock(s.startTimeMs)} – ${clock(s.endTimeMs)}`;
             return `
               <div class="day-seg-row">
                 <div class="day-seg-left">
@@ -762,7 +807,7 @@
               </div>
               <div class="day-group-details">
                 <div class="day-detail-head">
-                  <span>当日游玩时段明细</span>
+                  <span>当日游玩时段明细（${zone}）</span>
                   <span class="num">${(g.sessions || []).length} 段 · 合计 ${fmtMs(g.totalMs)}</span>
                 </div>
                 ${segsHtml}
@@ -776,22 +821,29 @@
           `;
         }).join("");
       } catch (e) {
+        if (request !== dayRequest) return;
+        document.getElementById("day-list").textContent = "游玩记录加载失败，请刷新重试";
         setStatus(e.message, true);
       }
     }
 
     async function loadOverview() {
       if (!token) {
-        resetDashboardForLoggedOut();
+        updateAccountUI();
+        resetDashboard();
         setStatus("请先登录或注册账号");
         openModal("auth-modal");
         return;
       }
+      const request = ++overviewRequest;
+      ++dayRequest;
+      if (!currentUser && (!await checkSession() || request !== overviewRequest)) return;
       try {
         const [data, appsRes] = await Promise.all([
           api(`/api/v1/stats/overview?days=182&${queryParams()}`),
           api(`/api/v1/stats/apps?${queryParams()}`)
         ]);
+        if (request !== overviewRequest) return;
         allAppsCache = appsRes.apps || [];
         setStatus(`已同步 ${data.devices.length} 台设备 · 共 ${allAppsCache.length} 款游戏/应用`);
         document.getElementById("devices-line").textContent = data.devices.length
@@ -813,9 +865,10 @@
 
         if (!selectedDate) selectedDate = data.today;
         renderHeatmap(data.startDate, data.today, data.heatmap);
-        renderApps(allAppsCache.slice(0, 12));
+        renderApps(allAppsCache);
         await loadDay(selectedDate);
       } catch (e) {
+        if (request !== overviewRequest) return;
         setStatus(`加载失败：${e.message}`, true);
         if (String(e.message).includes("登录")) openModal("auth-modal");
       }
@@ -873,7 +926,7 @@
     function renderApps(apps) {
       const el = document.getElementById("apps-list");
       if (!apps.length) {
-        el.innerHTML = `<div class="empty">暂无游戏数据，在头显 VRTime 内登录同一账号或点击上方「扫描本机 SteamVR 游戏」即可同步</div>`;
+        el.innerHTML = `<div class="empty">当前筛选下暂无游戏数据。请在头显上登录同一账号同步记录，或导入 JSON 备份。</div>`;
         return;
       }
       const maxMs = apps[0].totalMs || 1;
@@ -889,6 +942,7 @@
         if (a.questMs > 0) platParts.push(`<span><i class="plat-dot" style="background:var(--quest)"></i>Quest ${fmtMs(a.questMs)}</span>`);
         if (a.picoMs > 0) platParts.push(`<span><i class="plat-dot" style="background:var(--pico)"></i>PICO ${fmtMs(a.picoMs)}</span>`);
         if (a.pcvrMs > 0) platParts.push(`<span><i class="plat-dot" style="background:var(--stream)"></i>PCVR ${fmtMs(a.pcvrMs)}</span>`);
+        if (a.androidMs > 0) platParts.push(`<span><i class="plat-dot" style="background:var(--accent)"></i>其他 VR ${fmtMs(a.androidMs)}</span>`);
 
         return `
           <div class="app-card" onclick="openGameModal(${idx})">
@@ -930,10 +984,11 @@
       const others = allAppsCache.filter(x => x.canonicalId !== a.canonicalId);
       const mergeOptions = others.map(x => `<option value="${esc(x.canonicalId)}">${esc(x.appName)} (${fmtMs(x.totalMs)})</option>`).join("");
 
+      const customPackages = new Set(a.customPackages || []);
       const pkgHtml = (a.packages || [a.packageName]).map(p => `
         <span class="pkg-chip">
           ${esc(p)}
-          ${a.isCustomMerged ? `<a href="#" style="color:#f87171;text-decoration:none;" onclick="unmergePkg('${esc(p)}');return false;" title="解除自定义合并">&times;</a>` : ""}
+          ${customPackages.has(p) ? `<button type="button" data-unmerge="${esc(p)}" title="解除自定义合并" aria-label="解除 ${esc(p)} 的合并">&times;</button>` : ""}
         </span>
       `).join("");
 
@@ -964,15 +1019,21 @@
               <select id="gm-merge-target" style="flex:1;background:#0c1017;border:1px solid #273246;color:var(--text);padding:7px 9px;border-radius:7px;font-size:12px;">
                 ${mergeOptions}
               </select>
-              <button class="btn btn-primary" onclick="mergeCurrentInto('${esc(a.canonicalId)}')">合并</button>
+              <button class="btn btn-primary" id="gm-merge">合并</button>
             </div>
           </div>
         ` : ""}
       `;
+      document.querySelectorAll("#gm-body [data-unmerge]").forEach(button => {
+        button.onclick = () => unmergePkg(button.dataset.unmerge);
+      });
+      const merge = document.getElementById("gm-merge");
+      if (merge) merge.onclick = () => mergeCurrentInto(a.canonicalId);
       openModal("game-modal");
     }
 
     async function mergeCurrentInto(sourceCid) {
+      const owner = token;
       const targetCid = document.getElementById("gm-merge-target").value;
       const src = allAppsCache.find(x => x.canonicalId === sourceCid);
       const dst = allAppsCache.find(x => x.canonicalId === targetCid);
@@ -983,23 +1044,29 @@
         displayName: dst.appName
       }));
       try {
-        await api("/api/v1/games/aliases", { method: "POST", body: JSON.stringify({ aliases }) });
+        const res = await api("/api/v1/games/aliases", { method: "POST", body: JSON.stringify({ aliases }) });
+        if (owner !== token) return;
         closeModal("game-modal");
-        setStatus(`已将「${src.appName}」合并到「${dst.appName}」`);
         await loadOverview();
+        if (owner !== token) return;
+        if (res.saved === aliases.length) setStatus(`已将「${src.appName}」合并到「${dst.appName}」`);
+        else setStatus("部分包名未合并，请检查游戏详情", true);
       } catch (e) {
-        setStatus(`合并失败：${e.message}`, true);
+        if (owner === token) setStatus(`合并失败：${e.message}`, true);
       }
     }
 
     async function unmergePkg(pkg) {
+      const owner = token;
       try {
-        await api(`/api/v1/games/aliases?package=${encodeURIComponent(pkg)}`, { method: "DELETE" });
+        const res = await api(`/api/v1/games/aliases?package=${encodeURIComponent(pkg)}`, { method: "DELETE" });
+        if (owner !== token) return;
         closeModal("game-modal");
-        setStatus(`已解除 ${pkg} 的自定义合并`);
         await loadOverview();
+        if (owner !== token) return;
+        setStatus(res.removed ? `已解除 ${pkg} 的自定义合并` : `${pkg} 没有自定义合并`);
       } catch (e) {
-        setStatus(`解除失败：${e.message}`, true);
+        if (owner === token) setStatus(`解除失败：${e.message}`, true);
       }
     }
 
@@ -1013,79 +1080,115 @@
       };
     });
     document.getElementById("btn-open-auth").onclick = () => { switchAuthTab("login"); openModal("auth-modal"); };
-    document.getElementById("btn-logout").onclick = async () => {
-      try { await api("/api/v1/auth/logout", { method: "POST" }); } catch (_) {}
-      token = "";
-      currentUser = null;
-      localStorage.removeItem("vrtime_token");
-      selectedDate = "";
-      updateAccountUI();
-      resetDashboardForLoggedOut();
-      setStatus("已退出账号");
+    document.getElementById("btn-logout").onclick = () => {
+      ++authRequest;
+      const logout = api("/api/v1/auth/logout", { method: "POST" }).catch(() => {});
+      clearSession();
+      return logout;
     };
-    document.getElementById("btn-refresh").onclick = () => loadOverview();
+    document.getElementById("btn-refresh").onclick = () => Promise.all([loadOverview(), refreshWatcherBadge()]);
     document.getElementById("btn-export-json").onclick = () => downloadExport("json");
     document.getElementById("btn-export-csv").onclick = () => downloadExport("csv");
     document.getElementById("file-import").onchange = async (e) => {
       const file = e.target.files && e.target.files[0];
       if (!file) return;
+      const owner = token;
       try {
+        if (!owner) throw new Error("请先登录账号");
         const text = await file.text();
+        if (owner !== token) throw new Error("账号已切换，请重新选择备份");
         const json = JSON.parse(text);
         const res = await api("/api/v1/import", { method: "POST", body: JSON.stringify(json) });
-        setStatus(`导入成功：${res.accepted} 条精确会话，${res.acceptedBaselines || 0} 条历史存量`);
+        if (owner !== token) return;
         await loadOverview();
+        if (owner !== token) return;
+        const skipped = (res.conflicts || 0) + (res.rejected || 0);
+        const details = skipped ? `，跳过 ${res.conflicts || 0} 条冲突、${res.rejected || 0} 条无效记录` : "";
+        setStatus(`已导入 ${res.accepted} 条会话、${res.acceptedBaselines || 0} 条存量、${res.acceptedAliases || 0} 个别名${details}`, skipped > 0);
       } catch (err) {
-        setStatus(`导入失败：${err.message}`, true);
+        if (owner === token) setStatus(`导入失败：${err.message}`, true);
       } finally {
         e.target.value = "";
       }
     };
 
-    const isLocalHost = ["127.0.0.1", "localhost", "::1"].includes(window.location.hostname);
-    async function refreshWatcherBadge() {
-      if (!isLocalHost || !token) return;
-      const watchPill = document.getElementById("pcvr-watch-pill");
-      try {
-        const st = await api("/api/v1/pcvr/watcher");
-        if (!st || !st.available || !st.enabled) {
-          watchPill.style.display = "none";
-          return;
-        }
+    const isLocalHost = ["127.0.0.1", "localhost", "[::1]"].includes(window.location.hostname);
+    const watchPill = document.getElementById("pcvr-watch-pill");
+    const bindBtn = document.getElementById("btn-bind-pcvr");
+    const scanBtn = document.getElementById("btn-scan-pcvr");
+
+    function renderWatcher(st) {
+      watchPill.style.display = bindBtn.style.display = scanBtn.style.display = "none";
+      if (!st || !currentUser || currentUser.isLegacy || !isLocalHost) return;
+      if (st.bound && !st.boundToMe) {
+        watchPill.textContent = "本机 SteamVR 已绑定其他账号，请先用原账号解绑";
         watchPill.style.display = "inline-flex";
-        if (st.liveGames && st.liveGames.length > 0) {
-          watchPill.textContent = `● 自动同步中：${st.liveGames[0]}`;
-        } else if (st.boundUser) {
-          watchPill.textContent = `● SteamVR 自动同步中 (@${st.boundUser.username})`;
-        } else {
-          watchPill.textContent = "● SteamVR 自动同步已就绪";
+        return;
+      }
+      if (!st.available || typeof st.boundToMe !== "boolean") return;
+      const mine = st.boundToMe;
+      bindBtn.style.display = "inline-block";
+      bindBtn.textContent = mine ? "解除 SteamVR 绑定" : "绑定本机 SteamVR";
+      bindBtn.onclick = () => setWatcherBinding(!mine);
+      if (!mine) return;
+      watchPill.style.display = "inline-flex";
+      watchPill.textContent = st.lastError ? "SteamVR 同步异常，请重试"
+        : st.enabled ? `● SteamVR 自动同步中 ${st.liveGames?.[0] || ""}` : "SteamVR 自动同步已暂停";
+      if (st.enabled) scanBtn.style.display = "inline-block";
+    }
+
+    async function refreshWatcherBadge() {
+      if (!isLocalHost || !token || !currentUser || currentUser.isLegacy) return;
+      const request = ++watcherRequest;
+      const owner = token;
+      const st = await api("/api/v1/pcvr/watcher").catch(() => null);
+      if (owner === token && request === watcherRequest) renderWatcher(st);
+    }
+
+    async function setWatcherBinding(enabled) {
+      const owner = token;
+      if (!owner || !currentUser) return;
+      const message = enabled
+        ? `将本机 SteamVR 的历史记录和后续游玩数据同步到 @${currentUser.username}？退出登录后仍会自动同步，直到解除绑定。`
+        : "解除本机 SteamVR 绑定并停止自动同步？已同步的记录会保留。";
+      if (!window.confirm(message)) return;
+      bindBtn.disabled = scanBtn.disabled = true;
+      try {
+        await api("/api/v1/pcvr/watcher", { method: "POST", body: JSON.stringify({ enabled }) });
+        if (owner !== token) return;
+        await Promise.all([refreshWatcherBadge(), loadOverview()]);
+        if (owner === token) setStatus(enabled ? "已绑定本机 SteamVR，自动同步已开启" : "已解除 SteamVR 绑定");
+      } catch (e) {
+        if (owner === token) {
+          setStatus(e.message, true);
+          await refreshWatcherBadge();
         }
-      } catch (_) {
-        watchPill.style.display = "none";
+      } finally {
+        bindBtn.disabled = scanBtn.disabled = false;
       }
     }
 
-    if (isLocalHost) {
-      const scanBtn = document.getElementById("btn-scan-pcvr");
-      scanBtn.style.display = "inline-block";
-      scanBtn.onclick = async () => {
-        scanBtn.disabled = true;
-        scanBtn.textContent = "正在扫描 SteamVR 日志...";
-        try {
-          const res = await api("/api/v1/pcvr/scan-local", { method: "POST", body: "{}" });
-          setStatus(
-            `本机 SteamVR 扫描完成：入库 ${res.acceptedSessions} 条真实逐天游戏会话（覆盖 ${res.activeDays} 个活跃日）+ ${res.acceptedBaselines} 项历史存量`
-          );
-          await refreshWatcherBadge();
-          await loadOverview();
-        } catch (e) {
+    scanBtn.onclick = async () => {
+      const owner = token;
+      bindBtn.disabled = scanBtn.disabled = true;
+      scanBtn.textContent = "正在扫描 SteamVR 日志...";
+      try {
+        const res = await api("/api/v1/pcvr/scan-local", { method: "POST", body: "{}" });
+        if (owner !== token) return;
+        await Promise.all([refreshWatcherBadge(), loadOverview()]);
+        if (owner === token) setStatus(
+          `本机 SteamVR 扫描完成，入库 ${res.acceptedSessions} 条会话和 ${res.acceptedBaselines} 项历史存量`
+        );
+      } catch (e) {
+        if (owner === token) {
           setStatus(`扫描失败：${e.message}`, true);
-        } finally {
-          scanBtn.disabled = false;
-          scanBtn.textContent = "扫描本机 SteamVR 游戏";
+          await refreshWatcherBadge();
         }
-      };
-    }
+      } finally {
+        bindBtn.disabled = scanBtn.disabled = false;
+        scanBtn.textContent = "扫描本机 SteamVR 游戏";
+      }
+    };
 
     fetch("/api/v1/emulator/status").then(r => r.json()).then(st => {
       if (st && st.enabled) {
@@ -1094,7 +1197,6 @@
     }).catch(() => {});
 
     (async () => {
-      await checkSession();
       await loadOverview();
       await refreshWatcherBadge();
     })();

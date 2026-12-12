@@ -7,16 +7,13 @@ import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
 import com.vrtime.app.data.SettingsStore
-import com.vrtime.app.data.VRPulseDatabase
-import com.vrtime.app.data.toDomain
-import com.vrtime.app.data.toEntity
-import com.vrtime.app.tracking.SessionAggregator
-import com.vrtime.app.tracking.UsageStatsCollector
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -54,11 +51,19 @@ class AutoSyncJobService : JobService() {
     override fun onStartJob(params: JobParameters?): Boolean {
         runningJob?.cancel()
         runningJob = serviceScope.launch {
-            try {
-                runBackgroundCollectAndSync()
-            } finally {
-                jobFinished(params, false)
+            val retry = try {
+                val config = SettingsStore(applicationContext).load()
+                if (config.isAccountLoggedIn) SyncRepository(applicationContext).sync(config)
+                false
+            } catch (cancel: CancellationException) {
+                if (!isActive) throw cancel
+                false
+            } catch (_: ChooseHeadset) {
+                false // The foreground dialog must resolve identity before any upload.
+            } catch (_: Exception) {
+                true
             }
+            jobFinished(params, retry)
         }
         return true
     }
@@ -69,72 +74,7 @@ class AutoSyncJobService : JobService() {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
         serviceScope.cancel()
-    }
-
-    private suspend fun runBackgroundCollectAndSync() {
-        val ctx = applicationContext
-        val settingsStore = SettingsStore(ctx)
-        var cfg = settingsStore.load()
-        if (!cfg.isAccountLoggedIn) return
-
-        val db = VRPulseDatabase.getInstance(ctx)
-        val dao = db.sessionDao()
-        val baselineDao = db.legacyBaselineDao()
-        val collector = UsageStatsCollector(ctx)
-
-        if (collector.hasUsageStatsPermission()) {
-            val existing = dao.getAllSessions().map { it.toDomain() }
-            val fresh = collector.collectRecentSessions(cfg, lookbackDays = 10)
-            val (toUpsert, toDelete) = SessionAggregator.reconcileWithExisting(existing, fresh)
-            if (toDelete.isNotEmpty()) {
-                dao.deleteByIds(toDelete)
-            }
-            if (toUpsert.isNotEmpty()) {
-                dao.upsertAll(toUpsert.map { it.toEntity(syncedOverride = false) })
-            }
-        }
-
-        val unsyncedSessions = dao.getUnsyncedSessions().map { it.toDomain() }
-        val unsyncedBaselines = baselineDao.getUnsyncedBaselines().map { it.toDomain() }
-
-        val client = CloudSyncClient()
-        var discoveredLan = cfg.discoveredLanUrl
-        val result = client.syncBidirectional(
-            config = cfg,
-            unsyncedSessions = unsyncedSessions,
-            unsyncedBaselines = unsyncedBaselines,
-            onLanServerDiscovered = { lanUrl ->
-                discoveredLan = lanUrl
-            }
-        )
-        result.onSuccess { bundle ->
-            val pushedSessionIds = unsyncedSessions.map { it.sessionId }
-            if (pushedSessionIds.isNotEmpty()) {
-                dao.markSynced(pushedSessionIds)
-            }
-            val pushedBaselineIds = unsyncedBaselines.map { it.baselineId }
-            if (pushedBaselineIds.isNotEmpty()) {
-                baselineDao.markSynced(pushedBaselineIds)
-            }
-            if (bundle.pulledSessions.isNotEmpty()) {
-                dao.upsertAll(bundle.pulledSessions.map { it.toEntity(syncedOverride = true) })
-            }
-            if (bundle.pulledBaselines.isNotEmpty()) {
-                baselineDao.upsertAll(bundle.pulledBaselines.map { it.toEntity(syncedOverride = true) })
-            }
-            val mergedAliases = cfg.customGameAliases.toMutableMap()
-            for (a in bundle.pulledAliases) {
-                mergedAliases[a.packageName.lowercase()] = a
-            }
-            cfg = cfg.copy(
-                discoveredLanUrl = discoveredLan,
-                lastSyncAtMs = System.currentTimeMillis(),
-                lastPullCursorMs = bundle.result.serverTimeMs,
-                customGameAliases = mergedAliases
-            )
-            settingsStore.save(cfg)
-        }
+        super.onDestroy()
     }
 }

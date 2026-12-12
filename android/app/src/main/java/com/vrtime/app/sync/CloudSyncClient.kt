@@ -10,17 +10,21 @@ import com.vrtime.app.model.LegacySource
 import com.vrtime.app.model.PlaySession
 import com.vrtime.app.model.SyncConfig
 import com.vrtime.app.model.SyncResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.IOException
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
-import java.net.URLEncoder
+import java.security.MessageDigest
+import java.util.Base64
+
+private const val SYNC_VERSION = 2
+private const val MAX_BATCH_ROWS = 300
+private const val MAX_BATCH_BYTES = 1024 * 1024
 
 data class AuthSession(
     val token: String,
@@ -34,12 +38,7 @@ data class SyncPayloadBundle(
     val pulledAliases: List<GameAlias>
 )
 
-/**
- * Zero-dependency HTTP/JSON client supporting:
- * - Multi-user account auth (register, login, logout)
- * - Automatic Wi-Fi LAN discovery failover (UDP :8788)
- * - Bidirectional sync of sessions, legacy baselines, and custom cross-platform game aliases
- */
+/** Credentials and play history must only be sent to the configured server. */
 class CloudSyncClient {
 
     suspend fun register(
@@ -49,25 +48,19 @@ class CloudSyncClient {
         email: String,
         displayName: String,
         deviceId: String,
-        deviceName: String,
-        cachedLanUrl: String = "",
-        onLanServerDiscovered: ((String) -> Unit)? = null
-    ): Result<AuthSession> = withContext(Dispatchers.IO) {
-        runCatching {
-            val body = JSONObject().apply {
-                put("username", username.trim())
-                put("password", password)
-                put("email", email.trim())
-                put("displayName", displayName.trim())
-                put("clientType", "headset")
-                put("deviceId", deviceId)
-                put("deviceName", deviceName)
-            }.toString()
-            executeWithLanFallback(serverUrl, cachedLanUrl, onLanServerDiscovered) { base ->
-                val resp = requestJson("$base/api/v1/auth/register", "POST", "", body)
-                parseAuthSession(resp)
-            }
-        }
+        deviceName: String
+    ): Result<AuthSession> = request {
+        val body = JSONObject().apply {
+            put("username", username.trim())
+            put("password", password)
+            put("email", email.trim())
+            put("displayName", displayName.trim())
+            put("clientType", "headset")
+            put("deviceId", deviceId)
+            put("deviceName", deviceName)
+        }.toString()
+        val base = cleanBaseUrl(serverUrl)
+        parseAuthSession(requestJson("$base/api/v1/auth/register", "POST", "", body))
     }
 
     suspend fun login(
@@ -75,37 +68,26 @@ class CloudSyncClient {
         account: String,
         password: String,
         deviceId: String,
-        deviceName: String,
-        cachedLanUrl: String = "",
-        onLanServerDiscovered: ((String) -> Unit)? = null
-    ): Result<AuthSession> = withContext(Dispatchers.IO) {
-        runCatching {
-            val body = JSONObject().apply {
-                put("account", account.trim())
-                put("password", password)
-                put("clientType", "headset")
-                put("deviceId", deviceId)
-                put("deviceName", deviceName)
-            }.toString()
-            executeWithLanFallback(serverUrl, cachedLanUrl, onLanServerDiscovered) { base ->
-                val resp = requestJson("$base/api/v1/auth/login", "POST", "", body)
-                parseAuthSession(resp)
-            }
-        }
+        deviceName: String
+    ): Result<AuthSession> = request {
+        val body = JSONObject().apply {
+            put("account", account.trim())
+            put("password", password)
+            put("clientType", "headset")
+            put("deviceId", deviceId)
+            put("deviceName", deviceName)
+        }.toString()
+        val base = cleanBaseUrl(serverUrl)
+        parseAuthSession(requestJson("$base/api/v1/auth/login", "POST", "", body))
     }
 
     suspend fun logout(
         serverUrl: String,
-        token: String,
-        cachedLanUrl: String = ""
-    ): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            if (token.isNotBlank()) {
-                executeWithLanFallback(serverUrl, cachedLanUrl, null) { base ->
-                    requestJson("$base/api/v1/auth/logout", "POST", token, "{}")
-                }
-            }
-            Unit
+        token: String
+    ): Result<Unit> = request {
+        if (token.isNotBlank()) {
+            val base = cleanBaseUrl(serverUrl)
+            requestJson("$base/api/v1/auth/logout", "POST", token, "{}")
         }
     }
 
@@ -113,196 +95,252 @@ class CloudSyncClient {
         config: SyncConfig,
         unsyncedSessions: List<PlaySession>,
         unsyncedBaselines: List<LegacyBaseline>,
-        onLanServerDiscovered: ((String) -> Unit)? = null
-    ): Result<SyncPayloadBundle> = withContext(Dispatchers.IO) {
-        runCatching {
-            require(config.syncToken.isNotBlank()) { "请先绑定账号后再进行云端同步" }
-            val start = System.currentTimeMillis()
+        unsyncedAliases: List<GameAlias>,
+        pullOnly: Boolean = false
+    ): Result<SyncPayloadBundle> = request {
+        require(config.syncToken.isNotBlank()) { "请先绑定账号后再进行云端同步" }
+        val start = System.currentTimeMillis()
+        val base = cleanBaseUrl(config.serverUrl)
 
-            val pushPayload = JSONObject().apply {
-                put("device", JSONObject().apply {
-                    put("deviceId", config.deviceId)
-                    put("deviceName", config.deviceName)
-                    put("platform", config.platform.apiValue)
-                    put("appVersion", BuildConfig.VERSION_NAME)
-                })
-                put("sessions", JSONArray().apply {
-                    for (s in unsyncedSessions) {
-                        put(JSONObject().apply {
-                            put("sessionId", s.sessionId)
-                            put("deviceId", s.deviceId)
-                            put("deviceName", s.deviceName)
-                            put("platform", s.platform.apiValue)
-                            put("packageName", s.packageName)
-                            put("appName", s.appName)
-                            put("category", s.category.apiValue)
-                            put("startTimeMs", s.startTimeMs)
-                            put("endTimeMs", s.endTimeMs)
-                            put("durationMs", s.durationMs)
-                            put("localDate", s.localDate)
-                            put("streamingClient", s.streamingClient)
-                        })
-                    }
-                })
-                put("baselines", JSONArray().apply {
-                    for (b in unsyncedBaselines) {
-                        put(JSONObject().apply {
-                            put("baselineId", b.baselineId)
-                            put("platform", b.platform.apiValue)
-                            put("packageName", b.packageName)
-                            put("appName", b.appName)
-                            put("category", b.category.apiValue)
-                            put("durationMs", b.durationMs)
-                            put("source", b.source.apiValue)
-                            put("note", b.note)
-                            put("updatedAtMs", b.updatedAtMs)
-                        })
-                    }
-                })
-                put("aliases", JSONArray().apply {
-                    for (a in config.customGameAliases.values) {
-                        put(JSONObject().apply {
-                            put("packageName", a.packageName)
-                            put("canonicalId", a.canonicalId)
-                            put("displayName", a.displayName)
-                        })
-                    }
-                })
-            }.toString()
-
-            val encodedDev = URLEncoder.encode(config.deviceId, "UTF-8")
-
-            val (pushResp, pullResp) = executeWithLanFallback(
-                primaryUrl = config.serverUrl,
-                cachedLanUrl = config.discoveredLanUrl,
-                onLanServerDiscovered = onLanServerDiscovered
-            ) { baseUrl ->
-                val pushR = requestJson(
-                    url = "$baseUrl/api/v1/sync/push",
-                    method = "POST",
-                    token = config.syncToken,
-                    body = pushPayload
-                )
-                val pullUrl = "$baseUrl/api/v1/sync/pull?since=${config.lastPullCursorMs}&exclude_device=$encodedDev"
-                val pullR = requestJson(
-                    url = pullUrl,
-                    method = "GET",
-                    token = config.syncToken,
-                    body = null
-                )
-                pushR to pullR
-            }
-            val accepted = pushResp.optInt("accepted", 0)
-            val acceptedBaselines = pushResp.optInt("acceptedBaselines", 0)
-
-            val serverTimeMs = pullResp.optLong("serverTimeMs", System.currentTimeMillis())
-
-            val pulledSessions = mutableListOf<PlaySession>()
-            val sessionsArr = pullResp.optJSONArray("sessions") ?: JSONArray()
-            for (i in 0 until sessionsArr.length()) {
-                val obj = sessionsArr.getJSONObject(i)
-                if (obj.optBoolean("deleted", false)) continue
-                pulledSessions += PlaySession(
-                    sessionId = obj.getString("sessionId"),
-                    deviceId = obj.getString("deviceId"),
-                    deviceName = obj.optString("deviceName", obj.getString("deviceId")),
-                    platform = DevicePlatform.fromApi(obj.optString("platform", "android")),
-                    packageName = obj.getString("packageName"),
-                    appName = obj.optString("appName", obj.getString("packageName")),
-                    category = AppCategory.fromApi(obj.optString("category", "standalone")),
-                    startTimeMs = obj.getLong("startTimeMs"),
-                    endTimeMs = obj.getLong("endTimeMs"),
-                    durationMs = obj.getLong("durationMs"),
-                    localDate = obj.getString("localDate"),
-                    streamingClient = obj.optString("streamingClient", ""),
-                    synced = true
-                )
-            }
-
-            val pulledBaselines = mutableListOf<LegacyBaseline>()
-            val baselinesArr = pullResp.optJSONArray("baselines") ?: JSONArray()
-            for (i in 0 until baselinesArr.length()) {
-                val obj = baselinesArr.getJSONObject(i)
-                if (obj.optBoolean("deleted", false)) continue
-                pulledBaselines += LegacyBaseline(
-                    baselineId = obj.getString("baselineId"),
-                    platform = DevicePlatform.fromApi(obj.optString("platform", "android")),
-                    packageName = obj.getString("packageName"),
-                    appName = obj.optString("appName", obj.getString("packageName")),
-                    category = AppCategory.fromApi(obj.optString("category", "standalone")),
-                    durationMs = obj.getLong("durationMs"),
-                    source = LegacySource.fromApi(obj.optString("source", "manual")),
-                    note = obj.optString("note", ""),
-                    updatedAtMs = obj.optLong("updatedAtMs", serverTimeMs),
-                    synced = true
-                )
-            }
-
-            val pulledAliases = mutableListOf<GameAlias>()
-            val aliasesArr = pullResp.optJSONArray("aliases") ?: JSONArray()
-            for (i in 0 until aliasesArr.length()) {
-                val obj = aliasesArr.optJSONObject(i) ?: continue
-                val pkg = obj.optString("packageName").trim().lowercase()
-                val cid = obj.optString("canonicalId").trim()
-                val dname = obj.optString("displayName").trim()
-                if (pkg.isNotEmpty() && cid.isNotEmpty() && dname.isNotEmpty()) {
-                    pulledAliases += GameAlias(pkg, cid, dname)
-                }
-            }
-
-            val latency = System.currentTimeMillis() - start
-            SyncPayloadBundle(
-                result = SyncResult(
-                    pushed = accepted,
-                    pulled = pulledSessions.size,
-                    pushedBaselines = acceptedBaselines,
-                    pulledBaselines = pulledBaselines.size,
-                    serverTimeMs = serverTimeMs,
-                    latencyMs = latency
-                ),
-                pulledSessions = pulledSessions,
-                pulledBaselines = pulledBaselines,
-                pulledAliases = pulledAliases
-            )
+        // A v1 server ignores revisions and can resurrect deleted aliases on the very first push.
+        val health = requestJson("$base/api/v1/health", "GET", "", null)
+        check(health.optInt("syncVersion", 0) >= SYNC_VERSION) {
+            "请先升级 VRTime 服务端，当前版本不支持安全的增量同步"
         }
+        val changes = sequence {
+            for (session in unsyncedSessions) yield("sessions" to session.toJson())
+            for (baseline in unsyncedBaselines) yield("baselines" to baseline.toJson())
+            for (alias in unsyncedAliases) yield("aliases" to alias.toJson())
+        }
+        val ack = if (pullOnly) PushResult(0, 0, 0) else pushChanges(base, config, changes)
+
+        // Read back our own revisions too. A conflict can refer to data older than our cursor.
+        val since = if (ack.conflicts > 0) 0L else config.lastPullRevision
+        val pull = requestJson("$base/api/v1/sync/pull?sinceRevision=$since", "GET", config.syncToken, null)
+        check(pull.getInt("syncVersion") == SYNC_VERSION) { "服务端同步协议不匹配" }
+        val revision = pull.getLong("revision")
+        // If a database was restored, the server returns a full snapshot at its new revision.
+        check(revision >= 0L) { "服务端同步版本异常" }
+        val sessions = pull.getJSONArray("sessions").mapRows(revision) { it.toSession() }
+        val baselines = pull.getJSONArray("baselines").mapRows(revision) { it.toBaseline() }
+        val aliases = pull.getJSONArray("aliases").mapRows(revision) { it.toAlias() }
+
+        SyncPayloadBundle(
+            result = SyncResult(
+                pushed = ack.sessions,
+                pulled = sessions.size,
+                pushedBaselines = ack.baselines,
+                pulledBaselines = baselines.size,
+                serverTimeMs = pull.getLong("serverTimeMs"),
+                latencyMs = System.currentTimeMillis() - start,
+                revision = revision,
+                conflicts = ack.conflicts
+            ),
+            pulledSessions = sessions,
+            pulledBaselines = baselines,
+            pulledAliases = aliases
+        )
     }
 
-    private fun <T> executeWithLanFallback(
-        primaryUrl: String,
-        cachedLanUrl: String,
-        onLanServerDiscovered: ((String) -> Unit)?,
-        block: (String) -> T
-    ): T {
-        val candidates = linkedSetOf<String>()
-        val cleanPrimary = cleanBaseUrl(primaryUrl)
-        candidates += cleanPrimary
-        val cleanCached = cachedLanUrl.trim().trimEnd('/')
-        if (cleanCached.startsWith("http://") || cleanCached.startsWith("https://")) {
-            candidates += cleanCached
+    private data class PushResult(val sessions: Int, val baselines: Int, val conflicts: Int)
+
+    private suspend fun pushChanges(
+        base: String,
+        config: SyncConfig,
+        changes: Sequence<Pair<String, JSONObject>>
+    ): PushResult {
+        val device = JSONObject().apply {
+            put("deviceId", config.deviceId)
+            put("deviceName", config.deviceName)
+            put("platform", config.platform.apiValue)
+            put("appVersion", BuildConfig.VERSION_NAME)
+        }
+        fun newBatch() = JSONObject().apply {
+            put("syncVersion", SYNC_VERSION)
+            put("device", device)
+            put("sessions", JSONArray())
+            put("baselines", JSONArray())
+            put("aliases", JSONArray())
         }
 
-        var lastNetworkError: IOException? = null
-        for (base in candidates) {
-            try {
-                return block(base)
-            } catch (io: IOException) {
-                lastNetworkError = io
+        var batch = newBatch()
+        val headerBytes = batch.toString().toByteArray().size
+        var bytes = headerBytes
+        var count = 0
+        var sessions = 0
+        var baselines = 0
+        var conflicts = 0
+
+        suspend fun sendBatch() {
+            val ack = requestJson("$base/api/v1/sync/push", "POST", config.syncToken, batch.toString())
+            check(ack.getInt("syncVersion") == SYNC_VERSION) { "服务端同步协议不匹配" }
+            val acceptedSessions = ack.getInt("accepted")
+            val acceptedBaselines = ack.getInt("acceptedBaselines")
+            val acceptedAliases = ack.getInt("acceptedAliases")
+            val batchConflicts = ack.getInt("conflicts")
+            check(
+                ack.getInt("rejected") == 0 &&
+                    acceptedSessions in 0..batch.getJSONArray("sessions").length() &&
+                    acceptedBaselines in 0..batch.getJSONArray("baselines").length() &&
+                    acceptedAliases in 0..batch.getJSONArray("aliases").length() &&
+                    batchConflicts in 0..count &&
+                    acceptedSessions + acceptedBaselines + acceptedAliases + batchConflicts == count
+            ) { "同步回执不完整或有记录被拒绝，已保留待同步数据" }
+            sessions += acceptedSessions
+            baselines += acceptedBaselines
+            conflicts += batchConflicts
+        }
+
+        for ((key, row) in changes) {
+            val rowBytes = row.toString().toByteArray().size + 1 // Include a possible comma.
+            require(headerBytes + rowBytes <= MAX_BATCH_BYTES) { "单条记录过大，无法同步" }
+            if (count == MAX_BATCH_ROWS || bytes + rowBytes > MAX_BATCH_BYTES) {
+                sendBatch()
+                batch = newBatch()
+                count = 0
+                bytes = headerBytes
             }
+            batch.getJSONArray(key).put(row)
+            bytes += rowBytes
+            count++
+        }
+        // Empty pushes register the device even when it has no local changes.
+        sendBatch()
+        return PushResult(sessions, baselines, conflicts)
+    }
+
+    // Revisions and baseline timestamps are assigned by the server, not part of the edit.
+    internal fun fingerprint(row: PlaySession) = digest(row.copy(revision = 0).toJson())
+    internal fun fingerprint(row: LegacyBaseline) = digest(row.copy(revision = 0, updatedAtMs = 0).toJson())
+    internal fun fingerprint(row: GameAlias) = digest(row.copy(revision = 0).toJson())
+
+    private fun digest(json: JSONObject): String = Base64.getEncoder().encodeToString(
+        MessageDigest.getInstance("SHA-256").digest(json.toString().toByteArray())
+    )
+
+    private fun PlaySession.toJson() = JSONObject().apply {
+        put("sessionId", sessionId)
+        put("deviceId", deviceId)
+        put("deviceName", deviceName)
+        put("platform", platform.apiValue)
+        put("packageName", packageName)
+        put("appName", appName)
+        put("category", category.apiValue)
+        put("startTimeMs", startTimeMs)
+        put("endTimeMs", endTimeMs)
+        put("durationMs", durationMs)
+        put("localDate", localDate)
+        put("streamingClient", streamingClient)
+        put("revision", revision)
+        put("deleted", deleted)
+    }
+
+    private fun LegacyBaseline.toJson() = JSONObject().apply {
+        put("baselineId", baselineId)
+        put("platform", platform.apiValue)
+        put("packageName", packageName)
+        put("appName", appName)
+        put("category", category.apiValue)
+        put("durationMs", durationMs)
+        put("source", source.apiValue)
+        put("note", note)
+        put("updatedAtMs", updatedAtMs)
+        put("cumulativeMs", cumulativeMs)
+        put("coveredFromMs", coveredFromMs)
+        put("coveredUntilMs", coveredUntilMs)
+        put("revision", revision)
+        put("deleted", deleted)
+    }
+
+    private fun GameAlias.toJson() = JSONObject().apply {
+        put("packageName", packageName)
+        put("canonicalId", canonicalId)
+        put("displayName", displayName)
+        put("revision", revision)
+        put("deleted", deleted)
+    }
+
+    private inline fun <T> JSONArray.mapRows(revision: Long, parse: (JSONObject) -> T): List<T> =
+        List(length()) { index ->
+            val row = getJSONObject(index)
+            check(row.getLong("revision") in 1L..revision) { "服务端返回的记录版本异常" }
+            parse(row)
         }
 
-        // All static/cached URLs failed (e.g. USB unplugged while streaming over Wi-Fi).
-        // Auto-discover the PC VRTime server over home Wi-Fi / Hotspot LAN via UDP :8788!
-        val discovered = LanDiscovery.discoverServerUrl()
-        if (!discovered.isNullOrBlank() && discovered !in candidates) {
-            onLanServerDiscovered?.invoke(discovered)
-            return block(discovered)
+    private fun JSONObject.toSession() = PlaySession(
+        sessionId = getString("sessionId"),
+        deviceId = getString("deviceId"),
+        deviceName = optString("deviceName", getString("deviceId")),
+        platform = DevicePlatform.fromApi(getString("platform")),
+        packageName = getString("packageName"),
+        appName = optString("appName", getString("packageName")),
+        category = AppCategory.fromApi(getString("category")),
+        startTimeMs = getLong("startTimeMs"),
+        endTimeMs = getLong("endTimeMs"),
+        durationMs = getLong("durationMs"),
+        localDate = getString("localDate"),
+        streamingClient = optString("streamingClient", ""),
+        synced = true,
+        revision = getLong("revision"),
+        deleted = getBoolean("deleted")
+    )
+
+    private fun JSONObject.toBaseline(): LegacyBaseline {
+        val source = LegacySource.fromApi(getString("source"))
+        val duration = getLong("durationMs")
+        val cumulative = optLong("cumulativeMs", 0L)
+        // The server hides fully covered Steam snapshots from older clients. Keep the
+        // original total for a future recalculation if an overlapping session is corrected.
+        val covered = source == LegacySource.STEAM_IMPORT && duration == 0L && cumulative > 0L
+        return LegacyBaseline(
+            baselineId = getString("baselineId"),
+            platform = DevicePlatform.fromApi(getString("platform")),
+            packageName = getString("packageName"),
+            appName = optString("appName", getString("packageName")),
+            category = AppCategory.fromApi(getString("category")),
+            durationMs = duration,
+            source = source,
+            note = optString("note", ""),
+            updatedAtMs = getLong("updatedAtMs"),
+            synced = true,
+            cumulativeMs = cumulative,
+            coveredFromMs = optLong("coveredFromMs", 0L),
+            coveredUntilMs = optLong("coveredUntilMs", 0L),
+            revision = getLong("revision"),
+            deleted = getBoolean("deleted") && !covered
+        )
+    }
+
+    private fun JSONObject.toAlias(): GameAlias {
+        val pkg = getString("packageName").trim().lowercase()
+        val canonicalId = optString("canonicalId", "").trim()
+        val displayName = optString("displayName", "").trim()
+        val deleted = getBoolean("deleted")
+        check(pkg.isNotBlank() && (deleted || (canonicalId.isNotBlank() && displayName.isNotBlank()))) {
+            "服务端游戏别名不完整"
         }
-        throw lastNetworkError ?: IOException("无法连接到 VRTime 同步服务，请确认电脑端服务已启动并在同一 Wi-Fi 下")
+        return GameAlias(pkg, canonicalId, displayName, revision = getLong("revision"), deleted = deleted)
+    }
+
+    private suspend fun <T> request(block: suspend () -> T): Result<T> = withContext(Dispatchers.IO) {
+        try {
+            Result.success(block())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
 
     private fun cleanBaseUrl(raw: String): String {
         val base = raw.trim().trimEnd('/')
-        require(base.startsWith("http://") || base.startsWith("https://")) { "云端同步服务配置异常" }
+        val url = URL(base)
+        require(url.host.isNotBlank() && url.userInfo == null && url.query == null && url.ref == null) {
+            "云端同步服务地址无效"
+        }
+        require(url.protocol == "https" || (BuildConfig.DEBUG && url.protocol == "http")) {
+            "同步服务必须使用 HTTPS"
+        }
         return base
     }
 
@@ -320,32 +358,32 @@ class CloudSyncClient {
         isLegacy = obj.optBoolean("isLegacy", false)
     )
 
-    private fun requestJson(url: String, method: String, token: String, body: String?): JSONObject {
-        val isLocal = url.contains("://127.0.0.1") || url.contains("://10.0.2.2") || url.contains("://192.168.")
+    private suspend fun requestJson(url: String, method: String, token: String, body: String?): JSONObject {
+        currentCoroutineContext().ensureActive()
+        val bytes = body?.toByteArray(Charsets.UTF_8)
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = method
-            connectTimeout = if (isLocal) 2_500 else 8_000
+            instanceFollowRedirects = false
+            useCaches = false
+            connectTimeout = 8_000
             readTimeout = 15_000
             setRequestProperty("Accept", "application/json")
             if (token.isNotBlank()) {
                 setRequestProperty("Authorization", "Bearer $token")
             }
-            if (body != null) {
+            if (bytes != null) {
                 doOutput = true
+                setFixedLengthStreamingMode(bytes.size)
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
             }
         }
         try {
-            if (body != null) {
-                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
-            }
+            if (bytes != null) conn.outputStream.use { it.write(bytes) }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.let {
-                BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() }
-            }.orEmpty()
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
 
-            if (code == 401) {
+            if (code == 401 && token.isNotBlank()) {
                 throw IllegalStateException("登录凭证已失效，请重新绑定账号")
             }
             if (code !in 200..299) {

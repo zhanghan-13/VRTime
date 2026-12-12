@@ -51,7 +51,9 @@ enum class AppSortMode(val label: String) {
 data class GameAlias(
     val packageName: String,
     val canonicalId: String,
-    val displayName: String
+    val displayName: String,
+    val revision: Long = 0,
+    val deleted: Boolean = false
 )
 
 data class AccountProfile(
@@ -75,7 +77,9 @@ data class PlaySession(
     val durationMs: Long,
     val localDate: String, // YYYY-MM-DD
     val streamingClient: String = "",
-    val synced: Boolean = false
+    val synced: Boolean = false,
+    val revision: Long = 0,
+    val deleted: Boolean = false
 )
 
 data class LegacyBaseline(
@@ -88,7 +92,12 @@ data class LegacyBaseline(
     val source: LegacySource = LegacySource.MANUAL,
     val note: String = "",
     val updatedAtMs: Long = System.currentTimeMillis(),
-    val synced: Boolean = false
+    val synced: Boolean = false,
+    val revision: Long = 0,
+    val deleted: Boolean = false,
+    val cumulativeMs: Long = 0,
+    val coveredFromMs: Long = 0,
+    val coveredUntilMs: Long = 0
 )
 
 data class HeatmapDay(
@@ -152,7 +161,6 @@ data class OverviewSummary(
 
 data class SyncConfig(
     val serverUrl: String = "http://10.0.2.2:8787",
-    val discoveredLanUrl: String = "",
     val syncToken: String = "",
     val accountUserId: String = "",
     val accountUsername: String = "",
@@ -161,7 +169,9 @@ data class SyncConfig(
     val deviceName: String = "我的 VR 头显",
     val platform: DevicePlatform = DevicePlatform.QUEST,
     val lastSyncAtMs: Long = 0L,
-    val lastPullCursorMs: Long = 0L,
+    val lastPullRevision: Long = 0L,
+    val collectFromMs: Long = 0L,
+    val profileId: String = "guest",
     val customStreamingPackages: Set<String> = emptySet(),
     val customGameAliases: Map<String, GameAlias> = emptyMap()
 ) {
@@ -175,5 +185,7 @@ data class SyncResult(
     val pushedBaselines: Int,
     val pulledBaselines: Int,
     val serverTimeMs: Long,
-    val latencyMs: Long
+    val latencyMs: Long,
+    val revision: Long,
+    val conflicts: Int = 0
 )

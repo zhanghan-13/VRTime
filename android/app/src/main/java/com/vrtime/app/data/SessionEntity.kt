@@ -1,5 +1,6 @@
 package com.vrtime.app.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -28,7 +29,9 @@ data class SessionEntity(
     val durationMs: Long,
     val localDate: String,
     val streamingClient: String,
-    val synced: Boolean
+    val synced: Boolean,
+    @ColumnInfo(defaultValue = "0") val revision: Long = 0,
+    @ColumnInfo(defaultValue = "0") val deleted: Boolean = false
 )
 
 fun SessionEntity.toDomain(): PlaySession = PlaySession(
@@ -44,7 +47,9 @@ fun SessionEntity.toDomain(): PlaySession = PlaySession(
     durationMs = durationMs,
     localDate = localDate,
     streamingClient = streamingClient,
-    synced = synced
+    synced = synced,
+    revision = revision,
+    deleted = deleted
 )
 
 fun PlaySession.toEntity(syncedOverride: Boolean = synced): SessionEntity = SessionEntity(
@@ -60,5 +65,7 @@ fun PlaySession.toEntity(syncedOverride: Boolean = synced): SessionEntity = Sess
     durationMs = durationMs,
     localDate = localDate,
     streamingClient = streamingClient,
-    synced = syncedOverride
+    synced = syncedOverride,
+    revision = revision,
+    deleted = deleted
 )

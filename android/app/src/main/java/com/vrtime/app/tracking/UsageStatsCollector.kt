@@ -15,12 +15,6 @@ import com.vrtime.app.model.SyncConfig
 import java.time.Instant
 import java.time.ZoneId
 
-data class HistoricalScanResult(
-    val recentSessions: List<PlaySession>,
-    val dailyFallbackSessions: List<PlaySession>,
-    val legacyBaselines: List<LegacyBaseline>
-)
-
 class UsageStatsCollector(private val context: Context) {
 
     fun hasUsageStatsPermission(): Boolean {
@@ -83,11 +77,22 @@ class UsageStatsCollector(private val context: Context) {
         if (!hasUsageStatsPermission()) return emptyList()
         val usageStatsManager = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
             ?: return emptyList()
+        return usageStatsManager.readRecent(
+            config, lookbackDays, ZoneId.systemDefault(), System.currentTimeMillis(), buildNameResolver()
+        ).orEmpty()
+    }
 
-        val endTime = System.currentTimeMillis()
-        val beginTime = endTime - lookbackDays * 24L * 60L * 60L * 1000L
+    private fun UsageStatsManager.readRecent(
+        config: SyncConfig,
+        lookbackDays: Int,
+        zoneId: ZoneId,
+        endTime: Long,
+        resolver: (String) -> String
+    ): List<PlaySession>? {
+        val beginTime = maxOf(config.collectFromMs, endTime - lookbackDays * 24L * 3_600_000L)
+        if (beginTime >= endTime) return emptyList()
 
-        val usageEvents = usageStatsManager.queryEvents(beginTime, endTime) ?: return emptyList()
+        val usageEvents = queryEvents(beginTime, endTime) ?: return null
         val rawEvents = mutableListOf<RawUsageEvent>()
         val event = UsageEvents.Event()
 
@@ -115,8 +120,9 @@ class UsageStatsCollector(private val context: Context) {
             deviceId = config.deviceId,
             deviceName = config.deviceName,
             platform = config.platform,
-            appNameResolver = buildNameResolver(),
+            appNameResolver = resolver,
             customStreamingPackages = config.customStreamingPackages,
+            zoneId = zoneId,
             closeActiveAtMs = endTime
         )
     }
@@ -130,28 +136,28 @@ class UsageStatsCollector(private val context: Context) {
     fun scanHeadsetHistory(
         config: SyncConfig,
         existingDeviceSessions: List<PlaySession>,
-        zoneId: ZoneId = ZoneId.systemDefault()
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        existingDeviceBaselines: List<LegacyBaseline> = emptyList()
     ): HistoricalScanResult {
-        if (!hasUsageStatsPermission()) {
-            return HistoricalScanResult(emptyList(), emptyList(), emptyList())
-        }
+        if (!hasUsageStatsPermission()) return HistoricalScanResult()
         val usageStatsManager = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
-            ?: return HistoricalScanResult(emptyList(), emptyList(), emptyList())
+            ?: return HistoricalScanResult()
 
         val resolver = buildNameResolver()
         val now = System.currentTimeMillis()
-        val recentSessions = collectRecentSessions(config, lookbackDays = 10)
-        val combinedKnown = (existingDeviceSessions + recentSessions).distinctBy { it.sessionId }
+        if (config.collectFromMs >= now) return HistoricalScanResult()
+        val recentSessions = usageStatsManager.readRecent(config, 10, zoneId, now, resolver)
+            ?: return HistoricalScanResult()
 
         // 1. INTERVAL_DAILY fallback sweep (up to 100 days)
-        val dailyBegin = now - 100L * 24L * 3_600_000L
+        val dailyBegin = maxOf(config.collectFromMs, now - 100L * 24L * 3_600_000L)
         val dailyStats = usageStatsManager
             .queryUsageStats(UsageStatsManager.INTERVAL_DAILY, dailyBegin, now)
-            .orEmpty()
+            ?: return HistoricalScanResult()
         val rawDailyBuckets = dailyStats.mapNotNull { stat ->
             val fg = stat.totalTimeInForeground
             val ts = if (stat.lastTimeUsed > 0L) stat.lastTimeUsed else stat.firstTimeStamp
-            if (fg <= 0L || ts <= 0L) return@mapNotNull null
+            if (fg <= 0L || ts <= 0L || stat.firstTimeStamp < config.collectFromMs) return@mapNotNull null
             val dateStr = Instant.ofEpochMilli(stat.firstTimeStamp.coerceAtLeast(ts - fg))
                 .atZone(zoneId)
                 .toLocalDate()
@@ -164,52 +170,35 @@ class UsageStatsCollector(private val context: Context) {
                 totalForegroundMs = fg
             )
         }
-        val dailyFallbacks = SessionAggregator.buildDailyFallbackSessions(
-            dailyBuckets = rawDailyBuckets,
-            existingDeviceSessions = combinedKnown,
-            deviceId = config.deviceId,
-            deviceName = config.deviceName,
-            platform = config.platform,
-            appNameResolver = resolver,
-            customStreamingPackages = config.customStreamingPackages
-        )
-
-        // 2. INTERVAL_MONTHLY (1y) + INTERVAL_YEARLY (2y) aggregate sweep -> LegacyBaselines
-        // Extend endTime slightly into the future so headsets with past clock skew still return yearly buckets.
+        // Android can expand a query to whole buckets. Keep the actual boundaries, and never
+        // use a bucket crossing the account handover, even if the query started after it.
         val futureEnd = now + 365L * 24L * 3_600_000L
-        val monthlyTotals = usageStatsManager
-            .queryUsageStats(UsageStatsManager.INTERVAL_MONTHLY, now - 365L * 24L * 3_600_000L, futureEnd)
-            .orEmpty()
-            .groupBy { it.packageName.orEmpty() }
-            .mapValues { (_, list) -> list.sumOf { it.totalTimeInForeground } }
-
-        val yearlyTotals = usageStatsManager
-            .queryUsageStats(UsageStatsManager.INTERVAL_YEARLY, now - 730L * 24L * 3_600_000L, futureEnd)
-            .orEmpty()
-            .groupBy { it.packageName.orEmpty() }
-            .mapValues { (_, list) -> list.sumOf { it.totalTimeInForeground } }
-
-        val allPkgs = (monthlyTotals.keys + yearlyTotals.keys).filter { it.isNotBlank() }
-        val aggregateTotals = allPkgs.map { pkg ->
-            val best = maxOf(monthlyTotals[pkg] ?: 0L, yearlyTotals[pkg] ?: 0L)
-            RawAggregateTotal(packageName = pkg, totalForegroundMs = best)
+        fun readBuckets(interval: Int, days: Int): List<RawAggregateTotal>? {
+            val start = maxOf(config.collectFromMs, now - days * 24L * 3_600_000L)
+            val stats = usageStatsManager.queryUsageStats(interval, start, futureEnd) ?: return null
+            return stats.mapNotNull { stat ->
+                val pkg = stat.packageName.orEmpty()
+                val from = stat.firstTimeStamp
+                val until = minOf(stat.lastTimeStamp, now)
+                if (pkg.isBlank() || from < config.collectFromMs || until <= from || stat.totalTimeInForeground <= 0L) {
+                    return@mapNotNull null
+                }
+                RawAggregateTotal(pkg, stat.totalTimeInForeground, from, until)
+            }
         }
+        val monthly = readBuckets(UsageStatsManager.INTERVAL_MONTHLY, 365) ?: return HistoricalScanResult()
+        val yearly = readBuckets(UsageStatsManager.INTERVAL_YEARLY, 730) ?: return HistoricalScanResult()
+        val totals = SessionAggregator.selectAggregateTotals(monthly, yearly)
 
-        val allAfterDaily = (combinedKnown + dailyFallbacks).distinctBy { it.sessionId }
-        val baselines = SessionAggregator.buildLegacyBaselinesFromAggregates(
-            aggregateTotals = aggregateTotals,
-            allKnownDeviceSessions = allAfterDaily,
-            deviceId = config.deviceId,
-            platform = config.platform,
-            appNameResolver = resolver,
-            customStreamingPackages = config.customStreamingPackages,
-            nowMs = now
-        )
-
-        return HistoricalScanResult(
+        return SessionAggregator.reconcileHeadsetHistory(
+            config = config,
+            existingDeviceSessions = existingDeviceSessions,
+            existingDeviceBaselines = existingDeviceBaselines,
             recentSessions = recentSessions,
-            dailyFallbackSessions = dailyFallbacks,
-            legacyBaselines = baselines
+            dailyBuckets = rawDailyBuckets,
+            aggregateTotals = totals,
+            appNameResolver = resolver,
+            nowMs = now
         )
     }
 }
