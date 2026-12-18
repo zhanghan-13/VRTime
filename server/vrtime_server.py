@@ -2609,6 +2609,7 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
                 data, content_type, filename = self.server.store.export_sessions(fmt, user_id=uid)
                 self.send_response(HTTPStatus.OK)
                 self._send_cors_headers()
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
                 self.send_header("Content-Length", str(len(data)))
@@ -2685,6 +2686,9 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
 
         # Public Auth endpoints (direct account register / login)
         if path in {"/api/v1/auth/register", "/api/v1/auth/login"}:
+            if path == "/api/v1/auth/register" and os.environ.get("VRTIME_ALLOW_REGISTRATION", "1") != "1":
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "该服务器已关闭注册，请使用已有账号登录"})
+                return
             try:
                 body = self._read_json_body()
                 if path == "/api/v1/auth/register":
@@ -2821,9 +2825,10 @@ def main() -> None:
     watcher = PCVRAutoWatcher(store=store, interval_sec=watch_interval, enabled=auto_watch)
     watcher.start()
 
-    discovery_port = int(os.environ.get("VRTIME_DISCOVERY_PORT", str(DEFAULT_DISCOVERY_PORT)))
-    lan_discovery = LanDiscoveryResponder(http_port=port, discovery_port=discovery_port)
-    lan_ok = lan_discovery.start()
+    lan_discovery = None
+    if os.environ.get("VRTIME_ENABLE_DISCOVERY", "1") == "1":
+        discovery_port = int(os.environ.get("VRTIME_DISCOVERY_PORT", str(DEFAULT_DISCOVERY_PORT)))
+        lan_discovery = LanDiscoveryResponder(http_port=port, discovery_port=discovery_port)
 
     httpd = VRTimeHTTPServer(
         (host, port),
@@ -2833,8 +2838,8 @@ def main() -> None:
         pcvr_watcher=watcher,
     )
     print(f"[VRTime] Server v{APP_VERSION} listening on http://{host}:{port}")
-    if lan_ok:
-        print(f"[VRTime] LAN Wi-Fi auto-discovery active on UDP :{discovery_port}")
+    if lan_discovery and lan_discovery.start():
+        print(f"[VRTime] LAN Wi-Fi auto-discovery active on UDP :{lan_discovery.discovery_port}")
     if auto_watch and store.resolve_auto_pcvr_user():
         print(f"[VRTime] SteamVR auto-sync watcher active (every {watch_interval}s)")
     if enable_emu:
@@ -2846,7 +2851,8 @@ def main() -> None:
         print("\n[VRTime] Shutting down cleanly...")
     finally:
         watcher.stop()
-        lan_discovery.stop()
+        if lan_discovery:
+            lan_discovery.stop()
         httpd.server_close()
 
 

@@ -85,31 +85,56 @@ python -B tools/verify_share.py
 
 ## 部署到远程主机
 
+### 迁移已有账号和记录
+
+先让每台设备在原服务器完成同步，停止写入并保留原库。用 Python 3.9 以上和 SQLite 3.27 以上执行以下命令。输出文件必须尚不存在。
+
+```powershell
+python -B tools/prepare_cloud_db.py server/data/vrtime.db server/data/vrtime-cloud.db
+```
+
+副本保留账号、密码哈希、设备、游玩明细、历史存量、别名和同步版本。旧版本地空间继续独立保存。登录令牌、配对码、访客链接和本机 SteamVR 绑定均不迁移。原库的授权状态不变。切换后要重新登录，想分享时再生成新链接。
+
+副本含私人数据，只通过加密通道单独传输到目标主机的私有目录，核对两端的 SHA-256。首次安装时把副本作为新服务器的 `vrtime.db`。不要覆盖已有库，后续升级只更新程序。切换后先核对记录，再恢复采集，避免两边同时写入。
+
 ### systemd
 
-先把 `server/` 放在 `/opt/vrtime/server/`，再安装并启动[服务模板](../server/deploy/vrtime.service)。
+准备 Python 3.9 或更高版本。将 `server/` 下的 `vrtime_server.py`、`share_qr.py`、`qr_encoder.py`、`web/` 和 `deploy/` 放到 `/opt/vrtime/server/`。代码由 root 管理，不要附带 `data/` 或本机 `.env`。首次部署先创建服务用户和数据目录。
 
 ```bash
-sudo mkdir -p /opt/vrtime/data
-sudo cp /opt/vrtime/server/deploy/vrtime.service /etc/systemd/system/vrtime.service
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin vrtime
+sudo install -d -m 0700 -o vrtime -g vrtime /opt/vrtime/data
+# 仅首次迁入旧库时执行，目标必须为空
+sudo test ! -e /opt/vrtime/data/vrtime.db && sudo install -m 0600 -o vrtime -g vrtime vrtime-cloud.db /opt/vrtime/data/vrtime.db
+```
+
+在 `/etc/vrtime.env` 写入 `VRTIME_PUBLIC_URL=https://vr.example.com`，换成实际域名。该文件也能覆盖[服务模板](../server/deploy/vrtime.service)中的其他环境变量。限制为仅 root 可读写。
+
+```bash
+sudo install -m 0644 /opt/vrtime/server/deploy/vrtime.service /etc/systemd/system/vrtime.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now vrtime
+curl -fsS http://127.0.0.1:8787/api/v1/health
 ```
 
 ### Docker Compose
 
-在仓库根目录执行以下命令。已有 `.env` 时保留原配置，跳过复制步骤。
+与 systemd 二选一。在仓库根目录执行以下命令。已有 `.env` 时保留原配置，跳过复制步骤。迁移时在首次启动前将副本放到专用的 `server/data/vrtime.db`，不要把备份目录挂进容器。
 
 ```bash
 cd server
 cp .env.example .env
-# 按需修改 .env 中的时区和旧版账号设置
+# 在 .env 中填写 VRTIME_PUBLIC_URL，按需修改时区
 docker compose up -d --build
 ```
 
 ### 账号和网络设置
 
-两个部署模板都设置了 `VRTIME_AUTO_PCVR_WATCH=0`。个人数据请使用个人账号登录。默认不允许匿名读取旧账号数据，只有仍需访问旧版默认账号时，才为 `VRTIME_SYNC_TOKEN` 单独设置随机密钥。升级时请清除旧模板中的占位密钥。使用 [Nginx 模板](../server/deploy/nginx-vrtime.conf) 时补齐域名和 HTTPS 证书配置，限制后端 8787 端口仅供反向代理访问。
+两个部署模板都只在主机回环地址发布 8787，关闭新账号注册、UDP 发现、模拟器桥接和本机 SteamVR 采集。个人账号无需配置 `VRTIME_SYNC_TOKEN`。全新空库可在接入公网前临时设 `VRTIME_ALLOW_REGISTRATION=1`，通过 SSH 端口转发在本机看板注册，随后改回 `0` 并重启服务或重新创建容器。直接运行 Python 脚本仍默认允许注册和局域网发现。
+
+将 [Nginx 模板](../server/deploy/nginx-vrtime.conf) 中所有 `vr.example.com` 替换成自己的域名，作为独立站点在 `http` 中加载。首次申请证书时先启用 80 端口段，确保域名解析到本机，ACME 验证目录为 `/var/www/letsencrypt`。取得证书后再启用完整配置，并配置续期后重载。每次重载前先运行 `nginx -t`。保留原有站点，只为此服务开放 80 和 443。
+
+在外网访问 `https://你的域名/api/v1/health`，应返回 `status=ok` 和 `syncVersion=2`。未登录的 `/api/v1/sync/pull` 应返回 401，注册关闭时 `POST /api/v1/auth/register` 应返回 403。用原账号检查电脑看板和 `/mobile/`，确认设备与历史，再切换头显。
 
 ### 编译 Release 版
 

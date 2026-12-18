@@ -1,5 +1,7 @@
 package com.vrtime.app.model
 
+import com.vrtime.app.BuildConfig
+
 enum class DevicePlatform(val apiValue: String, val displayName: String) {
     QUEST("quest", "Meta Quest"),
     PICO("pico", "PICO"),
@@ -160,7 +162,7 @@ data class OverviewSummary(
 )
 
 data class SyncConfig(
-    val serverUrl: String = "http://10.0.2.2:8787",
+    val serverUrl: String = BuildConfig.CLOUD_API_BASE_URL,
     val syncToken: String = "",
     val accountUserId: String = "",
     val accountUsername: String = "",

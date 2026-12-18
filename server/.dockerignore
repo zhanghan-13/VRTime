@@ -1,0 +1,8 @@
+# Keep local records, backups and environment files out of the build context.
+*
+!Dockerfile
+!vrtime_server.py
+!share_qr.py
+!qr_encoder.py
+!web/
+!web/**

@@ -18,7 +18,7 @@ struct Index {
   private saving: boolean = false;
 
   aboutToAppear(): void {
-    this.input = this.server;
+    this.input = this.server || 'https://vrtime.bugdesigner.cn';
     this.editing = !this.valid(this.server);
   }
 

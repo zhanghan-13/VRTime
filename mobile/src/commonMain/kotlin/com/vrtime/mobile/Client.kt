@@ -3,6 +3,8 @@ package com.vrtime.mobile
 import androidx.compose.ui.graphics.ImageBitmap
 import kotlinx.serialization.json.*
 
+internal const val DEFAULT_ORIGIN = "https://vrtime.bugdesigner.cn"
+
 /** The native layer must refuse redirects and never send a header to a second host. */
 internal interface Device {
     val allowLoopback: Boolean

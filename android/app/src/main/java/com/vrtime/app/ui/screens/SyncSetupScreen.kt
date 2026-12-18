@@ -180,6 +180,12 @@ fun SyncSetupScreen(
                         )
                     }
 
+                    Text(
+                        text = "同步服务器  ${state.config.serverUrl}",
+                        fontSize = 12.sp,
+                        color = VRColors.TextSecondary
+                    )
+
                     if (state.config.isAccountLoggedIn) {
                         // Logged-in account card
                         Box(

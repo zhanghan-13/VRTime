@@ -11,6 +11,18 @@ import com.vrtime.app.model.SyncConfig
 import org.json.JSONArray
 import java.util.UUID
 
+internal enum class ServerChange { UNCHANGED, SIGN_OUT, OFFLINE_ONLY }
+
+// Before 1.4 the discovered LAN address was only a fallback, not proof of
+// the login host. Preserve old account data offline without reusing its token.
+internal fun serverChange(
+    target: String, saved: String?, hasAccount: Boolean, syncedBefore: Boolean
+): ServerChange = when {
+    saved == target -> ServerChange.UNCHANGED
+    saved == null && (hasAccount || syncedBefore) -> ServerChange.OFFLINE_ONLY
+    else -> ServerChange.SIGN_OUT
+}
+
 class SettingsStore(private val context: Context) {
     private val prefs = context.getSharedPreferences("vrtime_settings", Context.MODE_PRIVATE)
     private val server = BuildConfig.CLOUD_API_BASE_URL.trimEnd('/')
@@ -28,37 +40,24 @@ class SettingsStore(private val context: Context) {
 
     private fun accountKey(userId: String) = stableId("$server/$userId")
 
-    // Keep the original Room database with its last known owner. Never silently give an
-    // unowned pre-upgrade cache that has synced before to the next account that signs in.
     private fun initializeProfiles() {
-        if (prefs.getString("server", null) == server) return
-        val firstUpgrade = !prefs.contains("server")
-        val previous = prefs.getString("account_user_id", "").orEmpty()
-        val syncedBefore = prefs.getLong("last_sync_at", 0L) > 0 || prefs.getLong("pull_cursor", 0L) > 0
-        val edit = prefs.edit().putString("server", server)
-        when {
-            firstUpgrade && previous.isNotBlank() -> {
-                val owner = accountKey(previous)
-                edit.putString("profile_$owner", "local").putBoolean("has_owner", true)
-                // An in-place upgrade already knows which device produced the cloud rows.
-                val previousId = prefs.getString("device_id", null)
-                if (syncedBefore && !previousId.isNullOrBlank()) edit.putString("device_$owner", previousId)
-                val previousLan = prefs.getString("discovered_lan_url", null).orEmpty().trimEnd('/')
-                if (previousLan.isNotBlank() && previousLan != server) {
-                    // The previous endpoint cannot be confirmed. Never replay a LAN login at another host.
-                    edit.remove("sync_token").remove("account_user_id").remove("account_username")
-                        .remove("account_display_name")
-                }
-            }
-            firstUpgrade && syncedBefore ->
-                edit.putBoolean("has_owner", true).putBoolean("legacy_offline", true)
-            !firstUpgrade -> {
-                edit.remove("sync_token").remove("account_user_id").remove("account_username")
-                    .remove("account_display_name").putBoolean("has_owner", true)
-                    .remove("legacy_offline")
-            }
+        val change = serverChange(
+            target = server,
+            saved = prefs.getString("server", null),
+            hasAccount = !prefs.getString("account_user_id", null).isNullOrBlank() ||
+                prefs.getString("sync_token", null).orEmpty().startsWith("vrt_"),
+            syncedBefore = prefs.getLong("last_sync_at", 0L) > 0 || prefs.getLong("pull_cursor", 0L) > 0
+        )
+        if (change == ServerChange.UNCHANGED) return
+        val edit = prefs.edit().putString("server", server).remove("discovered_lan_url")
+            .remove("sync_token").remove("account_user_id").remove("account_username")
+            .remove("account_display_name")
+        // Keep existing ownership mappings. An offline-only user who never signed
+        // in can still see their local history and bind it to their first account.
+        if (change == ServerChange.OFFLINE_ONLY) {
+            edit.putBoolean("has_owner", true).putBoolean("legacy_offline", true)
         }
-        edit.remove("discovered_lan_url").apply()
+        edit.apply()
     }
 
     fun load(): SyncConfig = synchronized(lock) {

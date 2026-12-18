@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import tempfile
 import threading
@@ -7,7 +8,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from vrtime_server import (
     DISCOVERY_MAGIC,
@@ -15,7 +16,28 @@ from vrtime_server import (
     PCVRAutoWatcher,
     VRTimeHTTPServer,
     VRTimeStore,
+    main,
 )
+
+
+class ServerOptionsTest(unittest.TestCase):
+    def test_discovery_defaults_on_but_can_be_disabled_on_a_public_server(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = {
+                "VRTIME_DB_PATH": str(Path(tmpdir) / "test.db"),
+                "VRTIME_HOST": "127.0.0.1",
+                "VRTIME_PORT": "0",
+                "VRTIME_AUTO_PCVR_WATCH": "0",
+            }
+            with patch.dict(os.environ, env), patch.object(VRTimeHTTPServer, "serve_forever"), \
+                    patch("vrtime_server.LanDiscoveryResponder") as discovery:
+                os.environ["VRTIME_ENABLE_DISCOVERY"] = "0"
+                main()
+                discovery.assert_not_called()
+                del os.environ["VRTIME_ENABLE_DISCOVERY"]
+                main()
+                discovery.return_value.start.assert_called_once_with()
+                discovery.return_value.stop.assert_called_once_with()
 
 
 class VRTimeServerTest(unittest.TestCase):
@@ -77,6 +99,17 @@ class VRTimeServerTest(unittest.TestCase):
 
         status, _ = self._req("/api/v1/devices", token="wrong-token")
         self.assertEqual(status, 401)
+
+    @patch.dict(os.environ, VRTIME_ALLOW_REGISTRATION="0")
+    def test_private_server_accepts_existing_users_but_disables_registration(self) -> None:
+        owner = self.store.register_user("owner", "password")["user"]
+        status, error = self._req("/api/v1/auth/register", "POST", {"username": "new", "password": "secret"}, None)
+        self.assertEqual(403, status)
+        self.assertIn("关闭注册", error["error"])
+        status, login = self._req("/api/v1/auth/login", "POST", {"account": "owner", "password": "password"}, None)
+        self.assertEqual(200, status)
+        self.assertEqual(owner, login["user"])
+        self.assertEqual(200, self._req("/api/v1/sync/pull", token=login["token"])[0])
 
     def test_unconfigured_legacy_token_does_not_grant_access(self) -> None:
         self.server.sync_token = ""

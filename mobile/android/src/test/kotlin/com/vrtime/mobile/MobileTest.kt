@@ -75,6 +75,23 @@ class MobileTest {
         override fun copyLink(link: String) = error("Not used")
     }
 
+    @Test fun defaultOriginOnlyAppliesToNewLogins() = runBlocking {
+        val d = TestDevice()
+        val custom = Session("https://own.example.com", "existing-token")
+        d.storeSession(custom.encode())
+        val old = Client(d, checkNotNull(Session.restore(d)))
+        d.response = """{"enabled":false}"""
+        old.sharing()
+        assertEquals("https://own.example.com/api/v1/share", d.endpoint)
+        assertEquals(custom.token, d.credential)
+
+        d.response = """{"token":"new-token"}"""
+        val fresh = Client.login(d, DEFAULT_ORIGIN, "owner", "password", false)
+        assertEquals("https://vrtime.bugdesigner.cn/api/v1/auth/login", d.endpoint)
+        assertEquals("", d.credential)
+        assertEquals(Session(DEFAULT_ORIGIN, "new-token"), fresh.session)
+    }
+
     @Test fun publicUrlCannotRedirectLoginOrQrCredentials() = runBlocking {
         val local = "http://127.0.0.1:18965"
         val d = TestDevice()

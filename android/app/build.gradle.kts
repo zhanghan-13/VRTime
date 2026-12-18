@@ -4,11 +4,12 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
-// 打包发布到正式环境时，可在 gradle.properties 或命令行传入 -PvrtimeCloudUrl=https://your-domain.com
+// 本机调试或自建服务可用 -PvrtimeCloudUrl=... 覆盖默认地址。
 val configuredCloudUrl = (project.findProperty("vrtimeCloudUrl") as String?)
     ?.trim()
     ?.trimEnd('/')
     ?.takeIf { it.isNotEmpty() }
+    ?: "https://vrtime.bugdesigner.cn"
 
 val verifyHeadset = providers.gradleProperty("vrtimeVerify").orNull == "true"
 val testSync = providers.gradleProperty("vrtimeSyncTest").orNull == "true"
@@ -25,6 +26,7 @@ android {
         versionCode = 16
         versionName = "1.5.0"
 
+        buildConfigField("String", "CLOUD_API_BASE_URL", "\"$configuredCloudUrl\"")
         buildConfigField(
             "String",
             "GITHUB_REPO_URL",
@@ -43,14 +45,13 @@ android {
     buildTypes {
         debug {
             if (verifyHeadset) applicationIdSuffix = ".verify"
-            if (testSync) applicationIdSuffix = ".synctest"
-            val debugUrl = if (testSync) "http://127.0.0.1:18965" else configuredCloudUrl ?: "http://10.0.2.2:8787"
-            buildConfigField("String", "CLOUD_API_BASE_URL", "\"$debugUrl\"")
+            if (testSync) {
+                applicationIdSuffix = ".synctest"
+                buildConfigField("String", "CLOUD_API_BASE_URL", "\"http://127.0.0.1:18965\"")
+            }
             resValue("string", "app_name", if (verifyHeadset) "VRTime 验证" else "VRTime")
         }
         release {
-            val releaseUrl = configuredCloudUrl ?: "https://api.vrtime.app"
-            buildConfigField("String", "CLOUD_API_BASE_URL", "\"$releaseUrl\"")
             isMinifyEnabled = false
             resValue("string", "app_name", "VRTime")
             proguardFiles(

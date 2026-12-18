@@ -251,7 +251,7 @@ private fun Feedback(state: State) {
 @Composable
 private fun Login(state: State) {
     var register by remember { mutableStateOf(false) }
-    var address by remember { mutableStateOf("") }
+    var address by remember { mutableStateOf(DEFAULT_ORIGIN) }
     var account by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     val ready = !state.working && address.isNotBlank() && account.isNotBlank() && password.isNotEmpty()

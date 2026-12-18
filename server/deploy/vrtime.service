@@ -4,16 +4,28 @@ After=network.target
 
 [Service]
 Type=simple
+User=vrtime
+Group=vrtime
+UMask=0077
 WorkingDirectory=/opt/vrtime/server
 Environment=VRTIME_HOST=127.0.0.1
 Environment=VRTIME_PORT=8787
 Environment=VRTIME_DB_PATH=/opt/vrtime/data/vrtime.db
 Environment=VRTIME_SYNC_TOKEN=
-# Optional visitor-facing origin for profile links and QR codes only.
-# Environment=VRTIME_PUBLIC_URL=https://vr.example.com
 Environment=VRTIME_TZ_OFFSET_MINUTES=480
+Environment=VRTIME_ALLOW_REGISTRATION=0
+Environment=VRTIME_ENABLE_DISCOVERY=0
 Environment=VRTIME_AUTO_PCVR_WATCH=0
-ExecStart=/usr/bin/python3 /opt/vrtime/server/vrtime_server.py
+Environment=VRTIME_ENABLE_EMULATOR=0
+Environment=VRTIME_QUIET_LOGS=1
+# Set VRTIME_PUBLIC_URL and any local overrides here.
+EnvironmentFile=-/etc/vrtime.env
+ExecStart=/usr/bin/python3 -B -u /opt/vrtime/server/vrtime_server.py
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/vrtime/data
 Restart=always
 RestartSec=3
 
