@@ -1,5 +1,9 @@
 // Cache the phone shell only. Profile links, credentials, QR codes and API data stay out of Cache Storage.
-const shell = ['/mobile/', ...['profile.js','profile.css','mobile.js','mobile.css','share.js','icon.svg','manifest.webmanifest'].map(name=>'/assets/'+name)];
+const shell = [
+  '/mobile/', '/favicon.ico', '/apple-touch-icon.png',
+  ...['profile.js','profile.css','mobile.js','mobile.css','share.js','icon.svg',
+      'icon-192.png','icon-512.png','manifest.webmanifest'].map(name=>'/assets/'+name)
+];
 const cacheName = 'vrtime-mobile-v1';
 self.addEventListener('install', event => event.waitUntil(caches.open(cacheName).then(cache=>cache.addAll(shell))));
 self.addEventListener('fetch', event => {

@@ -3,6 +3,7 @@ import http.client
 import io
 import json
 import os
+import struct
 import tempfile
 import threading
 import unittest
@@ -195,6 +196,29 @@ class ProfileTest(unittest.TestCase):
                         "http://vr.example:0", "http://not..a.host", "http://[::1]badhost"]:
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "VRTIME_PUBLIC_URL"):
                 self.start_server(invalid)
+
+    def test_page_icons_and_home_screen_sizes(self):
+        link = "/p/" + self.enable()
+        with patch.object(self.server.emulator, "enabled", True):
+            for path in ["/", "/index.html", "/mobile", "/mobile/", link, "/emulator", "/emulator.html"]:
+                page = self.request(path)
+                self.assertIn(b'rel="icon" href="/favicon.ico"', page, path)
+                self.assertIn(b'rel="icon" href="/assets/icon.svg"', page, path)
+                self.assertIn(b'rel="apple-touch-icon" href="/apple-touch-icon.png"', page, path)
+
+        ico = self.request("/favicon.ico")
+        self.assertEqual("image/x-icon", self.headers["Content-Type"])
+        self.assertEqual((0, 1, 3), struct.unpack_from("<HHH", ico))
+        self.assertEqual([(16, 16), (32, 32), (48, 48)],
+                         [struct.unpack_from("BB", ico, 6 + i * 16) for i in range(3)])
+        manifest = json.loads(self.request("/assets/manifest.webmanifest"))
+        pngs = {i["sizes"]: i["src"] for i in manifest["icons"] if i["type"] == "image/png"}
+        for size in (180, 192, 512):
+            path = "/apple-touch-icon.png" if size == 180 else pngs[f"{size}x{size}"]
+            png = self.request(path)
+            self.assertEqual("image/png", self.headers["Content-Type"])
+            self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertEqual((size, size), struct.unpack_from(">II", png, 16))
 
     def test_public_pages_and_asset_allowlist(self):
         token = self.enable()

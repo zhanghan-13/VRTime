@@ -56,6 +56,8 @@ WEB_ASSETS = {
     "profile.js": "text/javascript", "mobile.js": "text/javascript",
     "share.js": "text/javascript",
     "sw.js": "text/javascript", "icon.svg": "image/svg+xml",
+    "favicon.ico": "image/x-icon", "apple-touch-icon.png": "image/png",
+    "icon-192.png": "image/png", "icon-512.png": "image/png",
     "manifest.webmanifest": "application/manifest+json",
 }
 
@@ -2418,7 +2420,10 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
             return
         raw = path.read_bytes()
         self.send_response(status)
-        self.send_header("Content-Type", WEB_ASSETS.get(name, "text/html") + "; charset=utf-8")
+        content_type = WEB_ASSETS.get(name, "text/html")
+        if not content_type.startswith("image/"):
+            content_type += "; charset=utf-8"
+        self.send_header("Content-Type", content_type)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "no-store" if name == "profile.html" else "no-cache")
@@ -2501,6 +2506,10 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
 
         if path in {"/mobile", "/mobile/"}:
             self._send_web_file("mobile.html")
+            return
+
+        if path in {"/favicon.ico", "/apple-touch-icon.png"}:
+            self._send_web_file(path[1:])
             return
 
         if path.startswith("/assets/") and path[8:] in WEB_ASSETS:
