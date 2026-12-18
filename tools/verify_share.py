@@ -1,4 +1,5 @@
 """Exercise real browser export, independent QR decoding and anonymous navigation with a temporary account."""
+import calendar
 import datetime as dt
 import os
 from pathlib import Path
@@ -26,6 +27,14 @@ def main():
              "platform": "quest", "durationMs": 600000,
              "startTimeMs": int((now - dt.timedelta(days=i)).timestamp() * 1000)}
             for i in [0, 1]
+        ]}, user_id=uid)
+        leap = dt.datetime(2012, 2, 29, 10, tzinfo=now.tzinfo)
+        store.push_sync({"deviceId": "second", "sessions": [
+            {"sessionId": "leap", "appName": "Leap", "packageName": "test.leap", "durationMs": 120000,
+             "platform": "pico", "startTimeMs": int(leap.timestamp() * 1000)}
+        ], "baselines": [
+            {"baselineId": "archive", "appName": "Archive", "packageName": "test.archive", "durationMs": 30000,
+             "platform": "pico"}
         ]}, user_id=uid)
         private = stack.enter_context(VRTimeHTTPServer(("127.0.0.1", 0), store, ""))
         guest = stack.enter_context(VRTimeHTTPServer(("127.0.0.1", 0), store, ""))
@@ -57,11 +66,15 @@ def main():
         owner.fill("#password", "synthetic")
         owner.click("button[type=submit]")
         owner.wait_for_selector(".slot time")
+        assert owner.locator(".cell").count() == 182
+        assert "存量" in owner.locator(".rank-list").inner_text()
         owner.click("#share")
         owner.wait_for_selector(".vs-image img")
         assert not store.get_share(uid)["enabled"]
         owner.fill("[name=nickname]", "旅行者")
         owner.check("[name=times]")
+        assert not owner.is_checked("[name=listed]")
+        owner.check("[name=listed]")
         owner.click(".vs-save")
         with owner.expect_download() as download:
             owner.click(".vs-download")
@@ -76,22 +89,58 @@ def main():
         assert owner.evaluate("window.testCopy") == link
         viewer.goto(link)
         viewer.wait_for_selector(".slot time")
-        assert viewer.locator(".cell").count() == 182
+        assert viewer.locator(".cell").count() == 365 + calendar.isleap(now.year)
+        assert "存量" not in viewer.locator("body").inner_text()
+        assert viewer.locator(".month").all_text_contents().count("1月") == 1
+        assert viewer.locator(".metric strong").nth(1).inner_text() == "3 天"
         assert viewer.locator("h1").inner_text() == "旅行者"
-        assert viewer.locator(".rank-game strong").inner_text() == "<b>Game</b>"
+        assert viewer.locator(".rank-game strong").first.inner_text() == "<b>Game</b>"
         assert viewer.evaluate("localStorage.length") == 0
-        viewer.click('[aria-label="上一个游玩日"]')
+        if now.timetuple().tm_yday > 1:
+            viewer.click('[aria-label="上一个游玩日"]')
+        viewer.select_option('[aria-label="选择年份"]', '2012')
+        viewer.wait_for_selector('[aria-label^="2012-02-29"][aria-pressed=true]')
+        assert viewer.locator(".cell").count() == 366
+        assert viewer.locator(".month").count() == 54
+        assert viewer.locator(".year-count").inner_text() == "活跃 1 天"
+        assert viewer.locator(".metric strong").nth(1).inner_text() == "3 天"
+        assert viewer.url == link
+        viewer.get_by_role("button", name="下一年").click()
+        viewer.get_by_text("这一年没有游玩记录").wait_for()
+        assert not viewer.locator(".slot time").count()
+        viewer.get_by_role("button", name="上一年").click()
         viewer.wait_for_selector(".slot time")
+        viewer.locator(".cell[aria-pressed=true]").press("ArrowUp")
+        viewer.keyboard.press("Enter")
+        viewer.get_by_text("这天没有游玩记录").wait_for()
+        assert viewer.locator(".cell[aria-pressed=true]").get_attribute("aria-label").startswith("2012-02-28")
         viewer.set_viewport_size({"width": 320, "height": 720})
         assert viewer.evaluate("document.documentElement.scrollWidth <= innerWidth")
         viewer.set_viewport_size({"width": 1440, "height": 900})
+        assert viewer.locator(".annual .scroll").evaluate("el => el.scrollWidth <= el.clientWidth")
         assert viewer.evaluate("""() => {
           const [left, right] = [...document.querySelectorAll('.columns > .panel')].map(e => e.getBoundingClientRect());
           return left.top === right.top && left.right < right.left;
         }""")
+        viewer.locator(".ranking-link").click()
+        viewer.get_by_text("旅行者", exact=True).wait_for()
+        viewer.click("#games-tab")
+        viewer.fill("#game-search","leap")
+        viewer.locator(".game-row").click()
+        viewer.locator("#detail").wait_for()
+        assert viewer.locator("#game-title").inner_text() == "Leap"
+        viewer.get_by_text("旅行者",exact=True).wait_for()
+        viewer.click("#back-games")
+        assert viewer.input_value("#game-search") == "leap"
+        viewer.locator("#back").click()
+        viewer.wait_for_selector(".year-count")
+        assert viewer.url == link
+        owner.uncheck("[name=listed]")
         owner.uncheck("[name=times]")
         owner.click(".vs-save")
         owner.wait_for_selector(".vs-save", state="hidden")
+        assert store.leaderboard()["players"] == []
+        assert owner.input_value(".vs-link") == link
         viewer.reload()
         viewer.get_by_text("玩家仅公开了每天的合计时长。").wait_for()
         assert not viewer.locator(".slot time").count()

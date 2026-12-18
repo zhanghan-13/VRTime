@@ -18,6 +18,9 @@ button:active:not(:disabled),.action:active { transform:scale(.97) }
 .bar,.between,.rank-info,.slot { justify-content:space-between }
 .bar { margin-bottom:24px }
 .logo { font:bold 23px/1.2 Arial,sans-serif; letter-spacing:-1px }
+.ranking-link { display:inline-flex; align-items:center; gap:6px; min-height:40px; color:var(--green); text-decoration:none; font-weight:600; font-size:14px }
+.ranking-link::before { content:""; width:16px; height:16px; background:linear-gradient(currentColor,currentColor) left bottom / 4px 60% no-repeat,linear-gradient(currentColor,currentColor) center bottom / 4px 100% no-repeat,linear-gradient(currentColor,currentColor) right bottom / 4px 40% no-repeat }
+.ranking-link:hover { text-decoration:underline; text-underline-offset:4px }
 .muted,.legend,footer { font-size:13px; color:var(--muted) }
 .hero { position:relative; isolation:isolate; overflow:hidden; padding:32px 38px; color:white; background:#102d31; border-radius:24px }
 .hero canvas { position:absolute; right:0; top:0; width:auto; height:100%; z-index:-1; pointer-events:none }
@@ -44,7 +47,7 @@ button:active:not(:disabled),.action:active { transform:scale(.97) }
 .cell { width:var(--step); height:var(--step); min-height:0; padding:2px; border:none; border-radius:6px; background-clip:content-box!important }
 .cell[aria-pressed=true] { outline:2px solid var(--ink); outline-offset:-1px }
 .activity-note { margin:8px 0 18px; font-size:12px }
-.day { padding-top:18px; border-top:1px solid var(--line) }
+.panel > .day { padding-top:18px; border-top:1px solid var(--line) }
 .day .actions { gap:5px }
 .day-head button { width:38px; min-height:38px; padding:0; border-radius:50%; font:23px/1 Arial }
 .day ul { padding:0; list-style:none; margin:0 }
@@ -68,14 +71,57 @@ button:active:not(:disabled),.action:active { transform:scale(.97) }
 .blank h2 { color:var(--ink); margin-bottom:5px }
 .blank button { margin-top:16px }
 footer { text-align:center; padding:0 12px; line-height:1.9 }
+.annual { margin-top:18px }
+.calendar-title,.year-switch { display:flex; align-items:center }
+.calendar-title { gap:16px }
+.year-count { color:var(--green); font-size:14px; font-weight:600 }
+.year-switch { border:1px solid var(--line); border-radius:10px }
+.year-switch button,.year-switch select { background:transparent; color:var(--ink); cursor:pointer; border:0; min-height:36px }
+.year-switch select { padding:0 4px; font:inherit; font-size:14px; font-weight:600; border-radius:6px }
+.year-switch button { width:36px; padding:0; border-radius:9px }
+.year-switch button:disabled { cursor:default; opacity:.28 }
+.year-switch button::after { content:""; width:7px; height:7px; border:solid currentColor; border-width:0 2px 2px 0; transform:rotate(-45deg) }
+.year-switch .year-prev::after { transform:rotate(135deg) }
+.year-switch button:hover:not(:disabled) { background:var(--soft); color:var(--green) }
+.year-status:not(:empty) { margin-top:12px; color:var(--muted) }
+.year-view { position:relative }
+.annual .calendar {
+  width:100%; min-width:calc(30px + var(--weeks) * 13px);
+  grid-template-columns:26px repeat(var(--weeks), minmax(0,1fr));
+  grid-template-rows:22px repeat(7, auto); padding-bottom:3px;
+}
+.annual .cell { width:100%; height:auto; aspect-ratio:1; padding:1.5px; border-radius:5px }
+.annual .cell:disabled { opacity:.35; cursor:default }
+.annual .cell[aria-pressed=true] { outline-offset:-.5px }
+.annual .cell:focus-visible { outline:2px solid var(--green); outline-offset:0 }
+.annual .cell:not(:disabled):hover { outline:1px solid var(--green); outline-offset:-1px }
+.annual .month,.annual .weekday { font-size:12px }
+.annual .month { align-self:start }
+.annual .weekday { justify-content:center }
+.calendar-foot { margin-top:9px; flex-wrap:wrap }
+.calendar-foot .muted { font-size:12px }
+.date-hint { position:absolute; pointer-events:none; z-index:3; white-space:nowrap; padding:6px 10px; border-radius:7px; font-size:12px; line-height:1.4; background:var(--ink); color:white }
+@media(max-width:820px) {
+  .annual .calendar { min-width:calc(30px + var(--weeks) * 24px) }
+  .annual .cell { border-radius:6px; padding:2px }
+  .year-switch button,.year-switch select { min-height:42px }
+  .year-switch button { width:40px }
+}
 @media(pointer:coarse) { .calendar { --step:25px } .day-head button { min-height:43px; width:43px } }
 @media(max-width:850px) {
+  .annual { margin-top:14px }
   .columns { grid-template-columns:minmax(0,1fr); gap:14px; margin:14px 0 }
   .calendar { --step:clamp(22px,3.3vw,27px) }
   .hero { padding:26px }
   .hero canvas { right:-3%; opacity:.77 }
 }
 @media(max-width:620px) {
+  .calendar-title { flex-direction:column; align-items:flex-start; gap:2px }
+  .year-count { font-size:13px }
+  .year-switch select { padding:0 1px }
+  .day-head { gap:6px }
+  .day-head h3 { font-size:14px; overflow-wrap:anywhere }
+  .day .actions { margin-left:auto }
   .shell { padding:max(16px,env(safe-area-inset-top)) max(14px,env(safe-area-inset-right)) max(26px,env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left)) }
   .hero { border-radius:19px; padding:20px }
   .hero canvas { right:0; width:84%; height:auto; opacity:.83 }

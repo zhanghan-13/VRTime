@@ -154,7 +154,7 @@ private fun ShareDialog(config: SyncConfig, onClose: () -> Unit) {
                 fontWeight = FontWeight.SemiBold
             )
             Text(
-                "开启后，任何拿到链接的人都能看到公开昵称、云端累计时长、各平台游戏排行和近 26 周的每日游玩记录。访客页随同步更新。",
+                "开启后，任何拿到链接的人都能看到公开昵称、累计时长和游戏排行。访客页随同步更新，可按年查看每日记录。累计活跃天数涵盖所有年份，海报热力图显示近 26 周。",
                 color = VRColors.TextSecondary, fontSize = 13.sp, lineHeight = 20.sp
             )
             if (saved != null && ShareSettings.localOnly(saved.origin(config.serverUrl))) {
@@ -181,7 +181,7 @@ private fun ShareDialog(config: SyncConfig, onClose: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Checkbox(checked = showTimes, onCheckedChange = null, enabled = !busy)
-                    Text("同时公开每次游玩的起止时刻", fontSize = 13.sp)
+                    Text("同时公开每次游玩的起止时刻和平台", fontSize = 13.sp)
                 }
                 if (!enabled || dirty) {
                     Button(

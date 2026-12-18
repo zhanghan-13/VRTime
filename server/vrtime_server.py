@@ -41,8 +41,10 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 if __package__:
+    from .leaderboard import build_leaderboard
     from .share_qr import normalize_origin, qr_png
 else:
+    from leaderboard import build_leaderboard
     from share_qr import normalize_origin, qr_png
 
 APP_VERSION = "1.5.0"
@@ -51,9 +53,11 @@ DEFAULT_DISCOVERY_PORT = 8788
 BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
 PROFILE_DAYS = 182
+FIRST_PROFILE_YEAR = 1970  # Synced session timestamps are positive Unix milliseconds.
 WEB_ASSETS = {
     "profile.css": "text/css", "mobile.css": "text/css",
     "profile.js": "text/javascript", "mobile.js": "text/javascript",
+    "leaderboard.js": "text/javascript", "leaderboard.css": "text/css",
     "share.js": "text/javascript",
     "sw.js": "text/javascript", "icon.svg": "image/svg+xml",
     "favicon.ico": "image/x-icon", "apple-touch-icon.png": "image/png",
@@ -330,7 +334,8 @@ class VRTimeStore:
                     user_id TEXT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
                     token TEXT UNIQUE NOT NULL,
                     display_name TEXT NOT NULL,
-                    show_times INTEGER NOT NULL DEFAULT 0
+                    show_times INTEGER NOT NULL DEFAULT 0,
+                    listed INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS pairing_codes (
@@ -361,6 +366,10 @@ class VRTimeStore:
                 );
                 """
             )
+
+            # Existing unlisted links stay private to their holders until the owner opts in.
+            if "listed" not in self._table_columns(conn, "profile_shares"):
+                conn.execute("ALTER TABLE profile_shares ADD COLUMN listed INTEGER NOT NULL DEFAULT 0")
 
             # Ensure legacy default user exists for v1.1 DB migration and optional VRTIME_SYNC_TOKEN
             conn.execute(
@@ -739,15 +748,25 @@ class VRTimeStore:
     def get_share(self, user_id: str) -> dict[str, Any]:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT * FROM profile_shares WHERE user_id = ?", (user_id,)).fetchone()
+        return self._share_settings(row)
+
+    @staticmethod
+    def _share_settings(row: sqlite3.Row | None) -> dict[str, Any]:
         if not row:
             return {"enabled": False}
-        return {"enabled": True, "token": row["token"], "displayName": row["display_name"],
-                "showTimes": bool(row["show_times"])}
+        settings = {"enabled": True, "token": row["token"], "displayName": row["display_name"],
+                    "showTimes": bool(row["show_times"])}
+        if row["listed"]:
+            settings["listed"] = True
+        return settings
 
     def set_share(self, user_id: str, settings: dict[str, Any]) -> dict[str, Any]:
         name = settings.get("displayName")
         show_times = settings.get("showTimes", False)
         rotate = settings.get("rotate", False)
+        listed = settings.get("listed")
+        if "listed" in settings and not isinstance(listed, bool):
+            raise ValueError("listed 需为布尔值")
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 32 or not name.strip().isprintable():
             raise ValueError("公开昵称需为 1–32 个可显示字符")
         if not isinstance(show_times, bool) or not isinstance(rotate, bool):
@@ -755,16 +774,26 @@ class VRTimeStore:
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO profile_shares (user_id, token, display_name, show_times)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO profile_shares (user_id, token, display_name, show_times, listed)
+                VALUES (?, ?, ?, ?, COALESCE(?, 0))
                 ON CONFLICT(user_id) DO UPDATE SET
                     token = CASE WHEN ? THEN excluded.token ELSE profile_shares.token END,
+                    listed = COALESCE(?, profile_shares.listed),
                     display_name = excluded.display_name, show_times = excluded.show_times
                 """,
-                (user_id, secrets.token_urlsafe(24), name.strip(), show_times, rotate),
+                (user_id, secrets.token_urlsafe(24), name.strip(), show_times, listed, rotate, listed),
             )
-            token = conn.execute("SELECT token FROM profile_shares WHERE user_id = ?", (user_id,)).fetchone()[0]
-        return {"enabled": True, "token": token, "displayName": name.strip(), "showTimes": show_times}
+            row = conn.execute("SELECT * FROM profile_shares WHERE user_id = ?", (user_id,)).fetchone()
+        return self._share_settings(row)
+
+    def leaderboard(self, game_id: str | None = None) -> dict[str, Any] | None:
+        with self._lock:
+            with self._connect() as conn:
+                participants = [(r["user_id"], r["display_name"]) for r in conn.execute(
+                    "SELECT user_id, display_name FROM profile_shares WHERE listed = 1 AND user_id <> ?",
+                    (LEGACY_USER_ID,),
+                )]
+            return build_leaderboard(self, participants, game_id)
 
     def revoke_share(self, user_id: str) -> None:
         with self._lock, self._connect() as conn:
@@ -777,12 +806,15 @@ class VRTimeStore:
     def has_share(self, token: str) -> bool:
         return self._lookup_share(token) is not None
 
-    def get_public_profile(self, token: str, date: str | None = None) -> dict[str, Any] | None:
+    def get_public_profile(
+        self, token: str, date: str | None = None, year: int | None = None,
+    ) -> dict[str, Any] | None:
         with self._lock:
             row = self._lookup_share(token)
             if not row:
                 return None
-            return self.get_profile(row["user_id"], row["display_name"], bool(row["show_times"]), date)
+            return self.get_profile(row["user_id"], row["display_name"], bool(row["show_times"]), date,
+                                    public=True, year=year)
 
     # ------------------------------------------------------------------
     # Custom Cross-Platform Game Aliases (per user)
@@ -1351,7 +1383,7 @@ class VRTimeStore:
         }
 
     def _build_filter_sql(
-        self, user_id: str, platform: str, category: str
+        self, user_id: str, platform: str, category: str, public_until: str | None = None,
     ) -> tuple[str, list[Any]]:
         clauses = ["user_id = ?", "deleted = 0"]
         params: list[Any] = [user_id]
@@ -1361,6 +1393,11 @@ class VRTimeStore:
         if category and category != "all":
             clauses.append("category = ?")
             params.append(category.lower())
+        if public_until is not None:
+            # Older imports may contain invalid dates. Apply the same bounds when
+            # deciding whether a real PCVR session supersedes headset streaming.
+            clauses.extend(["duration_ms > 0", "local_date BETWEEN ? AND ?", "date(local_date, '+0 days') = local_date"])
+            params.extend([f"{FIRST_PROFILE_YEAR}-01-01", public_until])
         return " AND ".join(clauses), params
 
     def list_baselines(
@@ -1465,17 +1502,11 @@ class VRTimeStore:
         data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
         return data, "application/json; charset=utf-8", f"vrtime-export-{stamp}.json"
 
-    @staticmethod
-    def _user_has_pcvr_sessions(conn: sqlite3.Connection, user_id: str) -> bool:
-        row = conn.execute(
-            """
-            SELECT 1 FROM play_sessions
-            WHERE user_id = ? AND deleted = 0 AND platform = 'pcvr'
-            LIMIT 1
-            """,
-            (user_id,),
-        ).fetchone()
-        return row is not None
+    def _user_has_pcvr_sessions(
+        self, conn: sqlite3.Connection, user_id: str, public_until: str | None = None,
+    ) -> bool:
+        where, params = self._build_filter_sql(user_id, "pcvr", "all", public_until)
+        return conn.execute(f"SELECT 1 FROM play_sessions WHERE {where} LIMIT 1", params).fetchone() is not None
 
     def list_devices(self, user_id: str = LEGACY_USER_ID) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
@@ -1595,25 +1626,19 @@ class VRTimeStore:
         today_override: str | None = None,
         user_id: str = LEGACY_USER_ID,
     ) -> dict[str, Any]:
-        stats = self._overview_stats(platform, category, days, today_override, user_id)
-        stats["topApps"] = self.get_apps(platform=platform, category=category, user_id=user_id)[:8]
+        sessions, baselines, aliases = self._stats_data(user_id, platform, category)
+        stats = self._overview_stats(sessions, baselines, days, today_override)
+        stats["topApps"] = self._rank_apps(sessions, baselines, aliases)[:8]
         stats["devices"] = self.list_devices(user_id=user_id)
         return stats
 
-    def _overview_stats(
-        self, platform: str, category: str, days: int, today_override: str | None, user_id: str,
-    ) -> dict[str, Any]:
-        days = max(7, min(days, 366))
-        today_str = today_override or ms_to_local_date(now_ms(), self.tz_offset_minutes)
-        today_date = dt.date.fromisoformat(today_str)
-        start_date = today_date - dt.timedelta(days=days - 1)
-        start_str = start_date.isoformat()
-        week_start_str = (today_date - dt.timedelta(days=6)).isoformat()
-
-        where_sql, params = self._build_filter_sql(user_id, platform, category)
-
+    def _stats_data(
+        self, user_id: str, platform: str = "all", category: str = "all", public_until: str | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, tuple[str, str]]]:
+        # The heatmap and ranking share one filtered set of sessions and baselines.
+        where_sql, params = self._build_filter_sql(user_id, platform, category, public_until)
         with self._lock, self._connect() as conn:
-            has_pcvr = self._user_has_pcvr_sessions(conn, user_id)
+            custom_aliases = self._get_alias_map(conn, user_id)
             raw_session_rows = conn.execute(
                 f"""
                 SELECT * FROM play_sessions
@@ -1622,15 +1647,47 @@ class VRTimeStore:
                 """,
                 params,
             ).fetchall()
+            if platform == category == "all":
+                has_pcvr = any(r["platform"] == "pcvr" for r in raw_session_rows)
+            else:
+                has_pcvr = self._user_has_pcvr_sessions(conn, user_id, public_until)
             all_baselines = self._stats_baselines(conn, user_id, platform, category, has_pcvr)
 
         all_sessions = self._effective_sessions_for_totals(
             [self._row_to_session(r) for r in raw_session_rows],
             suppress_streaming_transport=has_pcvr,
         )
+        return all_sessions, all_baselines, custom_aliases
+
+    @staticmethod
+    def _streaks(dates: list[str], today: dt.date) -> tuple[int, int]:
+        # Sorted, distinct local dates. A streak through yesterday is still current.
+        previous = running = longest = 0
+        for key in dates:
+            try:
+                ordinal = dt.date.fromisoformat(key).toordinal()
+            except ValueError:
+                continue
+            running = running + 1 if ordinal == previous + 1 else 1
+            longest = max(longest, running)
+            previous = ordinal
+        return (running if today.toordinal() - previous <= 1 else 0), longest
+
+    def _overview_stats(
+        self, all_sessions: list[dict[str, Any]], all_baselines: list[dict[str, Any]],
+        days: int, today_override: str | None, year: int | None = None,
+    ) -> dict[str, Any]:
+        days = max(7, min(days, 366))
+        today_str = today_override or ms_to_local_date(now_ms(), self.tz_offset_minutes)
+        today_date = dt.date.fromisoformat(today_str)
+        start_date = today_date - dt.timedelta(days=days - 1)
+        if year is not None:
+            start_date = dt.date(year, 1, 1)
+            days = (min(today_date, dt.date(year, 12, 31)) - start_date).days + 1
+        start_str = start_date.isoformat()
+        week_start_str = (today_date - dt.timedelta(days=6)).isoformat()
 
         day_map: dict[str, dict[str, Any]] = {}
-        window_ms = 0
         last7_ms = 0
         exact_all_ms = 0
         exact_stream_ms = 0
@@ -1641,7 +1698,7 @@ class VRTimeStore:
             if is_st:
                 exact_stream_ms += dur
             d_str = s["localDate"]
-            if start_str <= d_str <= today_str:
+            if year is not None or start_str <= d_str <= today_str:
                 b = day_map.setdefault(
                     d_str,
                     {"date": d_str, "totalMs": 0, "standaloneMs": 0, "streamingMs": 0, "sessionCount": 0},
@@ -1652,7 +1709,6 @@ class VRTimeStore:
                 else:
                     b["standaloneMs"] += dur
                 b["sessionCount"] += 1
-                window_ms += dur
                 if d_str >= week_start_str:
                     last7_ms += dur
 
@@ -1661,25 +1717,17 @@ class VRTimeStore:
             {"date": today_str, "totalMs": 0, "standaloneMs": 0, "streamingMs": 0, "sessionCount": 0},
         )
 
-        longest_streak = 0
-        running = 0
-        for i in range(days):
-            d = (start_date + dt.timedelta(days=i)).isoformat()
-            if d in day_map and day_map[d]["totalMs"] > 0:
-                running += 1
-                longest_streak = max(longest_streak, running)
-            else:
-                running = 0
-        current_streak = running
-        if current_streak == 0:
-            y_running = 0
-            for i in range(days - 2, -1, -1):
-                d = (start_date + dt.timedelta(days=i)).isoformat()
-                if d in day_map and day_map[d]["totalMs"] > 0:
-                    y_running += 1
-                else:
-                    break
-            current_streak = y_running
+        dates = sorted(day_map)
+        current_streak, longest_streak = self._streaks([d for d in dates if day_map[d]["totalMs"] > 0], today_date)
+        calendar = {}
+        lifetime = {}
+        if year is not None:
+            first_year = min(today_date.year - 1, year, int(dates[0][:4]) if dates else today_date.year)
+            calendar = {"year": year, "years": list(range(today_date.year, first_year - 1, -1))}
+            lifetime = {"lifetimeActiveDays": len(dates), "lifetimeLongestStreak": longest_streak}
+            dates = [d for d in dates if d.startswith(f"{year}-")]
+            _, longest_streak = self._streaks(dates, today_date)
+        window_ms = sum(day_map[d]["totalMs"] for d in dates)
 
         legacy_ms = sum(int(b["durationMs"]) for b in all_baselines)
         legacy_stream_ms = sum(
@@ -1690,10 +1738,12 @@ class VRTimeStore:
         streaming_share = lifetime_stream_ms * 100 // lifetime_ms if lifetime_ms > 0 else 0
 
         return {
+            **calendar,
             "today": today_str,
             "startDate": start_str,
             "days": days,
             "summary": {
+                **lifetime,
                 "todayMs": today_bucket["totalMs"],
                 "todaySessions": today_bucket["sessionCount"],
                 "last7DaysMs": last7_ms,
@@ -1704,11 +1754,11 @@ class VRTimeStore:
                 "streamingMs": lifetime_stream_ms,
                 "standaloneMs": lifetime_ms - lifetime_stream_ms,
                 "streamingSharePct": streaming_share,
-                "activeDays": len(day_map),
+                "activeDays": len(dates),
                 "currentStreak": current_streak,
                 "longestStreak": longest_streak,
             },
-            "heatmap": [day_map[k] for k in sorted(day_map.keys())],
+            "heatmap": [day_map[k] for k in dates],
         }
 
     @staticmethod
@@ -1721,17 +1771,26 @@ class VRTimeStore:
 
     def get_profile(
         self, user_id: str, display_name: str, show_times: bool, date: str | None = None,
+        *, public: bool = False, year: int | None = None,
     ) -> dict[str, Any]:
         # Explicit field lists keep new private metadata out of the public API.
         today = _local_time(now_ms(), self.tz_offset_minutes).date()
+        if public:
+            year = today.year if year is None else year
+            if not FIRST_PROFILE_YEAR <= year <= today.year:
+                raise ValueError(f"请选择 {FIRST_PROFILE_YEAR} 至 {today.year} 年")
+        public_until = today.isoformat() if public else None
         if date is not None:
+            earliest = dt.date(FIRST_PROFILE_YEAR, 1, 1) if public else today - dt.timedelta(days=PROFILE_DAYS - 1)
             try:
                 day = dt.date.fromisoformat(date)
-                if day.isoformat() != date or not 0 <= (today - day).days < PROFILE_DAYS:
+                if day.isoformat() != date or not earliest <= day <= today:
                     raise ValueError
             except ValueError:
+                if public:
+                    raise ValueError(f"请选择 {earliest} 至 {today} 的日期（YYYY-MM-DD）") from None
                 raise ValueError(f"请选择最近 {PROFILE_DAYS} 天内的日期（YYYY-MM-DD）") from None
-            details = self.get_day_sessions(date, user_id=user_id)
+            details = self.get_day_sessions(date, user_id=user_id, public_until=public_until)
             apps = []
             for app in details["apps"]:
                 # Android daily and Windows SRUM hourly buckets lack exact start/end times.
@@ -1744,14 +1803,25 @@ class VRTimeStore:
             return {"date": date, "tzOffsetMinutes": self.tz_offset_minutes, "showTimes": show_times,
                     "totalMs": details["totalMs"], "apps": apps}
 
-        with self._lock:
-            stats = self._overview_stats("all", "all", PROFILE_DAYS, today.isoformat(), user_id)
-            ranking = self.get_apps(user_id=user_id)
-        summary_keys = ("todayMs", "todaySessions", "last7DaysMs", "windowMs", "legacyMs", "legacyCount",
+        sessions, baselines, aliases = self._stats_data(user_id, public_until=public_until)
+        stats = self._overview_stats(sessions, baselines, PROFILE_DAYS, today.isoformat(), year)
+        ranking = self._rank_apps(sessions, baselines, aliases)
+        summary_keys = ("todayMs", "todaySessions", "last7DaysMs", "windowMs",
                         "totalMs", "streamingMs", "standaloneMs", "streamingSharePct", "activeDays",
                         "currentStreak", "longestStreak")
-        app_keys = ("totalMs", "sessionCount", "lastDate", "legacyMs", "picoMs", "questMs", "pcvrMs", "androidMs")
+        app_keys = ("totalMs", "sessionCount", "lastDate", "picoMs", "questMs", "pcvrMs", "androidMs")
+        calendar = {}
+        if public:
+            calendar = {"year": stats["year"], "years": stats["years"]}
+            summary_keys += ("lifetimeActiveDays", "lifetimeLongestStreak")
+            for app in ranking:
+                if not app["sessionCount"]:
+                    app["lastDate"] = ""
+        else:
+            summary_keys += ("legacyMs", "legacyCount")
+            app_keys += ("legacyMs",)
         return {
+            **calendar,
             "displayName": display_name, "showTimes": show_times, "tzOffsetMinutes": self.tz_offset_minutes,
             "today": stats["today"], "startDate": stats["startDate"],
             "summary": {k: stats["summary"][k] for k in summary_keys},
@@ -1765,10 +1835,11 @@ class VRTimeStore:
         platform: str = "all",
         category: str = "all",
         user_id: str = LEGACY_USER_ID,
+        *, public_until: str | None = None,
     ) -> dict[str, Any]:
-        where_sql, params = self._build_filter_sql(user_id, platform, category)
+        where_sql, params = self._build_filter_sql(user_id, platform, category, public_until)
         with self._lock, self._connect() as conn:
-            has_pcvr = self._user_has_pcvr_sessions(conn, user_id)
+            has_pcvr = self._user_has_pcvr_sessions(conn, user_id, public_until)
             custom_aliases = self._get_alias_map(conn, user_id)
             rows = conn.execute(
                 f"""
@@ -1881,26 +1952,13 @@ class VRTimeStore:
         built-in cross-platform catalog, and normalized title matching, and avoids double-counting
         streaming transport sessions already covered by concrete PCVR games.
         """
-        where_sql, params = self._build_filter_sql(user_id, platform, category)
-        with self._lock, self._connect() as conn:
-            has_pcvr = self._user_has_pcvr_sessions(conn, user_id)
-            custom_aliases = self._get_alias_map(conn, user_id)
-            raw_session_rows = conn.execute(
-                f"""
-                SELECT * FROM play_sessions
-                WHERE {where_sql}
-                ORDER BY start_time_ms ASC
-                """,
-                params,
-            ).fetchall()
+        return self._rank_apps(*self._stats_data(user_id, platform, category))
 
-            effective_baselines = self._stats_baselines(conn, user_id, platform, category, has_pcvr)
-
-        effective_sessions = self._effective_sessions_for_totals(
-            [self._row_to_session(r) for r in raw_session_rows],
-            suppress_streaming_transport=has_pcvr,
-        )
-
+    @staticmethod
+    def _rank_apps(
+        effective_sessions: list[dict[str, Any]], effective_baselines: list[dict[str, Any]],
+        custom_aliases: dict[str, tuple[str, str]],
+    ) -> list[dict[str, Any]]:
         # First pass: resolve canonical key per package & index by normalized title for fallback merging
         title_to_cid: dict[str, str] = {}
         merged: dict[str, dict[str, Any]] = {}
@@ -2498,7 +2556,23 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
-        qs = parse_qs(parsed.query)
+        qs = parse_qs(parsed.query, keep_blank_values=path.startswith("/api/v1/public/") or path == "/api/v1/leaderboard")
+
+        if path in {"/leaderboard", "/leaderboard/"}:
+            self._send_web_file("leaderboard.html")
+            return
+
+        if path == "/api/v1/leaderboard":
+            game = qs.get("game")
+            if game and (len(game) != 1 or not re.fullmatch(r"[0-9a-f]{24}", game[0])):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "游戏编号无效"})
+                return
+            result = self.server.store.leaderboard(game[0] if game else None)
+            if result is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "该游戏暂无上榜记录"})
+            else:
+                self._send_json(HTTPStatus.OK, result)
+            return
 
         if path in {"/", "/index.html"}:
             self._send_web_file("index.html")
@@ -2526,9 +2600,18 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
             match = re.fullmatch(r"/api/v1/public/([A-Za-z0-9_-]{32})(/day)?", path)
             data = None
             if match:
-                date = (qs.get("date") or [""])[0] if match[2] else None
                 try:
-                    data = self.server.store.get_public_profile(match[1], date)
+                    year = None
+                    if "year" in qs:
+                        if len(qs["year"]) != 1 or not re.fullmatch(r"[0-9]{4}", qs["year"][0]):
+                            raise ValueError("请提供单个四位年份（YYYY）")
+                        year = int(qs["year"][0])
+                    date = None
+                    if match[2]:
+                        if len(qs.get("date", [])) != 1:
+                            raise ValueError("请提供单个日期（YYYY-MM-DD）")
+                        date = qs["date"][0]
+                    data = self.server.store.get_public_profile(match[1], date, year)
                 except ValueError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return

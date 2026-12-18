@@ -1,0 +1,61 @@
+.shell { max-width:850px }
+.logo,.return { color:inherit; text-decoration:none }
+.return { display:inline-flex; align-items:center; gap:4px; min-height:42px; padding:0; border:0; background:none; font-size:14px; font-weight:600; color:var(--green) }
+svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round }
+h1 { font-size:clamp(24px,4vw,32px); line-height:1.3; letter-spacing:-.025em }
+.intro { color:var(--muted); margin:8px 0 24px; font-size:14px }
+.panel { --inset:24px; --gap:16px; --arrow:20px; padding:0 var(--inset) 8px }
+.toolbar,.switch,#search-box { display:flex; align-items:center }
+.toolbar { justify-content:space-between; gap:12px; min-height:76px; border-bottom:1px solid var(--line) }
+.switch { gap:24px }
+.switch button { border:0; border-radius:0; padding:0; height:76px; color:var(--muted); background:none; font-size:16px; white-space:nowrap }
+.switch [aria-pressed=true] { color:var(--green); box-shadow:inset 0 -3px currentColor }
+#search-box { box-sizing:border-box; width:min(46%,260px); min-height:42px; padding:0 12px; gap:8px; border:1px solid var(--line); border-radius:11px; color:var(--muted) }
+#search-box:focus-within { outline:2px solid var(--green); outline-offset:1px }
+#game-search { min-width:0; flex:1; padding:8px 0; border:0; outline:none; background:none; caret-color:var(--green); color:var(--ink) }
+#game-search::placeholder { color:var(--muted) }
+#detail { padding:8px 0 16px; border-bottom:1px solid var(--line) }
+#game-title { font-size:21px; overflow-wrap:anywhere }
+#game-info { margin-top:4px }
+.labels,.row { display:grid; grid-template-columns:40px minmax(0,1fr) auto; align-items:center; gap:var(--gap) }
+.labels { padding:18px 0 4px }
+.labels span:first-child,.place { text-align:center }
+#ranking { list-style:none; padding:0 }
+#ranking li+li { border-top:1px solid #edf2ef }
+.row { padding:20px 0; width:100%; text-align:left; color:var(--ink); font-weight:600; font-size:16px }
+.place { color:var(--muted); font-size:15px; font-weight:600 }
+.first .place { background:var(--green); color:white; border-radius:10px; line-height:36px }
+.first .name { color:var(--green) }
+.name { overflow-wrap:anywhere }
+.time { color:var(--green); white-space:nowrap; font-size:15px; font-weight:650 }
+.game-row { border:0; border-radius:10px; background:none; padding:16px 0; grid-template-columns:40px minmax(0,1fr) auto var(--arrow) }
+.game-row::after { content:""; width:7px; height:7px; border:solid var(--muted); border-width:2px 2px 0 0; transform:rotate(45deg); justify-self:center }
+.game-row .muted { display:block; font-weight:400; margin-top:3px }
+#results.games .labels { padding-right:calc(var(--arrow) + var(--gap)) }
+.blank { padding:42px 0 }
+#retry { display:flex; margin:-20px auto 24px }
+@media (hover:hover) and (pointer:fine) {
+  .game-row:hover { background:#f3faf6 }
+  .return:hover { text-decoration:underline; text-underline-offset:4px }
+}
+@media (max-width:600px) {
+  .panel { --inset:16px; --gap:9px; --arrow:12px }
+  .intro { margin-bottom:18px }
+  .toolbar { flex-wrap:wrap; gap:0; min-height:0 }
+  .switch { width:100%; gap:0 }
+  .switch button { flex:1; height:56px; font-size:15px }
+  #search-box { width:100%; margin:14px 0 }
+  .labels,.row { grid-template-columns:32px minmax(0,1fr) auto }
+  .row { font-size:15px; padding:16px 0 }
+  .place,.time { font-size:13px }
+  .first .place { line-height:32px }
+  .game-row { grid-template-columns:32px minmax(0,1fr) auto var(--arrow) }
+}
+@media (max-width:380px) {
+  .labels span:last-child { display:none }
+  .time { grid-column:2; white-space:normal; overflow-wrap:anywhere }
+  .row { row-gap:3px }
+  .place,.game-row::after { grid-row:1 / 3 }
+  .game-row::after { grid-column:4 }
+  .game-row .muted { margin:0 }
+}

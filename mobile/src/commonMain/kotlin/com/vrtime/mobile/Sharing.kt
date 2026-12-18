@@ -65,13 +65,13 @@ internal fun SharingPanel(profile: Profile, state: State) {
         }
         Text(if (share == null) "创建公开个人页" else "分享设置", color = Ink,
             fontWeight = FontWeight.Bold, fontSize = 22.sp)
-        Label("任何拿到链接的人都能看到公开昵称、累计时长、游戏排行和近 182 天的每日记录。内容会随云端同步更新。")
+        Label("任何拿到链接的人都能看到公开昵称、累计时长和游戏排行。访客主页随同步更新，可按年查看每日记录。累计活跃天数涵盖所有年份，卡片热力图显示近 26 周。")
         OutlinedTextField(value = nickname, onValueChange = { nickname = it },
             modifier = full, label = { Text("公开昵称（1–32 字）") }, enabled = ready, singleLine = true)
         Row(full, verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f).padding(end = 10.dp)) {
                 Text("公开具体时段", color = Ink, fontWeight = FontWeight.SemiBold)
-                Label(if (times) "访客可见每次起止时间和平台" else "只展示按天汇总的游戏时长")
+                Label(if (times) "访客可见有准确记录的起止时刻和平台" else "只展示按天汇总的游戏时长")
             }
             Switch(checked = times, onCheckedChange = { times = it }, enabled = ready)
         }

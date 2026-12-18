@@ -297,7 +297,7 @@ private fun AppsListPane(
                             )
                             Text(
                                 text = if (app.sessionCount == 0 && app.legacyMs > 0L) {
-                                    "历史存量基线"
+                                    "存量"
                                 } else {
                                     "${app.sessionCount} 次 · ${app.lastDate}"
                                 },

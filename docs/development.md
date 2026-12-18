@@ -99,7 +99,7 @@ python -B tools/prepare_cloud_db.py server/data/vrtime.db server/data/vrtime-clo
 
 ### systemd
 
-准备 Python 3.9 或更高版本。将 `server/` 下的 `vrtime_server.py`、`share_qr.py`、`qr_encoder.py`、`web/` 和 `deploy/` 放到 `/opt/vrtime/server/`。代码由 root 管理，不要附带 `data/` 或本机 `.env`。首次部署先创建服务用户和数据目录。
+准备 Python 3.9 或更高版本。将 `server/` 下的 `vrtime_server.py`、`leaderboard.py`、`share_qr.py`、`qr_encoder.py`、`web/` 和 `deploy/` 放到 `/opt/vrtime/server/`。代码由 root 管理，不要附带 `data/` 或本机 `.env`。首次部署先创建服务用户和数据目录。
 
 ```bash
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin vrtime

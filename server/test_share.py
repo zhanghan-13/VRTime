@@ -131,7 +131,11 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(110_000, data["heatmap"][0]["totalMs"])
         self.assertEqual(["Beat Saber", "未命名应用"], [a["appName"] for a in data["apps"]])
         self.assertEqual(190_000, data["apps"][0]["totalMs"])
-        self.assertEqual(self.store.get_overview(user_id=self.uid)["summary"], data["summary"])
+        private = self.request(PROFILE, token=self.login)
+        self.assertEqual(self.store.get_overview(user_id=self.uid)["summary"], private["summary"])
+        self.assertEqual(100_000, private["summary"]["legacyMs"])
+        self.assertEqual(100_000, private["apps"][0]["legacyMs"])
+        self.assertNotIn("legacy", json.dumps(data))
         suffix = "/day?date=" + self.today
         hidden = self.request(PUBLIC + token + suffix + "&showTimes=true", token=self.login)
         self.assertEqual(110_000, hidden["totalMs"])
@@ -150,14 +154,147 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(hidden, self.request(PUBLIC + token + suffix))
         self.assertEqual(own, self.request(PROFILE + suffix, token=self.login))
 
-    def test_day_window_and_strict_dates(self):
+    def test_private_poster_keeps_182_days_and_public_years_accept_only_valid_dates(self):
         path = PUBLIC + self.enable(showTimes=True)
         start = dt.date.fromisoformat(self.today) - dt.timedelta(days=181)
-        self.assertEqual(str(start), self.request(path)["startDate"])
-        self.assertEqual([], self.request(path + "/day?date=" + str(start))["apps"])
-        for invalid in ("", "2025-02-30", self.today.replace("-", ""), str(start - dt.timedelta(days=1)),
+        private = self.request(PROFILE, token=self.login)
+        self.assertEqual(str(start), private["startDate"])
+        self.assertNotIn("year", private)
+        self.assertNotIn("years", private)
+        self.assertNotIn("lifetimeActiveDays", private["summary"])
+        self.assertEqual(private, self.request(PROFILE + "?year=2024", token=self.login))
+        self.assertEqual([], self.request(PROFILE + "/day?date=" + str(start), token=self.login)["apps"])
+        earlier = str(start - dt.timedelta(days=1))
+        self.request(PROFILE + "/day?date=" + earlier, token=self.login, status=400)
+        self.assertEqual([], self.request(path + "/day?date=" + earlier)["apps"])
+        self.assertEqual([2025, 2024], self.request(path)["years"])
+        self.assertEqual("2024-01-01", self.request(path + "?year=2024")["startDate"])
+        for invalid in ("", "0", "0001", "1969", "2026", "9999", "02024", "2024.0", "+2024", "2024%20",
+                        "2024&year=2024", "2024&year=", "%EF%BC%92%EF%BC%90%EF%BC%92%EF%BC%94"):
+            self.request(path + "?year=" + invalid, status=400)
+        self.request(path + "/day", status=400)
+        for invalid in ("", "2025-02-30", "1969-12-31", self.today.replace("-", ""), self.today + "&date=",
                         str(start + dt.timedelta(days=182))):
             self.request(path + "/day?date=" + invalid, status=400)
+
+    def test_calendar_uses_server_new_year_and_one_account_across_all_years(self):
+        # The server is already in 2026, UTC is still in 2025.
+        midnight = dt.datetime.fromisoformat("2026-01-01T00:10:00+05:30")
+        with patch("vrtime_server.now_ms", return_value=int(midnight.timestamp() * 1000)):
+            dates = ["2022-08-15", "2024-02-28", "2024-02-29", "2024-03-01",
+                     "2025-12-29", "2025-12-30", "2025-12-31", "2026-01-01", "2026-01-01"]
+            sessions = []
+            for i, date in enumerate(dates):
+                start = dt.datetime.fromisoformat(date + "T00:01:00+05:30")
+                sessions.append({"sessionId": str(i), "packageName": "game", "appName": "Game",
+                                 "deviceId": str(i), "startTimeMs": int(start.timestamp() * 1000),
+                                 "durationMs": 1000, "platform": "pcvr" if i == 0 else "quest"})
+            extra = [
+                dict(sessions[1], sessionId="transport", category="streaming", localDate="2025-12-28"),
+                dict(sessions[1], sessionId="deleted", localDate="2025-12-27"),
+                dict(sessions[1], sessionId="future", localDate="2026-01-02"),
+                dict(sessions[1], sessionId="ancient", localDate="0001-01-01"),
+            ]
+            self.store.push_sync({"deviceId": "a", "sessions": sessions + extra, "baselines": [
+                {"baselineId": "old", "packageName": "old-title", "appName": "Old title", "durationMs": 10_000}
+            ]}, user_id=self.uid)
+            self.store.push_sync({"deviceId": "a", "sessions": [{"sessionId": "deleted", "deleted": True}]},
+                                 user_id=self.uid)
+            other = self.store.register_user("other", "password")["user"]["userId"]
+            self.store.push_sync({"deviceId": "b", "sessions": [dict(sessions[1], localDate="2001-01-01")]},
+                                 user_id=other)
+            path = PUBLIC + self.enable()
+            current = self.request(path)
+            self.assertEqual(2026, current["year"])
+            self.assertEqual([2026, 2025, 2024, 2023, 2022], current["years"])
+            self.assertEqual("2026-01-01", current["today"])
+            self.assertEqual([{"date": "2026-01-01", "totalMs": 2000, "sessionCount": 2}], current["heatmap"])
+            self.assertEqual(1, current["summary"]["activeDays"])
+            self.assertEqual(2000, current["summary"]["windowMs"])
+            self.assertEqual(8, current["summary"]["lifetimeActiveDays"])
+            self.assertEqual(4, current["summary"]["lifetimeLongestStreak"])
+            self.assertEqual(5000, current["summary"]["last7DaysMs"])
+            self.assertEqual(19_000, current["summary"]["totalMs"])
+            self.assertEqual([10_000, 9000], [a["totalMs"] for a in current["apps"]])
+            self.assertEqual("", current["apps"][0]["lastDate"])
+            self.assertEqual("2026-01-01", current["apps"][1]["lastDate"])
+            for forbidden in ("legacy", "历史存量"):
+                self.assertNotIn(forbidden, json.dumps(current, ensure_ascii=False))
+            for year in (2022, 2023, 2024, 2025, 2026):
+                data = self.request(path + "?year=" + str(year))
+                self.assertEqual(year, data["year"])
+                self.assertEqual(f"{year}-01-01", data["startDate"])
+                self.assertEqual(current["today"], data["today"])
+                self.assertEqual(current["apps"], data["apps"])
+                expected = [d for d in dates if d.startswith(str(year))]
+                self.assertEqual(sorted(set(expected)), [d["date"] for d in data["heatmap"]])
+                self.assertEqual(len(set(expected)), data["summary"]["activeDays"])
+                self.assertEqual(len(expected) * 1000, data["summary"]["windowMs"])
+                for key in ("lifetimeActiveDays", "lifetimeLongestStreak", "todayMs", "last7DaysMs", "totalMs"):
+                    self.assertEqual(current["summary"][key], data["summary"][key])
+
+            hidden = self.request(path + "/day?date=2024-02-29&showTimes=true")
+            self.assertEqual(1000, hidden["totalMs"])
+            self.assertEqual([], hidden["apps"][0]["sessions"])
+            self.assertEqual(0, self.request(path + "/day?date=2025-12-28")["totalMs"])
+            self.assertEqual(path, PUBLIC + self.enable(showTimes=True))
+            shown = self.request(path + "/day?date=2024-02-29")
+            self.assertEqual(sessions[2]["startTimeMs"], shown["apps"][0]["sessions"][0]["startTimeMs"])
+            self.request(SHARE, "DELETE", token=self.login)
+            self.request(path + "?year=2024", status=404)
+            self.request(path + "/day?date=2024-02-29", status=404)
+
+    def test_baselines_and_invalid_old_imports_do_not_create_active_days(self):
+        path = PUBLIC + self.enable()
+        self.store.push_sync({
+            "deviceId": "old",
+            "sessions": [{"sessionId": sid, "packageName": "invalid", "startTimeMs": NOW - 60_000,
+                          "durationMs": 1000} for sid in ("bad-date", "zero")],
+            "baselines": [{"baselineId": "total", "packageName": "game", "durationMs": 90_000}],
+        }, user_id=self.uid)
+        # Exercise rows from old databases that current sync validation would reject.
+        with self.store._connect() as conn:
+            conn.execute("UPDATE play_sessions SET duration_ms = 0 WHERE session_id = 'zero'")
+            conn.execute("UPDATE play_sessions SET local_date = '2025-02-30' WHERE session_id = 'bad-date'")
+        data = self.request(path)
+        self.assertEqual([], data["heatmap"])
+        self.assertEqual(90_000, data["summary"]["totalMs"])
+        self.assertEqual(0, data["summary"]["lifetimeActiveDays"])
+        self.assertEqual(0, data["summary"]["lifetimeLongestStreak"])
+        self.assertEqual(0, data["summary"]["windowMs"])
+        self.assertEqual([""], [app["lastDate"] for app in data["apps"]])
+        self.assertEqual([], self.request(path + "/day?date=" + self.today)["apps"])
+        private = self.request(PROFILE, token=self.login)
+        self.assertEqual("历史存量", private["apps"][0]["lastDate"])
+        self.assertEqual(90_000, private["apps"][0]["legacyMs"])
+
+    def test_leaderboard_requires_opt_in_and_preserves_the_link(self):
+        route = "/api/v1/leaderboard"
+        self.store.push_sync({"deviceId": "quest", "baselines": [
+            {"baselineId": "one", "packageName": "test.game", "appName": "Example", "durationMs": 60000},
+        ]}, user_id=self.uid)
+        link = self.enable()
+        self.assertEqual([], self.request(route)["players"])
+        self.request(SHARE, "POST", {"displayName": "Player", "listed": "false"}, token=self.login, status=400)
+        self.assertEqual(link, self.enable(listed=True))
+        self.assertTrue(self.request(SHARE, token=self.login)["listed"])
+        self.assertEqual(link, self.enable(displayName="Player", showTimes=True))
+        board = self.request(route)
+        self.assertEqual("no-store", self.headers["Cache-Control"])
+        self.assertEqual([{"displayName": "Player", "totalMs": 60000}], board["players"])
+        detail = route + "?game=" + board["games"][0]["id"]
+        self.assertEqual(board["players"], self.request(detail)["players"])
+        for path in (route+"?game=", detail+"&game=other", route+"?game=../private"):
+            self.request(path, status=400)
+        self.assertEqual(link, self.enable(listed=False))
+        self.assertEqual([], self.request(route)["players"])
+        self.request(detail, status=404)
+        self.assertEqual(60000, self.request(PUBLIC+link)["summary"]["totalMs"])
+        self.enable(listed=True)
+        self.request(SHARE, "DELETE", token=self.login)
+        self.assertEqual([], self.request(route)["players"])
+        self.enable()
+        self.assertEqual([], self.request(route)["players"])
 
     def test_qr_uses_owners_current_link_only(self):
         path = SHARE + "/qr"

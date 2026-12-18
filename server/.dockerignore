@@ -2,6 +2,7 @@
 *
 !Dockerfile
 !vrtime_server.py
+!leaderboard.py
 !share_qr.py
 !qr_encoder.py
 !web/

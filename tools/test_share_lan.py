@@ -45,6 +45,9 @@ class LanSharingTest(unittest.TestCase):
                     request("POST", "/api/v1/share", 404)
                     request("DELETE", "/api/v1/share", 404)
                     request("GET", "/p/" + link, 200)
+                    request("GET", "/leaderboard/", 200)
+                    self.assertEqual([], json.loads(request("GET", "/api/v1/leaderboard", 200))["players"])
+                    request("POST", "/api/v1/leaderboard", 404)
                     for path in ["/assets/profile.js", "/assets/icon.svg", "/favicon.ico", "/apple-touch-icon.png"]:
                         self.assertTrue(request("GET", path, 200))
                     data = json.loads(request("GET", "/api/v1/public/" + link, 200))

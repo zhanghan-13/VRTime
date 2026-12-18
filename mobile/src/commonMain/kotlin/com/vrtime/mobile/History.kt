@@ -185,7 +185,10 @@ internal fun GamesPanel(profile: Profile) {
                     game.platforms.forEach { (source, time) ->
                         Row { Label(source, Modifier.weight(1f)); Label(duration(time)) }
                     }
-                    Label(if (game.lastDate == "历史存量") game.lastDate else "上次游玩  ${game.lastDate}")
+                    Label(when (game.lastDate) {
+                        "", "历史存量", "存量" -> "存量"
+                        else -> "上次游玩  ${game.lastDate}"
+                    })
                 }
             }
         }

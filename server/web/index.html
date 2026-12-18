@@ -277,6 +277,7 @@
         <label class="btn" style="cursor:pointer;">导入 JSON<input id="file-import" type="file" accept=".json,application/json" style="display:none" /></label>
         <button class="btn" id="btn-export-json">导出 JSON</button>
         <button class="btn" id="btn-export-csv">导出 CSV</button>
+        <a href="/leaderboard/" class="btn">排行榜</a>
         <a href="/mobile/" class="btn">手机版</a>
         <a href="https://github.com/zhanghan-13/VRTime" target="_blank" rel="noopener" class="btn">GitHub</a>
         <button class="btn btn-primary" id="btn-refresh">刷新</button>
@@ -987,7 +988,7 @@
                 ${esc(a.appName)}
                 ${a.platformCount > 1 ? `<span class="tag tag-multi">跨 ${a.platformCount} 端</span>` : ""}
                 ${a.category === "streaming" ? `<span class="tag tag-stream">串流</span>` : ""}
-                ${a.legacyMs > 0 ? `<span class="tag" style="background:#1a2232;color:#8e9bb0;">含存量</span>` : ""}
+                ${a.legacyMs > 0 ? `<span class="tag" style="background:#1a2232;color:#8e9bb0;">${a.exactMs > 0 ? "含存量" : "存量"}</span>` : ""}
               </span>
               <span class="num" style="font-weight:600;">${fmtMs(a.totalMs)}</span>
             </div>
@@ -1031,7 +1032,7 @@
       document.getElementById("gm-body").innerHTML = `
         <div class="muted num" style="margin-bottom:10px;">
           跨平台总计 <strong style="color:var(--text);">${fmtMs(a.totalMs)}</strong>
-          （精确记录 ${fmtMs(a.exactMs)} · 历史存量 ${fmtMs(a.legacyMs)}）
+          （精确记录 ${fmtMs(a.exactMs)} · 存量 ${fmtMs(a.legacyMs)}）
         </div>
         <div style="font-size:12px;color:var(--text-2);font-weight:600;margin-top:10px;">各平台游玩时长分布</div>
         ${plats.map(p => {

@@ -18,7 +18,10 @@ sys.path.insert(0, str(ROOT / "server"))
 from vrtime_server import VRTimeHTTPServer, VRTimeRequestHandler, VRTimeStore, parse_tz_offset_minutes
 
 LAN = [ipaddress.ip_network(prefix) for prefix in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
-ASSETS = {"/assets/profile.js", "/assets/profile.css", "/assets/icon.svg", "/favicon.ico", "/apple-touch-icon.png"}
+ASSETS = {
+    "/assets/profile.js", "/assets/profile.css", "/assets/icon.svg", "/favicon.ico", "/apple-touch-icon.png",
+    "/leaderboard/", "/leaderboard", "/assets/leaderboard.js", "/assets/leaderboard.css", "/api/v1/leaderboard",
+}
 STOP = ROOT / "server/data/share-lan.stop"
 
 

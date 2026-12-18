@@ -107,8 +107,9 @@ window.VRShare = (() => {
               <p class="vs-status" role="status"></p>
             </div>
             <label>公开昵称<input type="text" name="nickname" maxlength="32" autocomplete="off" required placeholder="给自己取个名字"></label>
-            <p>扫码或打开链接均可免登录查看昵称、游戏排行、平台时长和近 26 周的每日记录。主页随同步更新。</p>
-            <label class="vs-check"><input type="checkbox" name="times">同时公开每次游玩的起止时刻</label>
+            <p>持有链接的人可查看昵称、游戏时长和历年日历。主页随同步更新，海报保留近 26 周。</p>
+            <label class="vs-check"><input type="checkbox" name="times">同时公开每次游玩的起止时刻和平台</label>
+            <label class="vs-check"><input type="checkbox" name="listed">参加公开排行榜，展示昵称、总时长和各游戏时长</label>
             <p class="vs-warning" hidden></p>
             <div class="vs-pair">
               <button class="vs-save" type="submit">开启并生成海报</button>
@@ -125,7 +126,7 @@ window.VRShare = (() => {
       </div>`;
     const $ = sel => modal.querySelector(sel);
     const form = $('form'), fieldset = $('fieldset'), status = $('.vs-status'), notice = $('.vs-notice');
-    const name = form.elements.nickname, times = form.elements.times, image = $('img');
+    const name = form.elements.nickname, times = form.elements.times, listed = form.elements.listed, image = $('img');
     const input = $('.vs-link'), retry = $('.vs-retry'), download = $('.vs-download');
     const alive = () => dialog === modal && modal.open;
     let profile, settings, url, file;
@@ -206,7 +207,8 @@ window.VRShare = (() => {
       if (alive() && target === url) status.textContent = '访客主页链接已复制';
     }
     function edits() {
-      const dirty = settings.enabled && (settings.displayName !== name.value.trim() || settings.showTimes !== times.checked);
+      const dirty = settings.enabled && (settings.displayName !== name.value.trim() ||
+        settings.showTimes !== times.checked || !!settings.listed !== listed.checked);
       $('.vs-save').hidden = settings.enabled && !dirty;
       $('.vs-actions').hidden = dirty;
       $('.vs-rotate').disabled = $('.vs-send').disabled = $('.vs-copy').disabled = dirty;
@@ -223,6 +225,7 @@ window.VRShare = (() => {
         settings = result;
         name.value = result.displayName || '';
         times.checked = !!result.showTimes;
+        listed.checked = !!result.listed;
         $('.vs-enabled').hidden = $('.vs-manage').hidden = !result.enabled;
         $('.vs-publish-link').hidden = result.enabled;
         $('.vs-save').textContent = result.enabled ? '保存公开设置' : '开启并生成海报';
@@ -246,14 +249,16 @@ window.VRShare = (() => {
     form.onsubmit = e => {
       e.preventDefault();
       if (!name.value.trim()) { notice.textContent = '请填写公开昵称'; name.focus(); return; }
-      if (!$('.vs-save').hidden) refresh('POST',{displayName:name.value.trim(),showTimes:times.checked}, e.submitter?.value==='copy');
+      if (!$('.vs-save').hidden) refresh('POST',{
+        displayName:name.value.trim(), showTimes:times.checked, listed:listed.checked
+      }, e.submitter?.value==='copy');
     };
-    name.oninput = times.onchange = edits;
+    name.oninput = times.onchange = listed.onchange = edits;
     name.onchange = () => { if (!settings.enabled && profile) preview(settings); };
     retry.onclick = () => preview(settings);
     input.onclick = () => input.select();
     $('.vs-stop').onclick = () => {
-      if (confirm('关闭后所有旧二维码和链接都会失效。已保存的图片仍会保留，确定关闭？')) refresh('DELETE');
+      if (confirm('关闭后会退出排行榜，旧二维码和链接都会失效。已保存的图片仍会保留，确定关闭？')) refresh('DELETE');
     };
     $('.vs-rotate').onclick = () => {
       if (confirm('更换后旧二维码和链接会立即失效，确定更换？'))

@@ -69,7 +69,7 @@ window.VRView = (() => {
     ctx.restore();
   }
 
-  function ranking(parent, apps) {
+  function ranking(parent, apps, isGuest) {
     const head = add(parent, 'div', 'between');
     add(head, 'h2', '', '最常玩');
     add(head, 'span', 'muted', apps.length + ' 款应用');
@@ -87,8 +87,9 @@ window.VRView = (() => {
         add(info, 'b', '', duration(app.totalMs));
         add(add(row, 'div', 'track'), 'i').style.width = Math.max(1, app.totalMs / apps[0].totalMs * 100) + '%';
         const tags = Object.keys(platforms).filter(k => app[k+'Ms'] > 0).map(k => platforms[k]);
-        tags.push(/^\d{4}-/.test(app.lastDate) ? '上次 ' + app.lastDate : '历史存量');
-        add(row, 'div', 'muted', tags.join(' · '));
+        if (/^\d{4}-/.test(app.lastDate)) tags.push('上次 ' + app.lastDate);
+        else if (!isGuest) tags.push('存量');
+        if (tags.length) add(row, 'div', 'muted', tags.join(' · '));
       }
       more.hidden = count === apps.length;
       more.textContent = '查看更多（剩余 ' + (apps.length-count) + ' 款）';
@@ -120,37 +121,82 @@ window.VRView = (() => {
     if (!day.showTimes && day.apps.length) add(parent, 'p', 'muted', '玩家仅公开了每天的合计时长。');
   }
 
-  function activity(parent, data, getDay, onRevoked) {
-    const head = add(parent, 'div', 'between');
-    add(head, 'h2', '', '游玩日历');
-    const legend = add(head, 'div', 'legend', '少');
-    for (const color of palette) add(legend, 'i').style.backgroundColor = color;
+  function legendFor(parent) {
+    const legend = add(parent, 'div', 'legend', '少');
+    const labels = ['未游玩', '不足 30 分钟', '30 分钟至 1 小时', '1 至 2 小时', '2 小时以上'];
+    palette.forEach((color, i) => {
+      const mark = add(legend, 'i');
+      mark.style.backgroundColor = color;
+      mark.title = labels[i];
+    });
     legend.append('多');
+  }
+
+  function activity(parent, data, getDay, onRevoked, details) {
+    const annual = !!details;
+    if (!annual) {
+      const head = add(parent, 'div', 'between');
+      add(head, 'h2', '', '游玩日历');
+      legendFor(head);
+    }
     const scroll = add(parent, 'div', 'scroll');
     const grid = add(scroll, 'div', 'calendar');
-    const start = Date.parse(data.startDate), end = Date.parse(data.today);
+    const start = Date.parse(data.startDate), today = Date.parse(data.today);
+    const end = annual ? Date.UTC(data.year, 11, 31) : today;
     const first = start - ((new Date(start).getUTCDay() + 6) % 7) * DAY;
+    const weeks = Math.floor((end - first) / (7 * DAY)) + 1;
+    grid.style.setProperty('--weeks', weeks);
     const days = new Map(data.heatmap.map(b => [b.date, b.totalMs]));
     const active = [...days.keys()].sort();
     const cells = new Map();
+    const hint = annual ? add(parent, 'div', 'date-hint') : null;
+    if (hint) hint.hidden = true;
+    function showHint(cell) {
+      if (!hint) return;
+      hint.textContent = cell.getAttribute('aria-label');
+      hint.hidden = false;
+      const box = parent.getBoundingClientRect(), rect = cell.getBoundingClientRect();
+      const center = rect.left - box.left + rect.width / 2;
+      hint.style.left = Math.max(0, Math.min(box.width - hint.offsetWidth, center - hint.offsetWidth/2)) + 'px';
+      hint.style.top = (rect.top - box.top - hint.offsetHeight - 5) + 'px';
+    }
+    if (hint) scroll.onscroll = () => { hint.hidden = true; };
     add(grid, 'span','weekday');
     for (const label of ['一','','三','','五','','日']) add(grid,'span','weekday',label);
     for (let week=first; week<=end; week+=7*DAY) {
-      const month = new Date(week + 6*DAY);
-      add(grid,'span','month', month.getUTCDate() <= 7 && end-week >= 2*DAY ? month.getUTCMonth()+1+'月' : '');
+      const month = new Date(Math.min(week + 6*DAY, end));
+      add(grid,'span','month', month.getUTCDate() <= 7 && (annual || end-week >= 2*DAY) ? month.getUTCMonth()+1+'月' : '');
       for (let d=week; d<week+7*DAY; d+=DAY) {
         if (d<start || d>end) { add(grid,'span'); continue; }
         const date = iso(d), ms = days.get(date) || 0;
         const cell = add(grid,'button','cell');
         cell.style.backgroundColor = palette[level(ms)];
-        cell.title = date + ' · ' + duration(ms);
-        cell.setAttribute('aria-label',cell.title);
+        cell.setAttribute('aria-label', date + ' · ' + (d > today ? '尚未到来' : duration(ms)));
+        if (d > today) { cell.disabled = true; continue; }
+        if (annual) {
+          cell.tabIndex = -1;
+          cell.onmouseenter = cell.onfocus = () => showHint(cell);
+          cell.onmouseleave = cell.onblur = () => { hint.hidden = true; };
+          cell.onkeydown = event => {
+            const delta = {ArrowLeft:-7, ArrowRight:7, ArrowUp:-1, ArrowDown:1}[event.key];
+            if (!delta) return;
+            event.preventDefault();
+            const target = cells.get(iso(d + delta * DAY));
+            if (target) { reveal(target); target.focus({preventScroll:true}); }
+          };
+        } else cell.title = cell.getAttribute('aria-label');
         cell.onclick = () => select(date);
         cells.set(date,cell);
       }
     }
-    add(parent, 'p', 'muted activity-note', '近 26 周 · 点击日期查看当天玩了什么');
-    const section = add(parent,'section','day');
+    if (annual) {
+      const foot = add(parent, 'div', 'between calendar-foot');
+      const note = add(foot, 'span', 'muted', active.length ? '选择日期查看游玩记录' : '这一年没有游玩记录');
+      if (active.length && scroll.scrollWidth > scroll.clientWidth) note.textContent = '左右滑动查看全年';
+      legendFor(foot);
+    } else add(parent, 'p', 'muted activity-note', '近 26 周 · 点击日期查看当天玩了什么');
+    const section = details || add(parent,'section','day');
+    section.replaceChildren();
     const title = add(section,'div','between day-head');
     const label = add(title,'h3');
     const controls = add(title,'div','actions');
@@ -159,36 +205,95 @@ window.VRView = (() => {
     const body = add(section,'div');
     body.setAttribute('aria-live','polite');
     let request = 0;
+    function reveal(cell) {
+      const rect = cell.getBoundingClientRect(), box = scroll.getBoundingClientRect();
+      if (rect.left < box.left + 26 || rect.right > box.right) scroll.scrollLeft += rect.left - box.left - box.width*.65;
+    }
     async function select(date) {
       const seq = ++request;
-      for (const [key,cell] of cells) cell.setAttribute('aria-pressed', String(date===key));
-      const selected = cells.get(date);
-      const rect = selected.getBoundingClientRect(), box = scroll.getBoundingClientRect();
-      if (rect.left < box.left + rect.width || rect.right > box.right) scroll.scrollLeft += rect.left - box.left - box.width*.65;
+      for (const [key,cell] of cells) {
+        cell.setAttribute('aria-pressed', String(date===key));
+        if (annual) cell.tabIndex = date===key ? 0 : -1;
+      }
+      reveal(cells.get(date));
       const before = active.filter(d=>d<date).pop(), after = active.find(d=>d>date);
       prev.disabled = !before; next.disabled = !after;
       prev.onclick = () => select(before); next.onclick = () => select(after);
-      label.textContent = (date===data.today ? '今天' : dateLabel(date)) + ' · ' + duration(days.get(date) || 0);
+      const dayLabel = date===data.today ? '今天' : (annual ? data.year + '年' : '') + dateLabel(date);
+      label.textContent = dayLabel + ' · ' + duration(days.get(date) || 0);
       body.replaceChildren();
       if (!days.get(date)) return add(body,'p','blank','这天没有游玩记录');
       body.textContent = '正在读取记录…';
       try {
         const day = await getDay(date);
-        if (request !== seq || !parent.isConnected) return;
+        if (request !== seq || !body.isConnected) return;
         body.replaceChildren();
         dayDetails(body, day);
       } catch(e) {
-        if (request !== seq || !parent.isConnected) return;
+        if (request !== seq || !body.isConnected) return;
         if (e.status===404 && onRevoked) return onRevoked();
         body.textContent = '无法加载当天记录。';
         add(body,'button','','重试').onclick = () => select(date);
       }
     }
-    scroll.scrollLeft = scroll.scrollWidth;
-    select(active.at(-1) || data.today);
+    if (!annual) scroll.scrollLeft = scroll.scrollWidth;
+    select(active.at(-1) || (annual ? data.startDate : data.today));
   }
 
-  function render(root, data, getDay, onRevoked) {
+  function yearlyActivity(panel, details, data, getYear, getDay, onRevoked) {
+    const header = add(panel, 'div', 'between year-head');
+    const heading = add(header, 'div', 'calendar-title');
+    add(heading, 'h2', '', '游玩日历');
+    const count = add(heading, 'span', 'year-count');
+    count.setAttribute('aria-live', 'polite');
+    const controls = add(header, 'div', 'year-switch');
+    const prev = add(controls, 'button', 'year-prev');
+    const picker = add(controls, 'select');
+    const next = add(controls, 'button', 'year-next');
+    prev.setAttribute('aria-label', '上一年');
+    picker.setAttribute('aria-label', '选择年份');
+    next.setAttribute('aria-label', '下一年');
+    for (const y of data.years) picker.add(new Option(y+' 年', y));
+    const status = add(panel, 'div', 'year-status');
+    status.setAttribute('role', 'status');
+    const view = add(panel, 'div', 'year-view');
+    function reflectYear() {
+      picker.value = String(data.year);
+      prev.disabled = picker.selectedIndex === picker.options.length - 1;
+      next.disabled = picker.selectedIndex === 0;
+    }
+    function draw(current) {
+      data = current;
+      reflectYear();
+      count.textContent = '活跃 ' + data.summary.activeDays + ' 天';
+      status.replaceChildren();
+      view.replaceChildren();
+      activity(view, data, getDay, onRevoked, details);
+    }
+    let request = 0;
+    async function change(year) {
+      const seq = ++request;
+      picker.value = String(year);
+      prev.disabled = next.disabled = true;
+      status.textContent = '正在读取 ' + year + ' 年的记录…';
+      try {
+        const result = await getYear(year);
+        if (seq === request && panel.isConnected) draw(result);
+      } catch(e) {
+        if (seq !== request || !panel.isConnected) return;
+        if (e.status === 404) return onRevoked();
+        reflectYear();
+        status.textContent = '无法读取 ' + year + ' 年的记录。';
+        add(status, 'button', '', '重试').onclick = () => change(year);
+      }
+    }
+    picker.onchange = () => change(Number(picker.value));
+    prev.onclick = () => change(data.year - 1);
+    next.onclick = () => change(data.year + 1);
+    draw(data);
+  }
+
+  function render(root, data, getDay, onRevoked, getYear) {
     root.replaceChildren();
     root.setAttribute('aria-busy','false');
     const hero = add(root,'section','hero');
@@ -204,15 +309,19 @@ window.VRView = (() => {
       else add(total,'small','',part);
     }
     const row = add(hero,'div','metric-row');
-    for (const [key,value] of [['近 7 天',duration(data.summary.last7DaysMs)],['近 26 周活跃',data.summary.activeDays+' 天'],['最长连续',data.summary.longestStreak+' 天']])
+    const s = data.summary;
+    const active = getYear ? ['累计活跃',s.lifetimeActiveDays+' 天'] : ['近 26 周活跃',s.activeDays+' 天'];
+    for (const [key,value] of [['近 7 天',duration(s.last7DaysMs)],active,['最长连续',(s.lifetimeLongestStreak ?? s.longestStreak)+' 天']])
       add(add(row,'div','metric',key),'strong','',value);
+    const calendar = getYear && add(root,'section','panel annual');
     const columns = add(root,'div','columns');
-    activity(add(columns,'div','panel'),data,getDay,onRevoked);
-    ranking(add(columns,'section','panel'),data.apps);
+    if (getYear) yearlyActivity(calendar, add(columns,'section','panel day'), data, getYear, getDay, onRevoked);
+    else activity(add(columns,'div','panel'),data,getDay,onRevoked);
+    ranking(add(columns,'section','panel'),data.apps,!!getYear);
     const tz = Math.abs(data.tzOffsetMinutes);
     const zone = 'UTC' + (data.tzOffsetMinutes >= 0 ? '+' : '−') + pad(Math.floor(tz/60)) + ':' + pad(tz%60);
     const footer = add(root,'footer','','统计日期 ' + data.today + ' · ' + zone);
-    if (data.summary.legacyMs) add(footer,'div','','累计含 ' + duration(data.summary.legacyMs) + ' 历史存量，日历只显示有日期的记录。');
+    if (!getYear && s.legacyMs) add(footer,'div','','累计含 ' + duration(s.legacyMs) + ' 存量，日历只显示有日期的记录。');
   }
   function message(root, title, text, retry) {
     root.replaceChildren();
@@ -236,7 +345,7 @@ window.VRView = (() => {
     try {
       const data = await get('');
       document.title = data.displayName + ' 的 VR 时光 · VRTime';
-      render(root, data, date => get('/day?date=' + date), expired);
+      render(root, data, date => get('/day?date=' + date), expired, year => get('?year=' + year));
     } catch(e) {
       if (e.status === 404) expired();
       else message(root, '暂时无法打开主页', '请检查网络后重试。', () => guest(root));
