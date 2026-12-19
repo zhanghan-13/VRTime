@@ -14,6 +14,8 @@ python .\vrtime_recover.py --steam-vr-auto -o .\vrtime-pcvr.json
 
 本地快照用 `localconfig.vdf` 的修改时间估算截止点。Steam 的累计时长可能包含同款游戏的非 VR 模式。共用电脑时请检查导出结果，避免把其他人的记录导入自己的账号。
 
+**VRChat 只统计能确认使用了 VR 模式的记录。** Steam 启动参数或 VRChat 日志明确关闭 VR 时会跳过该次启动。历史扫描只用有头显连接或 VR 模式证据的客户端日志补缺。Steam 本地和 Web API 的累计时长混合了桌面和 VR 两种模式，Windows SRUM 也只能识别进程，因此这三种来源都不用于补算 VRChat。只有旧的累计数字、没有模式记录的时段可能无法恢复。
+
 如只需导入 Steam 存量和 VRChat 日志，或想改用 Steam Web API，可分别运行以下命令。第二条命令需要预先设置 `STEAM_ID64` 和 `STEAM_API_KEY`。
 
 ```powershell

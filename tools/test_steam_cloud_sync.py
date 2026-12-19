@@ -34,6 +34,20 @@ class SteamCloudSyncTest(unittest.TestCase):
     def scan(self, **overrides):
         return sync_once({**self.config, **overrides}, self.folder, [self.root])
 
+    def test_vrchat_desktop_with_steamvr_running_then_headset(self):
+        desktop = (
+            '[2026-12-19 22:10:00] AppID 438100 adding PID 42 as a tracked process "VRChat.exe" --no-vr\n'
+            + game("2026-12-19 22:10:04", "2026-12-19 22:16:00", 438100)
+        )
+        self.games.write_text(desktop)
+        self.assertEqual(self.scan(), 0)
+        self.push.assert_not_called()
+        self.games.write_text(desktop + game("2026-12-19 22:17:00", "2026-12-19 22:20:00", 438100))
+        self.push.return_value = {"accepted": 1}
+        self.assertEqual(self.scan(), 1)
+        rows = self.push.call_args.args[2]["sessions"]
+        self.assertEqual([(r["packageName"], r["durationMs"]) for r in rows], [("steam:438100", 180_000)])
+
     def test_cross_midnight_excludes_old_games_relaunch_gap_and_standby(self):
         self.games.write_text(
             game("2026-12-19 21:35:00", "2026-12-19 22:15:00")

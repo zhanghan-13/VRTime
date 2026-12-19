@@ -89,6 +89,7 @@ KNOWN_STEAMVR_APPS: dict[str, str] = {
     "382110": "Virtual Desktop Classic",
 }
 
+# Do not infer VR from vrchat.exe. It also runs the desktop client.
 SRUM_VR_EXECUTABLES: dict[str, tuple[str, str]] = {
     "vrserver.exe": ("steam:250820", "SteamVR 串流"),
     "vrmonitor.exe": ("steam:250820", "SteamVR 串流"),
@@ -97,7 +98,6 @@ SRUM_VR_EXECUTABLES: dict[str, tuple[str, str]] = {
     "picoconnect.exe": ("com.pico.connect", "PICO 互联串流"),
     "streamingassistant.exe": ("com.picovr.streamingassistant", "PICO 串流助手"),
     "oculusclient.exe": ("com.oculus.xrstreamingclient", "Meta Quest Link"),
-    "vrchat.exe": ("steam:438100", "VRChat (PCVR)"),
     "hlvr.exe": ("steam:546560", "Half-Life: Alyx (PCVR)"),
     "beat saber.exe": ("steam:620980", "Beat Saber (PCVR)"),
     "skyrimvr.exe": ("steam:611670", "Skyrim VR (PCVR)"),
@@ -383,6 +383,10 @@ def _reconcile_steam_baselines(
     by_package: dict[str, dict[str, Any]] = {}
     for item in snapshots:
         pkg = item["packageName"]
+        # Local VDF, Web API and older pending exports all include desktop
+        # minutes in this counter. Subtracting VR sessions cannot separate them.
+        if pkg == "steam:438100":
+            continue
         prev = by_package.get(pkg)
         if prev is None or (item["cumulativeMs"], item["coveredUntilMs"]) > (
             prev["cumulativeMs"], prev["coveredUntilMs"]
@@ -448,6 +452,7 @@ GAMEPROC_ADD_RE = re.compile(r"AppID (\d+) adding PID (\d+) as a tracked process
 GAMEPROC_UNTRACK_RE = re.compile(r"AppID (\d+) no longer tracking PID (\d+)")
 GAMEPROC_VR_RE = re.compile(r"AppID (\d+) start in VR mode with '([^']*)' '([^']*)'")
 GAMEPROC_REM_RE = re.compile(r"Remove (\d+) from running list")
+VRCHAT_NO_VR_RE = re.compile(r"""(?:^|[\s"'])--no-vr(?=$|[\s"'])""", re.I)
 
 VRMON_TS_RE = re.compile(
     r"^[A-Z][a-z]{2} ([A-Z][a-z]{2} \d{2} \d{4} \d{2}:\d{2}:\d{2})(?:\.\d+)?\s+\[.*?\]\s+-\s+(.*)$"
@@ -746,6 +751,9 @@ def recover_steam_gameprocess_logs(
                         active[aid] = {"start_ms": ts_ms, "is_vr": False, "vendor": "", "model": "", "pids": {pid}}
                     else:
                         active[aid]["pids"].add(pid)
+                    if aid == "438100" and VRCHAT_NO_VR_RE.search(body):
+                        active[aid]["desktop"] = True
+                        active[aid]["is_vr"] = False
                 continue
 
             m_untrack = GAMEPROC_UNTRACK_RE.search(body)
@@ -758,7 +766,7 @@ def recover_steam_gameprocess_logs(
             m_vr = GAMEPROC_VR_RE.search(body)
             if m_vr:
                 aid, vend, mod = m_vr.group(1), m_vr.group(2), m_vr.group(3)
-                if aid != "250820":
+                if aid != "250820" and not active.get(aid, {}).get("desktop"):
                     if aid not in active:
                         active[aid] = {"start_ms": ts_ms, "is_vr": True, "vendor": vend, "model": mod, "pids": set()}
                     else:
@@ -940,7 +948,16 @@ def recover_steam_web_api(
 # 2. VRChat local logs -> Exact daily sessions!
 # ---------------------------------------------------------------------------
 
-VRCHAT_TS_RE = re.compile(r"^(\d{4}\.\d{2}\.\d{2})\s+(\d{2}:\d{2}:\d{2})")
+VRCHAT_TS_RE = re.compile(
+    r"^(\d{4}\.\d{2}\.\d{2})\s+(\d{2}:\d{2}:\d{2})(?:\s+(?:Debug|Info|Log|Warning)\s+-\s+)?",
+    re.I,
+)
+VRCHAT_DESKTOP_RE = re.compile(r"""(?:Arg:\s*["']?--no-vr["']?|VR Disabled)\s*$""", re.I)
+VRCHAT_HEADSET_RE = re.compile(
+    r"(?:SteamVR HMD Model:\s*(?!(?:None|Unknown|Null|N/A)\s*$)\S"
+    r"|(?:<b>)?\[SteamVR\](?:</b>)?\s+Initialized\.\s+Connected to\s+\S"
+    r"|VR Enabled\s*$)", re.I
+)
 
 
 def recover_vrchat_logs(log_dir: Path | None = None) -> list[dict[str, Any]]:
@@ -953,12 +970,21 @@ def recover_vrchat_logs(log_dir: Path | None = None) -> list[dict[str, Any]]:
     for path in sorted(log_dir.glob("output_log_*.txt")):
         first_dt: dt.datetime | None = None
         last_dt: dt.datetime | None = None
+        headset = False
         try:
             with path.open("r", encoding="utf-8", errors="ignore") as f:
                 for line in f:
                     m = VRCHAT_TS_RE.match(line)
                     if not m:
                         continue
+                    # Only inspect the actual log message, not chat or world text.
+                    # Both modes mention OpenXR and even "XR Device: None".
+                    message = line[m.end():].strip()
+                    if VRCHAT_DESKTOP_RE.fullmatch(message):
+                        headset = False
+                        break
+                    if VRCHAT_HEADSET_RE.match(message):
+                        headset = True
                     try:
                         ts = dt.datetime.strptime(f"{m.group(1)} {m.group(2)}", "%Y.%m.%d %H:%M:%S")
                     except ValueError:
@@ -969,7 +995,7 @@ def recover_vrchat_logs(log_dir: Path | None = None) -> list[dict[str, Any]]:
         except OSError:
             continue
 
-        if first_dt and last_dt:
+        if headset and first_dt and last_dt:
             start_ms = to_ms(first_dt)
             end_ms = to_ms(last_dt)
             dur_ms = end_ms - start_ms
@@ -988,6 +1014,7 @@ def recover_vrchat_logs(log_dir: Path | None = None) -> list[dict[str, Any]]:
                         "durationMs": dur_ms,
                         "localDate": local_date_from_ms(start_ms),
                         "streamingClient": "VRChat Log",
+                        "vrConfirmed": True,
                     }
                 ))
     return _deduplicate_sessions(sessions)
@@ -1385,7 +1412,14 @@ def main() -> None:
         if pending is not None:
             for rows, key, id_key in ((sessions, "sessions", "sessionId"), (baselines, "baselines", "baselineId")):
                 fresh = {row[id_key] for row in rows}
-                rows.extend(row for row in pending[key] if row[id_key] not in fresh)
+                for row in pending[key]:
+                    if row[id_key] in fresh:
+                        continue
+                    # Pre-fix VRChat log/SRUM rows may be desktop sessions.
+                    if (key == "sessions" and row["packageName"] == "steam:438100"
+                            and not row[id_key].startswith("steamvr:") and not row.get("vrConfirmed")):
+                        continue
+                    rows.append(row)
 
         # All import modes must reconcile against the final set of exact records.
         sessions = _deduplicate_sessions(sessions)

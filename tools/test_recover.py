@@ -28,18 +28,19 @@ from vrtime_recover import (
 
 
 class VRTimeRecoveryTests(unittest.TestCase):
-    def test_cli_reconciles_local_api_and_vrchat_without_counting_steamvr(self) -> None:
+    def test_cli_excludes_mixed_vrchat_totals_from_local_and_web_api(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             vdf = root / "localconfig.vdf"
-            vdf.write_text('"Steam" { "apps" { "438100" { "Playtime" "120" } } }', encoding="utf-8")
+            vdf.write_text('"Steam" { "apps" { "438100" { "Playtime" "120" } "546560" { "Playtime" "60" } } }')
             (root / "output_log_1.txt").write_text(
-                "2020.01.01 20:00:00 Launch\n2020.01.01 21:00:00 Exit\n", encoding="utf-8"
+                "2020.01.01 20:00:00 Debug - VR Enabled\n2020.01.01 21:00:00 Exit\n", encoding="utf-8"
             )
             output = root / "out.json"
             args = ["recover", "--steam-local", str(vdf), "--vrchat-logs", tmp, "-o", str(output)]
             games = [
                 {"appid": 438100, "playtime_forever": 120},
+                {"appid": 546560, "playtime_forever": 60},
                 {"appid": 250820, "playtime_forever": 800},
             ]
             for extra in ([], ["--steam-id", "1", "--steam-api-key", "fake"]):
@@ -49,18 +50,26 @@ class VRTimeRecoveryTests(unittest.TestCase):
                     main()
                 bundle = json.loads(output.read_text(encoding="utf-8"))
                 self.assertEqual((bundle["sessionCount"], bundle["baselineCount"]), (1, 1))
+                self.assertEqual(bundle["sessions"][0]["packageName"], "steam:438100")
+                self.assertEqual(bundle["baselines"][0]["packageName"], "steam:546560")
                 self.assertEqual(bundle["baselines"][0]["durationMs"], 60 * 60_000)
-                self.assertEqual(bundle["baselines"][0]["cumulativeMs"], 120 * 60_000)
+                self.assertEqual(bundle["baselines"][0]["cumulativeMs"], 60 * 60_000)
 
     def test_snapshot_covers_only_time_up_to_vdf_update_and_keeps_zero_remainder(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             vdf = root / "localconfig.vdf"
-            vdf.write_text('"Steam" { "apps" { "438100" { "Playtime" "60" } } }', encoding="utf-8")
+            vdf.write_text('"Steam" { "apps" { "546560" { "Playtime" "60" } } }', encoding="utf-8")
             cutoff = to_ms(dt.datetime(2020, 1, 1, 21))
             os.utime(vdf, (cutoff // 1000, cutoff // 1000))
-            log = root / "output_log_1.txt"
-            log.write_text("2020.01.01 20:30:00 Launch\n2020.01.01 21:30:00 Exit\n", encoding="utf-8")
+            log = root / "logs" / "gameprocess_log.txt"
+            log.parent.mkdir()
+
+            def play(start: str, end: str) -> None:
+                log.write_text(f"[2020-01-01 {start}] AppID 546560 start in VR mode with 'Pico' 'PICO 4S'\n"
+                               f"[2020-01-01 {end}] Remove 546560 from running list\n")
+
+            play("20:30:00", "21:30:00")
 
             def scan() -> dict:
                 _, snapshots, _ = recover_all_local_pcvr(tmp, include_live=False, vrchat_dir=root)
@@ -71,7 +80,7 @@ class VRTimeRecoveryTests(unittest.TestCase):
                 return snapshots[0]
 
             self.assertEqual(scan()["durationMs"], 30 * 60_000)
-            log.write_text("2020.01.01 20:00:00 Launch\n2020.01.01 21:00:00 Exit\n", encoding="utf-8")
+            play("20:00:00", "21:00:00")
             self.assertEqual(scan()["durationMs"], 0)
             log.unlink()
             self.assertEqual(scan()["durationMs"], 60 * 60_000)
@@ -86,13 +95,13 @@ class VRTimeRecoveryTests(unittest.TestCase):
                 encoding="utf-8",
             )
             (root / "output_log_1.txt").write_text(
-                "2020.01.01 23:59:40 Launch\n2020.01.02 00:01:00 Exit\n", encoding="utf-8"
+                "2020.01.01 23:59:40 Debug - VR Enabled\n2020.01.02 00:01:00 Exit\n", encoding="utf-8"
             )
             self.assertEqual([s["durationMs"] for s in recover_vrchat_logs(root)], [20_000, 60_000])
             srum = root / "srum.csv"
             srum.write_text(
                 "Timestamp,ExeInfo,FaceTime\n"
-                "2020-01-02 00:00:40,vrchat.exe,60\n"
+                "2020-01-02 01:00:00,vrchat.exe,60\n"
                 "2020-01-02 00:00:40,vrserver.exe,60\n", encoding="utf-8",
             )
             self.assertEqual([s["durationMs"] for s in recover_srum_csv(srum)], [20_000, 40_000])
@@ -183,7 +192,7 @@ class VRTimeRecoveryTests(unittest.TestCase):
             with self.subTest(first=first), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 log = root / "output_log_1.txt"
-                log.write_text("2020.01.01 20:00:00 Launch\n2020.01.01 21:00:00 Exit\n", encoding="utf-8")
+                log.write_text("2020.01.01 20:00:00 Debug - VR Enabled\n2020.01.01 21:00:00 Exit\n", encoding="utf-8")
                 args = ["recover", "--watch", "--steam-vr-auto", tmp, "--vrchat-logs", tmp,
                         "--push-url", "http://test.invalid", "-o", str(root / "out.json")]
                 pauses = iter(range(2))
@@ -209,7 +218,7 @@ class VRTimeRecoveryTests(unittest.TestCase):
             out = root / "out.json"
             marker = root / "out.json.pending"
             log = root / "output_log_test.txt"
-            log.write_text("2020.01.01 20:00:00 Launch\n2020.01.01 21:00:00 Exit\n", encoding="utf-8")
+            log.write_text("2020.01.01 20:00:00 Debug - VR Enabled\n2020.01.01 21:00:00 Exit\n", encoding="utf-8")
 
             def run(account="alice", url="https://one.invalid", result=None):
                 args = ["recover", "--watch", "--steam-vr-auto", tmp, "--vrchat-logs", tmp,
@@ -260,10 +269,29 @@ class VRTimeRecoveryTests(unittest.TestCase):
                 self.assertEqual(push.call_count, 1)
                 self.assertTrue(marker.is_file())
 
+    def test_watch_drops_unverified_vrchat_rows_from_an_old_pending_export(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "recover.json"
+            args = ["recover", "--watch", "--steam-vr-auto", tmp, "--vrchat-logs", tmp,
+                    "--push-url", "https://test.invalid", "--sync-key", "test", "-o", str(out)]
+            old = {"sessionId": "pc-vrchat:steam:438100:1000", "packageName": "steam:438100",
+                   "platform": "pcvr", "startTimeMs": 1000, "endTimeMs": 61000,
+                   "durationMs": 60000, "localDate": "1970-01-01"}
+            meta = dict(steamSessionCount=0, vrchatExtraSessionCount=1, baselineCount=0,
+                        liveGames=[], hasPendingLive=False)
+            with patch.object(sys, "argv", args), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), \
+                    patch("time.sleep", side_effect=KeyboardInterrupt), \
+                    patch("vrtime_recover.push_bundle", side_effect=[OSError("offline"), {}]) as push:
+                with patch("vrtime_recover.recover_all_local_pcvr", return_value=([old], [], meta)):
+                    main()
+                self.assertEqual(push.call_args.args[2]["sessions"], [old])
+                main()
+                self.assertEqual(push.call_args.args[2]["sessions"], [])
+
     def test_cli_watches_explicit_vdf_and_stops_retrying_conflicts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             vdf = Path(tmp) / "localconfig.vdf"
-            vdf.write_text('"Steam" { "apps" { "438100" { "Playtime" "60" } } }', encoding="utf-8")
+            vdf.write_text('"Steam" { "apps" { "546560" { "Playtime" "60" } } }', encoding="utf-8")
             args = ["recover", "--watch", "--steam-local", str(vdf), "--vrchat-logs", tmp,
                     "--push-url", "http://test.invalid", "-o", str(Path(tmp) / "out.json")]
             pauses = iter(range(3))
@@ -271,7 +299,7 @@ class VRTimeRecoveryTests(unittest.TestCase):
             def sleep(_):
                 tick = next(pauses)
                 if tick == 0:
-                    vdf.write_text('"Steam" { "apps" { "438100" { "Playtime" "120" } } }', encoding="utf-8")
+                    vdf.write_text('"Steam" { "apps" { "546560" { "Playtime" "120" } } }', encoding="utf-8")
                 if tick == 2:
                     raise KeyboardInterrupt
 
@@ -350,15 +378,18 @@ class VRTimeRecoveryTests(unittest.TestCase):
             p = Path(tmp) / "localconfig.vdf"
             p.write_text(sample_vdf, encoding="utf-8")
             baselines = recover_steam_local([p])
-            self.assertEqual(len(baselines), 2)  # CS2 (730) filtered out by VR catalog
-            self.assertEqual(baselines[0]["appName"], "VRChat")
-            self.assertEqual(baselines[0]["durationMs"], 18000 * 60_000)
+            self.assertEqual(len(baselines), 1)  # Exclude flat games and mixed-mode VRChat totals.
+            self.assertEqual(baselines[0]["packageName"], "steam:546560")
+            self.assertEqual(baselines[0]["durationMs"], 2520 * 60_000)
 
     def test_vrchat_logs_recovery(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "output_log_2026-10-01_20-00-00.txt"
             log.write_text(
                 "2026.10.01 20:00:10 Log        - Starting VRChat\n"
+                "2026.10.01 20:00:12 Debug      - STEAMVR HMD Model: Oculus Quest2\n"
+                "2026.10.01 20:00:13 Debug      - XR Device: None\n"
+                "2026.10.01 20:00:14 Debug      - Chat: --no-vr\n"
                 "2026.10.01 21:35:10 Log        - Exiting VRChat\n",
                 encoding="utf-8",
             )
@@ -366,6 +397,24 @@ class VRTimeRecoveryTests(unittest.TestCase):
             self.assertEqual(len(sessions), 1)
             self.assertEqual(sessions[0]["localDate"], "2026-10-01")
             self.assertEqual(sessions[0]["durationMs"], 95 * 60_000)
+
+    def test_vrchat_logs_require_headset_and_desktop_flag_wins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "output_log_1.txt"
+            for marker, expected in (
+                ("Arg: --no-vr", 0), ('Arg: "--NO-VR"', 0), ("VR Disabled", 0),
+                ("STEAMVR HMD Model: None", 0), ("OpenXR controller", 0),
+                ("<b>[SteamVR]</b> Not Initialized (109)", 0),
+                ("<b>[SteamVR]</b> Initialized. Connected to oculus(pico)", 1),
+            ):
+                with self.subTest(marker=marker):
+                    log.write_text(f"2026.11.22 19:56:16 Debug      -  {marker}\n"
+                                   "2026.11.22 20:01:35 Log - Exit\n")
+                    self.assertEqual(len(recover_vrchat_logs(Path(tmp))), expected)
+            log.write_text("2026.11.22 19:56:16 Debug - STEAMVR HMD Model: Quest\n"
+                           "2026.11.22 19:56:17 Debug - VR Disabled\n"
+                           "2026.11.22 20:01:35 Log - Exit\n")
+            self.assertEqual(recover_vrchat_logs(Path(tmp)), [])
 
     def test_apple_health_pico_workout_recovery(self) -> None:
         xml = """<?xml version="1.0" encoding="UTF-8"?>
