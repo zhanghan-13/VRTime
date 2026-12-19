@@ -685,6 +685,9 @@ def recover_steam_gameprocess_logs(
     pid_checker: Any = None,
     live_games_out: list[str] | None = None,
     pending_games_out: list[str] | None = None,
+    *,
+    started_after_ms: int = 0,
+    run_ends_out: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Recover exact per-day, per-game PCVR streaming sessions from Steam's
@@ -707,7 +710,7 @@ def recover_steam_gameprocess_logs(
         if not logs_dir.exists():
             continue
         standby_intervals = parse_vrmonitor_standby_intervals(
-            logs_dir, tz=tz, close_open_at_ms=now_ts_ms if include_live else None
+            logs_dir, tz=tz, close_open_at_ms=now_ts_ms
         )
 
         raw_lines: list[str] = []
@@ -797,6 +800,9 @@ def recover_steam_gameprocess_logs(
         completed.sort(key=lambda x: x[1])
         grouped_by_app: dict[str, list[_GameRun]] = {}
         for aid, s_ms, e_ms, vend, mod in completed:
+            # Apply enrolment before joining rapid restarts or splitting at midnight.
+            if s_ms < started_after_ms:
+                continue
             runs = grouped_by_app.setdefault(aid, [])
             previous = runs[-1] if runs else None
             if not previous or s_ms - previous.spans[-1][1] > 5 * 60_000:
@@ -830,6 +836,9 @@ def recover_steam_gameprocess_logs(
                     if sid in seen_ids:
                         continue
                     seen_ids.add(sid)
+                    if run_ends_out is not None:
+                        # Stable even when SteamVR rotates its shorter standby logs.
+                        run_ends_out[sid] = intervals[-1][1]
                     sessions.append(
                         {
                             "sessionId": sid,
@@ -1225,13 +1234,23 @@ def push_bundle(push_url: str, sync_key: str, bundle: dict[str, Any]) -> dict[st
         url,
         data=raw,
         method="POST",
-        headers={
-            "Authorization": f"Bearer {sync_key}",
-            "Content-Type": "application/json; charset=utf-8",
-        },
+        headers={"Content-Type": "application/json; charset=utf-8"},
     )
+    req.add_unredirected_header("Authorization", f"Bearer {sync_key}")
     with urllib.request.urlopen(req, timeout=20) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def check_import_result(res: dict[str, Any], expected: int) -> None:
+    if not isinstance(res, dict):
+        raise ValueError("服务端未返回导入结果")
+    counts = [res.get(key, 0) for key in ("accepted", "acceptedBaselines", "conflicts", "rejected")]
+    if any(type(count) is not int or count < 0 for count in counts):
+        raise ValueError("服务端返回的导入计数无效")
+    accepted, accepted_baselines, conflicts, rejected = counts
+    # Conflicts represent older snapshots or explicitly deleted rows.
+    if rejected or accepted + accepted_baselines + conflicts != expected:
+        raise ValueError(f"服务端未完整确认导入，拒收 {rejected} 条记录")
 
 
 def login_and_get_token(push_url: str, account: str, password: str) -> str:
@@ -1392,15 +1411,7 @@ def main() -> None:
             if not token and args.account:
                 token = login_and_get_token(args.push_url, args.account, args.password)
             res = push_bundle(args.push_url, token, bundle)
-            if not isinstance(res, dict):
-                raise ValueError("服务端未返回导入结果")
-            counts = [res.get(key, 0) for key in ("accepted", "acceptedBaselines", "conflicts", "rejected")]
-            if any(type(count) is not int or count < 0 for count in counts):
-                raise ValueError("服务端返回的导入计数无效")
-            accepted, accepted_baselines, conflicts, rejected = counts
-            # Conflicts represent older snapshots or explicitly deleted rows.
-            if rejected or accepted + accepted_baselines + conflicts != len(sessions) + len(baselines):
-                raise ValueError(f"服务端未完整确认导入，拒收 {rejected} 条记录")
+            check_import_result(res, len(sessions) + len(baselines))
             if scope and hmac.compare_digest(marker.read_bytes(), fingerprint(raw)):
                 marker.unlink()
             pending = None

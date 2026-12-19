@@ -21,6 +21,29 @@ python .\vrtime_recover.py --steam-local --vrchat-logs -o .\vrtime-steam.json
 python .\vrtime_recover.py --steam-id "$env:STEAM_ID64" --steam-api-key "$env:STEAM_API_KEY" -o .\vrtime-api.json
 ```
 
+## Windows 登录后自动同步
+
+使用远程服务时，在装有 SteamVR 和 Python 3 的 Windows 电脑上打开 PowerShell，进入 `tools` 目录，执行下面的命令。它会将采集器复制到当前用户的应用数据目录，避免移动仓库后自启失效。请在弹窗里输入 **VRTime 账号和密码**。默认登录 `https://vrtime.bugdesigner.cn`，自建服务可在最后一行末尾加 `-Server https://你的域名`。
+
+```powershell
+$bin = Join-Path $env:LOCALAPPDATA 'VRTime\SteamCloud\bin'
+New-Item -ItemType Directory -Force -Path $bin | Out-Null
+Copy-Item -LiteralPath .\windows_cloud_sync.ps1, .\steam_cloud_sync.py, .\vrtime_recover.py -Destination $bin -Force
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "$bin\windows_cloud_sync.ps1"
+```
+
+首次登录后立即启动，以后随当前 Windows 用户登录运行。它每 30 秒检查一次 Steam 日志，只上传启用后启动、且 Steam 已记录退出的 VR 游戏。会扣除可识别的头显待机时间，跨午夜按北京时间分到两天。不会把旧的 Steam 累计时长重新传一遍。需要补以前的记录请用上面的历史导入工具。
+
+密码仅用于登录。Windows 为当前用户加密保存登录令牌，令牌过期后重新运行上面的命令。同一服务和账号续期时保留原来的采集起点和待传记录。采集器使用本机 Steam 日志，多个 Steam 账号共用电脑时请留意上传范围。
+
+查看 `%LOCALAPPDATA%\VRTime\SteamCloud\status.json` 可了解上次检查结果。`watching` 表示正在监听，`steam-not-found` 表示未找到 Steam，`retrying` 表示将重试，`login-required` 表示需要重新登录。离线时明细暂存在同一目录，收到服务器完整回执后清除。游戏结束后可在看板刷新「全部设备」查看。
+
+下列命令停止自动同步，移除当前电脑的登录凭据，保留游戏记录和待传队列。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "$env:LOCALAPPDATA\VRTime\SteamCloud\bin\windows_cloud_sync.ps1" -Uninstall
+```
+
 ## 持续同步
 
 - 服务端就运行在游戏电脑上时，登录 [本机看板](http://127.0.0.1:8787)，点击「绑定本机 SteamVR」。退出网页后绑定仍然生效，解绑需使用原账号。
