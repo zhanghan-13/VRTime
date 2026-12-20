@@ -111,7 +111,10 @@ def main():
         expect(page.locator(".year-label")).to_contain_text("2026")
         expect(page.locator("#day-heading")).to_contain_text("2026-12-20")
         page.select_option("#hm-game", label="全部游戏")
-        expect(page.get_by_label("选择年份")).to_have_value("2026")
+        expect(page.locator(".year-switch .year-value")).to_have_text("2026 年")
+        expect(page.locator(".year-switch select")).to_have_count(0)
+        expect(page.locator(".year-switch button")).to_have_count(2)
+        expect(page.get_by_role("button", name="下一年")).to_be_disabled()
 
         page.set_viewport_size({"width": 375, "height": 812})
         for label in ("总览热力图", "应用时长", "关于", "账号与同步"):

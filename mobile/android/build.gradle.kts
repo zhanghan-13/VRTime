@@ -10,8 +10,8 @@ android {
         applicationId = "com.vrtime.mobile"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.0.2"
+        versionCode = 4
+        versionName = "1.0.3"
     }
     sourceSets.getByName("main").kotlin.directories.add("../src/commonMain/kotlin")
     buildFeatures {

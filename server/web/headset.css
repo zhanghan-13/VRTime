@@ -60,8 +60,7 @@
 #hs-overview #s-7d-sub { color:var(--accent); }
 #hs-overview .heatmap-box { padding:20px; }
 #hs-overview #hm-game { min-height:42px; font-size:14px; }
-#hs-overview .year-switch button, #hs-overview .year-switch select { min-height:40px; }
-#hs-overview .year-switch button { width:38px; font:24px/1 Arial; }
+#hs-overview .year-switch button { width:38px; min-height:40px; font:24px/1 Arial; }
 #hs-overview #hm-summary { font-size:14px; }
 #hs-overview .grid-col > * { border-radius:4px; }
 #hs-overview .months { font-size:13px; height:24px; }

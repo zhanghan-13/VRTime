@@ -136,31 +136,12 @@ private fun GamePicker(games: List<CalendarGame>, state: State) {
 
 @Composable
 private fun YearPicker(year: Int, years: List<Int>, state: State) {
-    var expanded by remember { mutableStateOf(false) }
     val index = years.indexOf(year)
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically) {
         TextButton(onClick = { state.selectYear(years[index + 1]) },
             enabled = index in 0 until years.lastIndex && !state.working) { Text("上一年") }
-        Box {
-            TextButton(onClick = { expanded = true }, enabled = !state.working) {
-                Text("$year 年", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Ink)
-                Text("▾", Modifier.padding(start = 6.dp), fontSize = 18.sp)
-            }
-            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false },
-                modifier = Modifier.heightIn(max = 320.dp)) {
-                for (item in years) {
-                    DropdownMenuItem(
-                        text = { Text("$item 年", color = if (item == year) Green else Ink,
-                            fontWeight = if (item == year) FontWeight.Bold else FontWeight.Normal) },
-                        onClick = {
-                            expanded = false
-                            if (item != year) state.selectYear(item)
-                        }
-                    )
-                }
-            }
-        }
+        Text("$year 年", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Ink)
         TextButton(onClick = { state.selectYear(years[index - 1]) },
             enabled = index > 0 && !state.working) { Text("下一年") }
     }

@@ -167,12 +167,12 @@ test("a late year cannot replace a newer selection, and changing years does not 
   assert.equal(app.run("paths.length"), 2);
 });
 
-test("a failed calendar request restores the displayed year and game", async () => {
+test("a failed calendar request keeps the displayed year and restores the game", async () => {
   const app = dashboard();
   app.switchUser();
   app.resolve(unauthorized);
   await app.ready;
-  app.element("hm-year-select").value = "2024";
+  app.element("hm-year").textContent = "2026 年";
   app.element("hm-game").value = "other";
   await app.run(`
     selectedYear = 2026;
@@ -180,7 +180,8 @@ test("a failed calendar request restores the displayed year and game", async () 
     api = async () => { throw new Error("offline"); };
     loadOverview("all", { year: 2024, gameId: "other" });
   `);
-  assert.equal(app.element("hm-year-select").value, "2026");
+  assert.equal(app.run("selectedYear"), 2026);
+  assert.equal(app.element("hm-year").textContent, "2026 年");
   assert.equal(app.element("hm-game").value, "current");
   assert.match(app.element("hm-status").textContent, /无法读取 2024/);
 });

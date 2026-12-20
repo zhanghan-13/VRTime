@@ -113,9 +113,8 @@ footer { text-align:center; padding:0 12px; line-height:1.9 }
 .recent .calendar-metrics { font-size:13px }
 .recent .game-picker { max-width:min(225px,100%) }
 .year-switch { border:1px solid var(--line); border-radius:10px }
-.year-switch button,.year-switch select { background:transparent; color:var(--ink); cursor:pointer; border:0; min-height:36px }
-.year-switch select { padding:0 4px; font:inherit; font-size:14px; font-weight:600; border-radius:6px }
-.year-switch button { width:36px; padding:0; border-radius:9px }
+.year-switch .year-value { padding:0 4px; white-space:nowrap; font-size:14px; font-weight:600 }
+.year-switch button { background:transparent; color:var(--ink); border:0; min-height:36px; width:36px; padding:0; border-radius:9px }
 .year-switch button:disabled { cursor:default; opacity:.28 }
 .year-switch button::after { content:""; width:7px; height:7px; border:solid currentColor; border-width:0 2px 2px 0; transform:rotate(-45deg) }
 .year-switch .year-prev::after { transform:rotate(135deg) }
@@ -141,7 +140,7 @@ footer { text-align:center; padding:0 12px; line-height:1.9 }
 @media(max-width:820px) {
   .annual .calendar { min-width:calc(30px + var(--weeks) * 24px) }
   .annual .cell { border-radius:6px; padding:2px }
-  .year-switch button,.year-switch select,.game-picker { min-height:42px }
+  .year-switch button,.game-picker { min-height:42px }
   .year-switch button { width:40px }
 }
 @media(pointer:coarse) { .calendar { --step:25px } .day-head button,.rank-nav button { min-height:43px; width:43px } }
@@ -165,7 +164,6 @@ footer { text-align:center; padding:0 12px; line-height:1.9 }
   .play-note,.rank-title .muted,.rank-page { font-size:12px }
   .rank-title { gap:6px }
   .annual + .columns .rank-info b { font-size:13px }
-  .year-switch select { padding:0 1px }
   .day-head { gap:6px }
   .day-head h3 { font-size:14px; overflow-wrap:anywhere }
   .day .actions { margin-left:auto }

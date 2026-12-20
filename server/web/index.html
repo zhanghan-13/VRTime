@@ -118,11 +118,11 @@
     #hm-status:not(:empty) { margin: 0 0 10px; }
     #hm-year { flex-shrink: 0; font-size: 14px; font-weight: 600; }
     .year-switch { display: flex; align-items: center; border: 1px solid #2b374c; border-radius: 7px; background: var(--panel-alt); }
-    .year-switch button, .year-switch select {
-      background: transparent; border: 0; color: inherit; font: inherit; color-scheme: dark;
-      padding: 0 2px; min-height: 32px; border-radius: 6px; cursor: pointer;
+    .year-switch .year-value { padding: 0 4px; white-space: nowrap; }
+    .year-switch button {
+      background: transparent; border: 0; color: inherit; font: 22px/1 Arial;
+      width: 32px; padding: 0; min-height: 32px; border-radius: 6px; cursor: pointer;
     }
-    .year-switch button { width: 32px; font: 22px/1 Arial; }
     .year-switch button:disabled { opacity: .3; cursor: default; }
     .year-switch button:enabled:hover { background: #223045; color: var(--accent); }
     #hm-game {
@@ -134,7 +134,7 @@
     @container (max-width: 660px) {
       .heatmap-tools { width: 100%; justify-content: space-between; gap: 8px; }
       #hm-game { flex: 1; min-height: 40px; }
-      .year-switch button, .year-switch select { min-height: 38px; }
+      .year-switch button { min-height: 38px; }
     }
     .heatmap-scroll {
       --cell-size: 21px; --cell-gap: 4px;
@@ -390,7 +390,7 @@
         </div>
         <div class="heatmap-tools">
           <select id="hm-game" aria-label="选择游戏" hidden></select>
-          <div id="hm-year"></div>
+          <div id="hm-year" aria-live="polite"></div>
         </div>
       </div>
       <div id="hm-status" class="muted" role="status"></div>
@@ -1011,8 +1011,6 @@
       } catch (e) {
         if (request !== overviewRequest) return;
         gamePicker.value = selectedGame;
-        const picker = document.getElementById("hm-year-select");
-        if (picker) picker.value = String(selectedYear);
         if (selection) {
           calendarStatus.textContent = `无法读取 ${year} 年的记录，请重新选择。`;
           return;
@@ -1032,20 +1030,17 @@
         yearSlot.className = "year-switch";
         yearSlot.innerHTML = `
           <button class="year-prev" aria-label="上一年">‹</button>
-          <select id="hm-year-select" aria-label="选择年份"></select>
+          <span class="year-value"></span>
           <button class="year-next" aria-label="下一年">›</button>`;
       }
-      const [prev, picker, next] = yearSlot.children;
-      picker.replaceChildren();
-      for (const year of years) picker.add(new Option(`${year} 年`, year));
-      picker.value = String(selectedYear);
+      const [prev, label, next] = yearSlot.children;
+      label.textContent = `${selectedYear} 年`;
       const index = years.indexOf(selectedYear);
       prev.disabled = index < 0 || index === years.length - 1;
       next.disabled = index <= 0;
       const change = year => loadOverview(mode, { year, gameId: selectedGame });
       prev.onclick = () => change(years[index + 1]);
       next.onclick = () => change(years[index - 1]);
-      picker.onchange = () => change(Number(picker.value));
     }
 
     function setupHeatmap(data, gameId) {

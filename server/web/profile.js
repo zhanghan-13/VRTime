@@ -347,6 +347,7 @@ window.VRView = (() => {
     const games = add(header, 'select', 'game-picker');
     games.setAttribute('aria-label', '选择游戏');
     const yearSlot = add(header, 'div', 'year-slot');
+    yearSlot.setAttribute('aria-live', 'polite');
     const status = add(panel, 'div', 'year-status');
     status.setAttribute('role', 'status');
     const view = add(panel, 'div', 'year-view');
@@ -362,19 +363,15 @@ window.VRView = (() => {
       if (years.length < 2) return;
       const controls = add(yearSlot, 'div', 'year-switch');
       const prev = add(controls, 'button', 'year-prev');
-      const picker = add(controls, 'select');
+      add(controls, 'span', 'year-value', data.year + ' 年');
       const next = add(controls, 'button', 'year-next');
       prev.setAttribute('aria-label', '上一年');
-      picker.setAttribute('aria-label', '选择年份');
       next.setAttribute('aria-label', '下一年');
-      for (const y of years) picker.add(new Option(y+' 年', y));
-      picker.value = String(data.year);
       const index = years.indexOf(data.year);
       prev.disabled = index < 0 || index === years.length - 1;
       next.disabled = index <= 0;
       prev.onclick = () => change(currentGame, years[index + 1]);
       next.onclick = () => change(currentGame, years[index - 1]);
-      picker.onchange = () => change(currentGame, Number(picker.value));
     }
 
     function draw(id) {

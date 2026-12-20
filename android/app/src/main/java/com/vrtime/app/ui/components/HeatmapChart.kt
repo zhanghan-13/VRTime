@@ -144,7 +144,6 @@ private fun YearPicker(calendar: PlayCalendar, onSelect: (Int) -> Unit) {
     val years = calendar.years
     if (years.size < 2) return
     val index = years.indexOf(calendar.year)
-    var expanded by remember(years) { mutableStateOf(false) }
     Surface(
         shape = RoundedCornerShape(9.dp), color = VRColors.SurfaceAlt,
         border = BorderStroke(1.dp, VRColors.Border)
@@ -153,32 +152,12 @@ private fun YearPicker(calendar: PlayCalendar, onSelect: (Int) -> Unit) {
             IconButton(enabled = index < years.lastIndex, onClick = { onSelect(years[index + 1]) }) {
                 Icon(VRIcons.ChevronDown, "上一年", Modifier.size(20.dp).rotate(90f))
             }
-            Box {
-                Row(
-                    Modifier.heightIn(min = 48.dp).clickable { expanded = true }.padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    Text("${calendar.year} 年", fontSize = 13.sp, color = VRColors.TextPrimary)
-                    Icon(VRIcons.ChevronDown, "选择年份", Modifier.size(16.dp), tint = VRColors.TextSecondary)
-                }
-                DropdownMenu(
-                    expanded = expanded, onDismissRequest = { expanded = false },
-                    modifier = Modifier.heightIn(max = 308.dp), containerColor = VRColors.SurfaceElevated
-                ) {
-                    years.forEach { year ->
-                        val active = year == calendar.year
-                        DropdownMenuItem(
-                            text = { Text("$year 年", color = if (active) VRColors.Emerald else VRColors.TextPrimary) },
-                            modifier = Modifier.semantics { selected = active },
-                            onClick = {
-                                expanded = false
-                                onSelect(year)
-                            }
-                        )
-                    }
-                }
-            }
+            Text(
+                "${calendar.year} 年",
+                modifier = Modifier.padding(horizontal = 6.dp),
+                fontSize = 13.sp,
+                color = VRColors.TextPrimary
+            )
             IconButton(enabled = index > 0, onClick = { onSelect(years[index - 1]) }) {
                 Icon(VRIcons.ChevronDown, "下一年", Modifier.size(20.dp).rotate(-90f))
             }

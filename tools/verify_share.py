@@ -164,14 +164,17 @@ def check_private_years(page, *, dashboard):
     panel = page.locator(".heatmap-box" if dashboard else ".annual")
     cells = panel.locator("#hm-grid .cell" if dashboard else ".calendar .cell")
     details = page.locator("#day-list" if dashboard else ".day-body")
-    years = panel.get_by_label("选择年份")
+    year = panel.locator(".year-switch .year-value")
     games = panel.get_by_label("选择游戏")
-    expect(years).to_have_value("2026")
-    assert years.locator("option").evaluate_all("opts => opts.map(o => o.value)") == ["2026", "2012"]
+    expect(year).to_have_text("2026 年")
+    expect(panel.locator(".year-switch select")).to_have_count(0)
+    expect(panel.locator(".year-switch button")).to_have_count(2)
+    expect(panel.get_by_role("button", name="下一年")).to_be_disabled()
     expect(cells).to_have_count(365)
     expect(panel.locator('[aria-label^="2026-12-21"]')).to_be_disabled()
     panel.get_by_role("button", name="上一年").click()
-    expect(years).to_have_value("2012")
+    expect(year).to_have_text("2012 年")
+    expect(panel.get_by_role("button", name="上一年")).to_be_disabled()
     expect(cells).to_have_count(366)
     expect(details).to_contain_text("Leap")
     expect(panel.locator('[aria-label^="2012-02-29"]')).to_have_attribute("aria-pressed", "true")
@@ -182,10 +185,10 @@ def check_private_years(page, *, dashboard):
     expect(panel.locator(".year-label")).to_contain_text("2026")
     expect(details).to_contain_text("Trail")
     games.select_option(label="全部游戏")
-    years.select_option("2012")
+    panel.get_by_role("button", name="上一年").click()
     expect(details).to_contain_text("Leap")
     panel.get_by_role("button", name="下一年").click()
-    expect(years).to_have_value("2026")
+    expect(year).to_have_text("2026 年")
     expect(details).to_contain_text("<b>Game</b>")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
@@ -318,10 +321,12 @@ def main():
         assert viewer.locator("h1").inner_text() == "旅行者"
         assert viewer.locator(".rank-game strong").first.inner_text() == "<b>Game</b>"
         assert viewer.evaluate("localStorage.length") == 0
-        years = viewer.locator('select[aria-label="选择年份"]')
+        year = viewer.locator(".year-switch .year-value")
         games = viewer.locator('select[aria-label="选择游戏"]')
-        assert years.input_value() == "2026"
-        assert years.locator("option").evaluate_all("opts => opts.map(o => o.value)") == ["2026", "2012"]
+        expect(year).to_have_text("2026 年")
+        expect(viewer.locator(".year-switch select")).to_have_count(0)
+        expect(viewer.locator(".year-switch button")).to_have_count(2)
+        expect(viewer.get_by_role("button", name="下一年")).to_be_disabled()
         viewer.click('.play-day[data-date="2026-12-19"] button.play-summary')
         games.select_option(label="Leap")
         expect(viewer.locator(".year-label")).to_contain_text("2012")
@@ -334,11 +339,12 @@ def main():
         assert viewer.locator(".metric strong").nth(1).inner_text() == "3 天"
         assert viewer.url == link
         games.select_option(label="<b>Game</b>")
-        years.select_option("2012")
+        expect(year).to_have_text("2012 年")
+        expect(viewer.get_by_role("button", name="上一年")).to_be_disabled()
         expect(viewer.locator(".day-body strong")).to_have_text(["<b>Game</b>"])
         viewer.get_by_role("button", name="下一年").click()
         viewer.wait_for_selector('[aria-label^="2026-12-20"][aria-pressed=true]')
-        assert years.input_value() == "2026"
+        expect(year).to_have_text("2026 年")
         assert games.locator("option:checked").inner_text() == "<b>Game</b>"
         viewer.get_by_role("button", name="上一年").click()
         viewer.wait_for_selector('[aria-label^="2012-02-29"][aria-pressed=true]')
