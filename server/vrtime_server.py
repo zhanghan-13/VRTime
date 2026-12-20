@@ -34,6 +34,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -57,6 +58,7 @@ FIRST_PROFILE_YEAR = 1970  # Synced session timestamps are positive Unix millise
 WEB_ASSETS = {
     "profile.css": "text/css", "mobile.css": "text/css",
     "profile.js": "text/javascript", "mobile.js": "text/javascript",
+    "headset.js": "text/javascript", "headset.css": "text/css",
     "leaderboard.js": "text/javascript", "leaderboard.css": "text/css",
     "share.js": "text/javascript",
     "sw.js": "text/javascript", "icon.svg": "image/svg+xml",
@@ -1998,6 +2000,7 @@ class VRTimeStore:
         platform: str = "all",
         category: str = "all",
         user_id: str = LEGACY_USER_ID,
+        *, include_recent: bool = False,
     ) -> list[dict[str, Any]]:
         """
         Return cross-platform unified app stats:
@@ -2005,13 +2008,14 @@ class VRTimeStore:
         built-in cross-platform catalog, and normalized title matching, and avoids double-counting
         streaming transport sessions already covered by concrete PCVR games.
         """
-        return self._rank_apps(*self._stats_data(user_id, platform, category))
+        return self._rank_apps(*self._stats_data(user_id, platform, category), include_recent=include_recent)
 
     @staticmethod
     def _rank_apps(
         effective_sessions: list[dict[str, Any]], effective_baselines: list[dict[str, Any]],
         custom_aliases: dict[str, tuple[str, str]],
         daily_ms: dict[str, dict[str, int]] | None = None,
+        *, include_recent: bool = False,
     ) -> list[dict[str, Any]]:
         resolve_group = _game_resolver(custom_aliases)
         merged: dict[str, dict[str, Any]] = {}
@@ -2039,6 +2043,8 @@ class VRTimeStore:
                     "lastDate": "",
                     "isCustomMerged": is_custom,
                 }
+                if include_recent:
+                    merged[cid]["recentSessions"] = deque(maxlen=8)
             cur = merged[cid]
             if pkg not in cur["packages"]:
                 cur["packages"].append(pkg)
@@ -2052,6 +2058,9 @@ class VRTimeStore:
             cid, cname, is_custom = resolve_group(pkg, s["appName"])
             cat = s["category"]
             cur = ensure_bucket(cid, pkg, cname, cat, is_custom)
+            if include_recent:
+                # _stats_data reads oldest first. Keep the newest entries after merging platforms.
+                cur["recentSessions"].appendleft(s)
             exact_ms = int(s["durationMs"])
             cur["exactMs"] += exact_ms
             cur["totalMs"] += exact_ms
@@ -2102,6 +2111,9 @@ class VRTimeStore:
 
         results: list[dict[str, Any]] = []
         for cur in merged.values():
+            if include_recent:
+                fields = ("localDate", "startTimeMs", "endTimeMs", "durationMs", "deviceName", "platform")
+                cur["recentSessions"] = [{k: s[k] for k in fields} for s in cur["recentSessions"]]
             plat_count = sum(1 for v in (cur["questMs"], cur["picoMs"], cur["pcvrMs"], cur["androidMs"]) if v > 0)
             cur["platformCount"] = plat_count
             if not cur["lastDate"]:
@@ -2620,7 +2632,7 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, result)
             return
 
-        if path in {"/", "/index.html"}:
+        if path in {"/", "/index.html", "/headset", "/headset/"}:
             self._send_web_file("index.html")
             return
 
@@ -2775,10 +2787,12 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/v1/stats/apps":
                 platform = (qs.get("platform") or ["all"])[0]
                 category = (qs.get("category") or ["all"])[0]
-                self._send_json(
-                    HTTPStatus.OK,
-                    {"apps": self.server.store.get_apps(platform=platform, category=category, user_id=uid)},
-                )
+                recent = qs.get("recent") == ["1"]
+                apps = self.server.store.get_apps(platform, category, uid, include_recent=recent)
+                result = {"apps": apps}
+                if recent:
+                    result["tzOffsetMinutes"] = self.server.store.tz_offset_minutes
+                self._send_json(HTTPStatus.OK, result)
             elif path == "/api/v1/devices":
                 self._send_json(HTTPStatus.OK, {"devices": self.server.store.list_devices(user_id=uid)})
             elif path == "/api/v1/pcvr/watcher":

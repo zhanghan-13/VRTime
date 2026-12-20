@@ -8,6 +8,17 @@
   <link rel="icon" href="/assets/icon.svg" type="image/svg+xml" sizes="any">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
   <link rel="stylesheet" href="/assets/mobile.css">
+  <script type="text/javascript">
+    window.isHeadsetView = /^\/headset\/?$/.test(window.location.pathname);
+    if (window.isHeadsetView) {
+      document.title = "VRTime · 头显版";
+      document.documentElement.classList.add("headset");
+      const style = document.createElement("link");
+      style.rel = "stylesheet";
+      style.href = "/assets/headset.css";
+      document.head.append(style);
+    }
+  </script>
   <script src="/assets/profile.js" defer></script>
   <script src="/assets/share.js"></script>
   <style>
@@ -301,6 +312,7 @@
         <button class="btn" id="btn-export-csv">导出 CSV</button>
         <a href="/leaderboard/" class="btn">排行榜</a>
         <a href="/mobile/" class="btn">手机版</a>
+        <a href="/headset/" class="btn">头显版</a>
         <a href="https://github.com/zhanghan-13/VRTime" target="_blank" rel="noopener" class="btn">GitHub</a>
         <button class="btn btn-primary" id="btn-refresh">刷新</button>
       </div>
@@ -463,6 +475,7 @@
 
   <script>
     const gamePicker = document.getElementById("hm-game");
+    let headset = null;
     let mode = "all";
     let selectedDate = "";
     let authTab = "login";
@@ -520,6 +533,7 @@
       const el = document.getElementById("status-msg");
       el.textContent = msg;
       el.style.color = isErr ? "#f87171" : "#39d353";
+      headset?.status(isErr);
     }
 
     async function api(path, opts = {}) {
@@ -584,10 +598,13 @@
     }
 
     function resetDashboard() {
+      headset?.reset();
       window.VRShare?.close();
       ++overviewRequest;
       ++dayRequest;
       closeModal("game-modal");
+      document.getElementById("gm-title").textContent = "游戏详情";
+      document.getElementById("gm-body").innerHTML = "";
       allAppsCache = [];
       dayGroupsCache = [];
       document.getElementById("devices-line").textContent = "Meta Quest · PICO · PCVR 跨平台多端同步";
@@ -782,7 +799,10 @@
       const g = dayGroupsCache[idx];
       if (!g) return;
       const appIdx = allAppsCache.findIndex(a => a.canonicalId === g.canonicalId);
-      if (appIdx >= 0) openGameModal(appIdx);
+      if (appIdx >= 0) {
+        if (headset) headset.openApp(appIdx);
+        else openGameModal(appIdx);
+      }
     }
 
     async function loadDay(dateStr) {
@@ -916,13 +936,14 @@
         const params = queryParams(filter);
         const [data, appsRes] = await Promise.all([
           api(`/api/v1/stats/overview?days=182&${params}`),
-          api(`/api/v1/stats/apps?${params}`)
+          api(`/api/v1/stats/apps?${params}${headset ? "&recent=1" : ""}`)
         ]);
         if (request !== overviewRequest) return;
         // Keep day requests on the displayed platform until its replacement arrives.
         mode = filter;
         document.querySelectorAll("#filter-seg button").forEach(b => b.classList.toggle("active", b.dataset.mode === mode));
         allAppsCache = appsRes.apps || [];
+        headset?.update(data, appsRes.tzOffsetMinutes);
         setStatus(`已同步 ${data.devices.length} 台设备 · 共 ${allAppsCache.length} 款游戏/应用`);
         document.getElementById("devices-line").textContent = data.devices.length
           ? "已绑定设备：" + data.devices.map(d => d.deviceName).join(" · ")
@@ -1037,6 +1058,7 @@
     }
 
     function renderApps(apps) {
+      if (headset) return headset.renderTop(apps);
       const el = document.getElementById("apps-list");
       if (!apps.length) {
         el.innerHTML = `<div class="empty">当前筛选下暂无游戏数据。请在头显上登录同一账号同步记录，或导入 JSON 备份。</div>`;
@@ -1301,13 +1323,21 @@
       }
     };
 
-    fetch("/api/v1/emulator/status").then(r => r.json()).then(st => {
-      if (st && st.enabled) {
-        document.getElementById("btn-emu-link").style.display = "inline-block";
-      }
-    }).catch(() => {});
-
     (async () => {
+      if (window.isHeadsetView) {
+        try {
+          const { mountHeadset } = await import("/assets/headset.js");
+          headset = mountHeadset();
+        } catch {
+          document.body.innerHTML = '<div class="layout"><p>头显版加载失败，请刷新重试。</p><a href="/" class="btn">返回网页版</a></div>';
+          document.documentElement.classList.remove("headset");
+          return;
+        }
+      } else {
+        fetch("/api/v1/emulator/status").then(r => r.json()).then(st => {
+          if (st?.enabled) document.getElementById("btn-emu-link").style.display = "inline-block";
+        }).catch(() => {});
+      }
       await loadOverview();
       await refreshWatcherBadge();
     })();

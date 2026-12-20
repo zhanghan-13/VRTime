@@ -73,7 +73,10 @@ node --test server/test_web.cjs
 ```powershell
 python -m pip install playwright pillow zxing-cpp
 python -B tools/verify_share.py
+python -B tools/verify_headset_web.py
 ```
+
+头显版测试使用临时账号从 Web 看板进入 `/headset/`，检查登录复用、热力图、游戏详情、排序、窄屏导航和退出登录。无需连接头显。
 
 ## 分享地址
 
