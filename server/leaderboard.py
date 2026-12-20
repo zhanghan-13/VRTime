@@ -76,7 +76,7 @@ def build_leaderboard(store, participants, game_id=None):
         return key
 
     for uid in names:
-        sessions, baselines, aliases = store._stats_data(uid, public_until=today)
+        sessions, baselines, aliases = store._stats_data(uid, public_until=today, for_sharing=True)
         overview = store._overview_stats(sessions, baselines, 182, today)
         total = overview["summary"]["totalMs"]
         if total <= 0:

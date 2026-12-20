@@ -51,6 +51,7 @@ internal class ShareSettings(
 }
 
 internal data class RankedApp(val name: String, val totalMs: Long)
+internal data class GameVisibility(val id: String, val name: String, val hidden: Boolean)
 
 internal class ShareCardData(
     val today: LocalDate,

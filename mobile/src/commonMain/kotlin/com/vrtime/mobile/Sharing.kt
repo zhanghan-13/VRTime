@@ -2,6 +2,9 @@ package com.vrtime.mobile
 
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -16,6 +19,7 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -28,13 +32,14 @@ internal fun SharingPanel(state: State) {
     val qr = state.qr
     val layer = rememberGraphicsLayer()
     val full = Modifier.fillMaxWidth()
-    if (!state.shareLoaded || profile == null) {
+    if (!state.shareLoaded) {
         if (!state.working) TextButton({ state.goTo(Page.Share) }) { Text("重试") }
         return
     }
     var nickname by remember(share) { mutableStateOf(share?.nickname.orEmpty()) }
     var times by remember(share) { mutableStateOf(share?.times == true) }
     var confirmation by remember { mutableStateOf("") }
+    var choosing by remember { mutableStateOf(false) }
     val ready = !state.working
     val changed = share == null || nickname.trim() != share.nickname || times != share.times
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -44,7 +49,7 @@ internal fun SharingPanel(state: State) {
                 Text("二维码指向本机，其他设备扫码无法打开。请为服务端配置访客可访问的 VRTIME_PUBLIC_URL。", color = MaterialTheme.colorScheme.error)
             }
             val link = share.link
-            if (qr != null) {
+            if (qr != null && profile != null) {
                 Box(full.drawWithContent {
                     layer.record { this@drawWithContent.drawContent() }
                     drawLayer(layer)
@@ -55,11 +60,11 @@ internal fun SharingPanel(state: State) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(onClick = {
                     state.runTask { state.device.shareCard(layer.toImageBitmap()) }
-                }, enabled = ready && qr != null, modifier = Modifier.weight(1f)) { Text("分享图片") }
+                }, enabled = ready && qr != null && profile != null, modifier = Modifier.weight(1f)) { Text("分享图片") }
                 OutlinedButton(onClick = {
                     state.device.copyLink(link)
                     state.message = "链接已复制"
-                }, enabled = ready, modifier = Modifier.weight(1f)) { Text("复制链接") }
+                }, enabled = ready && state.visibility != null, modifier = Modifier.weight(1f)) { Text("复制链接") }
             }
             SelectionContainer { Label(link) }
             HorizontalDivider()
@@ -76,18 +81,70 @@ internal fun SharingPanel(state: State) {
             }
             Switch(checked = times, onCheckedChange = { times = it }, enabled = ready)
         }
+        OutlinedButton(onClick = {
+            choosing = true
+            if (state.visibility == null) state.updateVisibility()
+        }, modifier = full, enabled = ready) {
+            Text(state.visibility?.let { "隐藏游戏 · 已隐藏 ${it.count { game -> game.hidden }} 款" } ?: "隐藏游戏 · 重新读取")
+        }
         Button(onClick = { state.save(nickname, times, false) }, modifier = full,
-            enabled = ready && changed && nickname.isNotBlank()) {
+            enabled = ready && changed && nickname.isNotBlank() && profile != null) {
             Text(if (share == null) "开启分享并生成卡片" else "保存分享设置")
         }
         if (share != null) {
             Row(full, horizontalArrangement = Arrangement.SpaceBetween) {
-                TextButton(onClick = { confirmation = "更换链接" }, enabled = ready && !changed) { Text("更换链接") }
+                TextButton(onClick = { confirmation = "更换链接" },
+                    enabled = ready && !changed && state.visibility != null) { Text("更换链接") }
                 TextButton(onClick = { confirmation = "关闭分享" }, enabled = ready) {
                     Text("关闭分享", color = MaterialTheme.colorScheme.error)
                 }
             }
         }
+    }
+    if (choosing) {
+        var query by remember { mutableStateOf("") }
+        val choices = state.visibility?.filter { it.name.contains(query.trim(), ignoreCase = true) }
+        AlertDialog(
+            onDismissRequest = { if (ready) choosing = false },
+            title = { Text("隐藏游戏") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("勾选后立即保存。只有你能看到这些游戏，访客主页、分享卡和公开榜的时长及明细都会排除它们。")
+                    when {
+                        choices == null -> if (ready) {
+                            Text("无法确认隐藏设置，请重新读取或检查服务版本。", color = MaterialTheme.colorScheme.error)
+                            TextButton(onClick = { state.updateVisibility() }) { Text("重新读取") }
+                        }
+                        state.visibility.isNullOrEmpty() -> Text("还没有同步的游戏")
+                        else -> {
+                            OutlinedTextField(query, { query = it }, label = { Text("搜索游戏") },
+                                singleLine = true, modifier = full)
+                            if (choices.isEmpty()) Text("未找到匹配的游戏")
+                            LazyColumn(Modifier.heightIn(max = 300.dp)) {
+                                items(choices, key = { it.id }) { game ->
+                                    Row(
+                                        full.heightIn(min = 48.dp)
+                                            .toggleable(game.hidden, enabled = ready, role = Role.Checkbox) {
+                                                state.updateVisibility(game.copy(hidden = it))
+                                            },
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Checkbox(game.hidden, onCheckedChange = null, enabled = ready)
+                                        Text(game.name)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { choosing = false }, enabled = ready) {
+                    Text(if (ready) "完成" else "正在处理…")
+                }
+            }
+        )
     }
     if (confirmation.isNotEmpty()) {
         AlertDialog(onDismissRequest = { confirmation = "" }, title = { Text(confirmation) },

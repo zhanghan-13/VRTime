@@ -1,5 +1,5 @@
 /* The dialog is also loaded by the dark desktop dashboard. */
-dialog.vr-share { box-sizing:border-box; background:white; border:none; border-radius:22px; padding:23px; max-width:calc(100% - 26px); width:775px; color:#102d31; font:15px/1.55 system-ui,"Microsoft YaHei",sans-serif; max-height:90vh; max-height:90dvh; overscroll-behavior:contain }
+dialog.vr-share { color-scheme:light; box-sizing:border-box; background:white; border:none; border-radius:22px; padding:23px; max-width:calc(100% - 26px); width:775px; color:#102d31; font:15px/1.55 system-ui,"Microsoft YaHei",sans-serif; max-height:90vh; max-height:90dvh; overscroll-behavior:contain }
 .vr-share::backdrop { background:#031820b5 }
 .vr-share * { box-sizing:border-box }
 .vr-share [hidden] { display:none!important }
@@ -14,7 +14,7 @@ dialog.vr-share { box-sizing:border-box; background:white; border:none; border-r
 .vr-share label { font-size:14px; font-weight:600 }
 .vr-share input:not([type=checkbox]) { width:100%; display:block; padding:9px 11px; margin-top:7px; font:16px system-ui,sans-serif; background:white; color:#102d31; border:1px solid #ceded6; border-radius:10px }
 .vr-share .vs-check { margin:14px 0; cursor:pointer }
-.vr-share input[type=checkbox] { accent-color:#007655; width:18px; height:18px; margin:0 }
+.vr-share input[type=checkbox] { accent-color:#007655; width:18px; height:18px; flex-shrink:0; margin:0 }
 .vr-share p { color:#526b6a; font-size:13px; margin:10px 0 }
 .vr-share p.vs-warning { color:#8a5200 }
 .vr-share .vs-enabled { padding-bottom:16px; border-bottom:1px solid #dfe9e4; margin-bottom:14px }
@@ -32,6 +32,17 @@ dialog.vr-share { box-sizing:border-box; background:white; border:none; border-r
 .vr-share .vs-stop { color:#b53d3d }
 .vr-share button:disabled { opacity:.6; cursor:default }
 .vr-share .vs-close { font:24px/1 Arial; width:42px; min-height:42px; border-radius:50% }
+.vr-share .vs-privacy { justify-content:space-between; padding:0 13px }
+.vr-share .vs-privacy span,.vr-share .vs-result { font-size:13px; color:#007655; font-weight:500 }
+.vr-share .vs-privacy span::after { content:"›"; font-size:19px; margin-left:9px; vertical-align:-1px }
+dialog.vr-share.vs-editing { width:470px }
+.vr-share .vs-games .vs-caption { margin:14px 0 8px }
+.vr-share .vs-games fieldset { max-height:42vh; max-height:42dvh; overflow:auto; overscroll-behavior:contain }
+.vr-share .vs-games label { display:flex; align-items:center; gap:12px; min-height:46px; padding:8px 10px; border-radius:9px; overflow-wrap:anywhere; cursor:pointer }
+.vr-share .vs-games label:has(:checked) { color:#006951; background:#e3f5ed }
+.vr-share .vs-games label:focus-within { outline:2px solid #007655; outline-offset:-2px }
+.vr-share .vs-back { background:#007655; color:white; margin-top:16px }
+.vr-share .vs-empty { text-align:center; padding:16px 0 }
 .vr-share fieldset:disabled { opacity:.6 }
 .vr-share button:active,.vr-share a:active { transform:scale(.98) }
 @media(hover:hover) and (pointer:fine) { .vr-share button:hover,.vr-share a:hover { border-color:#007655 } }

@@ -48,6 +48,8 @@ internal class State(val device: Device, private val scope: CoroutineScope) {
         private set
     var sharing by mutableStateOf<Sharing?>(null)
         private set
+    var visibility by mutableStateOf<List<GameVisibility>?>(null)
+        private set
     var shareLoaded by mutableStateOf(false)
         private set
     var qr by mutableStateOf<ImageBitmap?>(null)
@@ -71,6 +73,7 @@ internal class State(val device: Device, private val scope: CoroutineScope) {
     private fun clearShare() {
         cardProfile = null
         sharing = null
+        visibility = null
         shareLoaded = false
         qr = null
     }
@@ -175,13 +178,31 @@ internal class State(val device: Device, private val scope: CoroutineScope) {
     }
 
     private suspend fun loadShare(active: Client, name: String? = null, times: Boolean = false, rotate: Boolean = false) {
-        if (cardProfile == null) cardProfile = active.profile()
+        cardProfile = null
         val settings = active.sharing(name, times, rotate)
         sharing = settings
         qr = null
         shareLoaded = true
         if (name != null) message = if (rotate) "旧链接已经失效" else "已保存分享设置"
+        // Keep link management available even if the server predates game visibility.
+        visibility = null
+        visibility = active.shareVisibility()
+        cardProfile = active.profile()
         if (settings != null) qr = active.qr(settings)
+    }
+
+    fun updateVisibility(change: GameVisibility? = null) = runTask {
+        val active = checkNotNull(client)
+        // A lost response may still mean the server saved the change.
+        cardProfile = null
+        try {
+            visibility = active.shareVisibility(change)
+        } catch (e: Exception) {
+            visibility = null
+            throw e
+        }
+        cardProfile = active.profile()
+        if (qr == null) sharing?.let { qr = active.qr(it) }
     }
 
     fun save(name: String, times: Boolean, rotate: Boolean) = runTask {

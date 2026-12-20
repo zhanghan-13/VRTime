@@ -48,7 +48,7 @@ window.VRShare = (() => {
     }
     block(66,866,948,2,0,'#36595b');
     label('最常玩',66,946,35,muted);
-    if (!data.apps.length) label('还没有云端记录',66,1050,36);
+    if (!data.apps.length) label('暂无游玩记录',66,1050,36);
     data.apps.slice(0,3).forEach((app,i)=>{
       const y = 1038+i*87;
       label('0'+(i+1),66,y,30,green,650);
@@ -88,7 +88,7 @@ window.VRShare = (() => {
     modal.className = 'vr-share';
     modal.setAttribute('aria-labelledby','vr-share-title');
     modal.innerHTML = `
-      <div class="vs-head"><h2 id="vr-share-title">分享我的 VR 时光</h2>
+      <div class="vs-head"><h2 id="vr-share-title" tabindex="-1">分享我的 VR 时光</h2>
         <button type="button" aria-label="关闭" class="vs-close">×</button></div>
       <div class="vs-grid">
         <div class="vs-image"><img hidden alt="VRTime 分享海报预览"><span>正在生成预览…</span></div>
@@ -110,6 +110,7 @@ window.VRShare = (() => {
             <p>持有链接的人可查看昵称、游戏时长和历年日历。主页随同步更新，海报保留近 26 周。</p>
             <label class="vs-check"><input type="checkbox" name="times">同时公开每次游玩的起止时刻和平台</label>
             <label class="vs-check"><input type="checkbox" name="listed">参加公开排行榜，展示昵称、总时长和各游戏时长</label>
+            <button class="vs-privacy" type="button">隐藏游戏<span>正在读取…</span></button>
             <p class="vs-warning" hidden></p>
             <div class="vs-pair">
               <button class="vs-save" type="submit">开启并生成海报</button>
@@ -123,13 +124,25 @@ window.VRShare = (() => {
           </fieldset>
           <p class="vs-notice" role="status"></p>
         </form>
-      </div>`;
+      </div>
+      <section class="vs-games" hidden>
+        <p>勾选的游戏仅自己可见。访客主页、分享海报和公开排行榜会隐藏游戏明细，公开总时长也会扣除相应时间。</p>
+        <input type="search" placeholder="搜索游戏名称" aria-label="搜索游戏名称" autocomplete="off">
+        <div class="vs-caption">
+          <span class="vs-count"></span>
+          <span class="vs-result" role="status"></span>
+        </div>
+        <fieldset aria-label="选择要隐藏的游戏"></fieldset>
+        <p class="vs-empty" hidden></p>
+        <button class="vs-reload" type="button" hidden>重新读取</button>
+        <button class="vs-back" type="button">返回分享设置</button>
+      </section>`;
     const $ = sel => modal.querySelector(sel);
-    const form = $('form'), fieldset = $('fieldset'), status = $('.vs-status'), notice = $('.vs-notice');
+    const form = $('form'), fieldset = $('form fieldset'), status = $('.vs-status'), notice = $('.vs-notice');
     const name = form.elements.nickname, times = form.elements.times, listed = form.elements.listed, image = $('img');
     const input = $('.vs-link'), retry = $('.vs-retry'), download = $('.vs-download');
     const alive = () => dialog === modal && modal.open;
-    let profile, settings, url, file;
+    let profile, settings, url, file, posterVersion = 0, visibilityReady = false;
     $('.vs-close').onclick = close;
     modal.oncancel = close;
     document.body.append(modal); modal.showModal();
@@ -162,14 +175,25 @@ window.VRShare = (() => {
         return bitmap;
       } finally { URL.revokeObjectURL(src); }
     }
+    // Discard both the downloadable image and any in-flight render from before a privacy edit.
+    function clearPoster() {
+      ++posterVersion;
+      profile = file = null;
+      image.hidden = $('.vs-send').hidden = download.hidden = true;
+      image.removeAttribute('src');
+      download.removeAttribute('href');
+      retry.hidden = false;
+      retry.disabled = true;
+    }
     // A slow or failed QR request must never block opening, copying or revoking the link.
     async function preview(current) {
+      const version = ++posterVersion;
       retry.disabled = true;
       retry.textContent = '生成海报中…';
       $('.vs-image span').textContent = '正在生成预览…';
       try {
         const [data, qr] = await Promise.all([profile || request('me/profile'), current.enabled && loadQr(current)]);
-        if (!alive() || current !== settings) return;
+        if (!alive() || version !== posterVersion) return;
         profile = data;
         const png = poster(data,current.enabled ? current.displayName : name.value.trim() || 'VR 玩家',qr);
         image.src = png; image.hidden = false;
@@ -183,12 +207,93 @@ window.VRShare = (() => {
           $('.vs-send').hidden = false;
         }
       } catch {
-        if (!alive() || current !== settings) return;
+        if (!alive() || version !== posterVersion) return;
         $('.vs-image span').textContent = '海报预览暂不可用';
         retry.disabled = false;
         retry.textContent = '重新生成海报';
       }
     }
+    const privacy = $('.vs-privacy'), games = $('.vs-games'), search = $('.vs-games input');
+    const choices = $('.vs-games fieldset'), result = $('.vs-result'), empty = $('.vs-empty');
+    const reload = $('.vs-reload'), back = $('.vs-back');
+    function showGames(open) {
+      $('.vs-grid').hidden = open;
+      games.hidden = !open;
+      modal.classList.toggle('vs-editing', open);
+      $('#vr-share-title').textContent = open ? '隐藏游戏' : '分享我的 VR 时光';
+      if (open) {
+        for (const row of [...choices.children]) {
+          if (!row.firstChild.checked) choices.append(row);
+        }
+        search.value = '';
+        filterGames();
+        modal.scrollTop = choices.scrollTop = 0;
+        $('#vr-share-title').focus({preventScroll:true});
+      } else privacy.focus();
+    }
+    function filterGames() {
+      const query = search.value.trim().toLowerCase();
+      let matches = 0;
+      for (const row of choices.children) {
+        row.hidden = !row.textContent.toLowerCase().includes(query);
+        if (!row.hidden) matches++;
+      }
+      empty.hidden = matches > 0 || !visibilityReady;
+      empty.textContent = choices.children.length ? '没有匹配的游戏' : '暂无可选游戏，同步游玩记录后再来看看。';
+    }
+    async function visibility(change) {
+      const updating = !!change;
+      if (updating) clearPoster();
+      visibilityReady = false;
+      privacy.disabled = choices.disabled = back.disabled = true;
+      reload.hidden = empty.hidden = true;
+      result.textContent = updating ? '正在保存…' : '正在读取…';
+      try {
+        const data = await request('share/visibility', updating ? 'POST' : 'GET', change);
+        if (!alive()) return;
+        if (updating && !data.games.some(game => game.gameId === change.gameId && game.hidden === change.hidden))
+          throw new Error('未确认游戏的隐藏状态');
+        const count = data.games.filter(game => game.hidden).length;
+        privacy.querySelector('span').textContent = $('.vs-count').textContent = '已隐藏 ' + count + ' 款';
+        // Preserve the order, even if a sync happens between two selections.
+        const top = choices.scrollTop;
+        const order = new Map([...choices.children].map((row,i) => [row.firstChild.value,i]));
+        data.games.sort((a,b) => (order.get(a.gameId) ?? order.size) - (order.get(b.gameId) ?? order.size));
+        let selected;
+        choices.replaceChildren(...data.games.map(game => {
+          const row = document.createElement('label'), check = document.createElement('input');
+          check.type = 'checkbox';
+          check.value = game.gameId;
+          check.checked = game.hidden;
+          if (game.gameId === change?.gameId) selected = check;
+          check.onchange = () => visibility({gameId:game.gameId, hidden:check.checked});
+          row.append(check, document.createTextNode(game.appName));
+          return row;
+        }));
+        visibilityReady = true;
+        result.textContent = updating ? '已保存' : '勾选即保存';
+        choices.disabled = false;
+        filterGames();
+        choices.scrollTop = top;
+        selected?.focus({preventScroll:true});
+        if (settings) preview(settings);
+      } catch {
+        if (!alive()) return;
+        choices.replaceChildren();
+        $('.vs-count').textContent = '';
+        privacy.querySelector('span').textContent = '读取失败';
+        result.textContent = updating ? '修改结果未确认，请重新读取后核对。' : '暂时无法读取隐藏设置。';
+        $('.vs-image span').textContent = '请先在「隐藏游戏」中重新读取设置。';
+        reload.hidden = false;
+      } finally {
+        back.disabled = privacy.disabled = false;
+        if (settings) edits();
+      }
+    }
+    privacy.onclick = () => showGames(true);
+    back.onclick = () => showGames(false);
+    search.oninput = filterGames;
+    reload.onclick = () => visibility();
     async function copyLink() {
       const target = url;
       if (!target) return;
@@ -210,8 +315,9 @@ window.VRShare = (() => {
       const dirty = settings.enabled && (settings.displayName !== name.value.trim() ||
         settings.showTimes !== times.checked || !!settings.listed !== listed.checked);
       $('.vs-save').hidden = settings.enabled && !dirty;
-      $('.vs-actions').hidden = dirty;
-      $('.vs-rotate').disabled = $('.vs-send').disabled = $('.vs-copy').disabled = dirty;
+      $('.vs-save').disabled = $('.vs-publish-link').disabled = !visibilityReady;
+      $('.vs-actions').hidden = dirty || !visibilityReady;
+      $('.vs-rotate').disabled = $('.vs-send').disabled = $('.vs-copy').disabled = dirty || !visibilityReady;
       status.textContent = dirty ? '请先保存修改，当前链接仍显示原来的设置。' : '';
     }
     async function refresh(method, body, copy = false) {
@@ -229,11 +335,7 @@ window.VRShare = (() => {
         $('.vs-enabled').hidden = $('.vs-manage').hidden = !result.enabled;
         $('.vs-publish-link').hidden = result.enabled;
         $('.vs-save').textContent = result.enabled ? '保存公开设置' : '开启并生成海报';
-        image.hidden = $('.vs-send').hidden = download.hidden = true;
-        download.removeAttribute('href');
-        retry.hidden = false;
-        file = null;
-        if (method === 'POST') profile = null;
+        clearPoster();
         showNetworkHint(result);
         $('.vs-open').href = input.value = url;
         edits();
@@ -241,13 +343,14 @@ window.VRShare = (() => {
           (body?.rotate ? '已更换链接，原链接和旧海报上的二维码已失效。' : '');
         fieldset.disabled = false;
         if (copy) copyLink();
-        preview(result);
+        if (visibilityReady) preview(result);
       } catch(e) {
         if (alive()) notice.textContent = e.message + '。请重新打开分享面板核对状态。';
       } finally { if (alive() && settings) fieldset.disabled = false; }
     }
     form.onsubmit = e => {
       e.preventDefault();
+      if (!visibilityReady) return;
       if (!name.value.trim()) { notice.textContent = '请填写公开昵称'; name.focus(); return; }
       if (!$('.vs-save').hidden) refresh('POST',{
         displayName:name.value.trim(), showTimes:times.checked, listed:listed.checked
@@ -271,7 +374,7 @@ window.VRShare = (() => {
         await navigator.share({title:'我的 VR 时光',...share});
       } catch(e) { if (e.name!=='AbortError') status.textContent = '系统分享不可用，请保存图片或复制链接。'; }
     };
-    await refresh('GET');
+    await Promise.all([refresh('GET'), visibility()]);
   }
   return {open, close, linkFor};
 })();

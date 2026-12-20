@@ -16,6 +16,7 @@ class CloudDatabaseTest(unittest.TestCase):
             auth = store.register_user("player", "test-password")
             uid = auth["user"]["userId"]
             share = store.set_share(uid, {"displayName": "Guest"})["token"]
+            store.hide_package(uid, "game")
             store.set_setting("pcvr_bound_user_id", uid)
             with closing(sqlite3.connect(src)) as live:
                 live.execute("SELECT count(*) FROM users").fetchone()
@@ -35,12 +36,26 @@ class CloudDatabaseTest(unittest.TestCase):
             for data in before, after:
                 del data["serverTimeMs"]
             self.assertEqual(before, after)
+            self.assertFalse(cloud.get_share(uid)["enabled"])
+            self.assertTrue(cloud.share_visibility(uid)["games"][0]["hidden"])
+            fresh = cloud.set_share(uid, {"displayName": "New"})["token"]
+            self.assertEqual(0, cloud.get_public_profile(fresh)["summary"]["totalMs"])
             self.assertEqual(uid, store.authenticate_token(auth["token"])["userId"])
             self.assertEqual(share, store.get_share(uid)["token"])
             with self.assertRaises(FileExistsError):
                 prepare(src, src)
             with self.assertRaises(FileExistsError):
                 prepare(src, out)
+
+    def test_database_from_before_visibility_support_can_still_migrate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, out = Path(tmp) / "source.db", Path(tmp) / "copy.db"
+            VRTimeStore(src)
+            with closing(sqlite3.connect(src)) as db:
+                db.execute("DROP TABLE hidden_game_packages")
+            self.assertNotIn("hidden_game_packages", prepare(src, out))
+            with VRTimeStore(out)._connect() as db:
+                self.assertEqual(0, db.execute("SELECT count(*) FROM hidden_game_packages").fetchone()[0])
 
     def test_unrecognized_tables_do_not_leave_a_partial_copy(self):
         with tempfile.TemporaryDirectory() as tmp:

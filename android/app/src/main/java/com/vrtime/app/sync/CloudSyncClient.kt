@@ -97,6 +97,21 @@ class CloudSyncClient {
         ShareSettings.parse(requestJson(url, "GET", config.syncToken, null))
     }
 
+    internal suspend fun shareVisibility(
+        config: SyncConfig, change: GameVisibility? = null
+    ): Result<List<GameVisibility>> = request {
+        val url = "${cleanBaseUrl(config.serverUrl)}/api/v1/share/visibility"
+        val body = change?.let { JSONObject().put("gameId", it.id).put("hidden", it.hidden).toString() }
+        val rows = requestJson(url, if (body == null) "GET" else "POST", config.syncToken, body)
+            .getJSONArray("games")
+        val games = List(rows.length()) { index ->
+            val row = rows.getJSONObject(index)
+            GameVisibility(row.getString("gameId"), row.getString("appName"), row.getBoolean("hidden"))
+        }
+        check(change == null || games.any { it.id == change.id && it.hidden == change.hidden })
+        games
+    }
+
     internal suspend fun publishShare(
         config: SyncConfig,
         name: String,

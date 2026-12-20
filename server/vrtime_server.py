@@ -37,6 +37,7 @@ import uuid
 from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import chain
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -375,6 +376,12 @@ class VRTimeStore:
                     display_name TEXT NOT NULL,
                     show_times INTEGER NOT NULL DEFAULT 0,
                     listed INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS hidden_game_packages (
+                    user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                    package_name TEXT NOT NULL,
+                    PRIMARY KEY (user_id, package_name)
                 );
 
                 CREATE TABLE IF NOT EXISTS pairing_codes (
@@ -837,6 +844,75 @@ class VRTimeStore:
     def revoke_share(self, user_id: str) -> None:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM profile_shares WHERE user_id = ?", (user_id,))
+
+    def hide_package(self, user_id: str, package_name: str) -> None:
+        """Reserve a private package before its first import."""
+        if (not isinstance(package_name, str) or not package_name.strip()
+                or not package_name.isprintable() or len(package_name) > 255):
+            raise ValueError("包名需为 1–255 个可显示字符")
+        with self._lock, self._connect() as conn:
+            conn.execute("INSERT OR IGNORE INTO hidden_game_packages VALUES (?, ?)",
+                         (user_id, package_name.strip().lower()))
+
+    @staticmethod
+    def _hidden_packages(conn: sqlite3.Connection, user_id: str) -> set[str]:
+        return {row[0] for row in conn.execute(
+            "SELECT package_name FROM hidden_game_packages WHERE user_id = ?", (user_id,)
+        )}
+
+    @staticmethod
+    def _expand_hidden(hidden, groups) -> set[str]:
+        # One package may have several historical titles. Treat overlapping
+        # groups as private together, including new ports of a hidden game.
+        covered = hidden.copy()
+        groups = list(groups)
+        while True:
+            before = len(covered)
+            for packages in groups:
+                if not covered.isdisjoint(packages):
+                    covered.update(packages)
+            if len(covered) == before:
+                return covered
+
+    def share_visibility(self, user_id: str, change: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Persist the source packages so renames, alias splits and link changes cannot unhide them."""
+        with self._lock, self._connect() as conn:
+            today = ms_to_local_date(now_ms(), self.tz_offset_minutes)
+            apps = self._rank_apps(*self._stats_data(user_id, public_until=today))
+            apps.sort(key=lambda a: (a["sessionCount"] > 0, a["lastDate"]), reverse=True)
+            groups = {self._profile_game_id(user_id, a["canonicalId"]): {p.lower() for p in a["packages"]}
+                      for a in apps}
+            result = {}
+            if change is not None and "packageName" in change:
+                if change.get("hidden") is not True or "gameId" in change:
+                    raise ValueError("按包名设置时只能预先隐藏游戏")
+                self.hide_package(user_id, change["packageName"])
+                result["hidden"] = True
+            elif change is not None:
+                game_id, hidden = change.get("gameId"), change.get("hidden")
+                if not isinstance(hidden, bool) or not isinstance(game_id, str) or game_id not in groups:
+                    raise ValueError("请选择本账号的游戏并提供布尔值 hidden")
+                packages = self._expand_hidden(groups[game_id], groups.values())
+                statement = ("INSERT OR IGNORE INTO hidden_game_packages VALUES (?, ?)" if hidden else
+                             "DELETE FROM hidden_game_packages WHERE user_id = ? AND package_name = ?")
+                conn.executemany(statement, [(user_id, pkg) for pkg in packages])
+            private = self._expand_hidden(self._hidden_packages(conn, user_id), groups.values())
+            result["games"] = [
+                {"gameId": gid, "appName": app["appName"], "hidden": not private.isdisjoint(groups[gid])}
+                for gid, app in zip(groups, apps)
+            ]
+            return result
+
+    @classmethod
+    def _private_groups(cls, hidden, aliases, identities, baselines) -> set[str]:
+        # Resolve identities in the same order as _rank_apps, before computing
+        # any shared totals, dates or game names.
+        resolve = _game_resolver(aliases)
+        groups: dict[str, set[str]] = {}
+        for package, name in chain(identities, ((b["packageName"], b["appName"]) for b in baselines)):
+            cid, _, _ = resolve(package, name)
+            groups.setdefault(cid, set()).add(package.lower())
+        return cls._expand_hidden(hidden, groups.values())
 
     def _lookup_share(self, token: str) -> sqlite3.Row | None:
         with self._lock, self._connect() as conn:
@@ -1679,6 +1755,7 @@ class VRTimeStore:
 
     def _stats_data(
         self, user_id: str, platform: str = "all", category: str = "all", public_until: str | None = None,
+        *, for_sharing: bool = False,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, tuple[str, str]]]:
         # The heatmap and ranking share one filtered set of sessions and baselines.
         where_sql, params = self._build_filter_sql(user_id, platform, category, public_until)
@@ -1697,11 +1774,19 @@ class VRTimeStore:
             else:
                 has_pcvr = self._user_has_pcvr_sessions(conn, user_id, public_until)
             all_baselines = self._stats_baselines(conn, user_id, platform, category, has_pcvr)
+            hidden = self._hidden_packages(conn, user_id) if for_sharing else set()
 
         all_sessions = self._effective_sessions_for_totals(
             [self._row_to_session(r) for r in raw_session_rows],
             suppress_streaming_transport=has_pcvr,
         )
+        if hidden:
+            # Deduplicate streaming first. Hiding the last PCVR game must
+            # never make the headset's entire transport session reappear.
+            identities = ((s["packageName"], s["appName"]) for s in all_sessions)
+            private = self._private_groups(hidden, custom_aliases, identities, all_baselines)
+            all_sessions = [s for s in all_sessions if s["packageName"].lower() not in private]
+            all_baselines = [b for b in all_baselines if b["packageName"].lower() not in private]
         return all_sessions, all_baselines, custom_aliases
 
     @staticmethod
@@ -1859,7 +1944,7 @@ class VRTimeStore:
             if year is not None and not FIRST_PROFILE_YEAR <= year <= today.year:
                 raise ValueError(f"请选择 {FIRST_PROFILE_YEAR} 至 {today.year} 年")
             _calendar_date(date, today, annual)
-            details = self.get_day_sessions(date, user_id=user_id, public_until=through)
+            details = self.get_day_sessions(date, user_id=user_id, public_until=through, for_sharing=public)
             apps = []
             for app in details["apps"]:
                 # Android daily and Windows SRUM hourly buckets lack exact start/end times.
@@ -1873,7 +1958,11 @@ class VRTimeStore:
             return {"date": date, "tzOffsetMinutes": self.tz_offset_minutes, "showTimes": show_times,
                     "totalMs": details["totalMs"], "apps": apps}
 
-        sessions, baselines, aliases = self._stats_data(user_id, public_until=through)
+        # Legacy share cards use the rolling profile. The owner's annual
+        # calendar and private day views still show the complete history.
+        sessions, baselines, aliases = self._stats_data(
+            user_id, public_until=through, for_sharing=public or not annual,
+        )
         stats = self._overview_stats(sessions, baselines, PROFILE_DAYS, today.isoformat(), year, annual=annual)
         daily_ms = {}
         ranking = self._rank_apps(sessions, baselines, aliases, daily_ms)
@@ -1908,7 +1997,7 @@ class VRTimeStore:
         platform: str = "all",
         category: str = "all",
         user_id: str = LEGACY_USER_ID,
-        *, public_until: str | None = None,
+        *, public_until: str | None = None, for_sharing: bool = False,
     ) -> dict[str, Any]:
         where_sql, params = self._build_filter_sql(user_id, platform, category, public_until)
         with self._lock, self._connect() as conn:
@@ -1927,12 +2016,19 @@ class VRTimeStore:
                 # The first package for a normalized title can be on another day.
                 # Read just the distinct identities, with the same filters as _stats_data.
                 transport = "AND (category <> 'streaming' OR platform = 'pcvr')" if has_pcvr else ""
-                for pkg, name in conn.execute(
+                identities = conn.execute(
                     f"""SELECT package_name, app_name FROM play_sessions WHERE {where_sql} {transport}
                         GROUP BY package_name, app_name
                         ORDER BY MIN(start_time_ms), package_name, app_name""", params,
-                ):
-                    resolve(pkg, name)
+                ).fetchall()
+                hidden = self._hidden_packages(conn, user_id) if for_sharing else set()
+                if hidden:
+                    baselines = self._stats_baselines(conn, user_id, platform, category, has_pcvr)
+                    hidden = self._private_groups(hidden, custom_aliases, identities, baselines)
+                    rows = [row for row in rows if row["package_name"].lower() not in hidden]
+                for pkg, name in identities:
+                    if pkg.lower() not in hidden:
+                        resolve(pkg, name)
         sessions = self._effective_sessions_for_totals(
             [self._row_to_session(r) for r in rows],
             suppress_streaming_transport=has_pcvr,
@@ -2758,6 +2854,8 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
                 raise ValueError("请提供单个日期（YYYY-MM-DD）")
             if path == "/api/v1/share":
                 self._send_share(self.server.store.get_share(uid))
+            elif path == "/api/v1/share/visibility":
+                self._send_json(HTTPStatus.OK, self.server.store.share_visibility(uid))
             elif path in {"/api/v1/me/profile", "/api/v1/me/profile/day"}:
                 date = (qs.get("date") or [""])[0] if path.endswith("/day") else None
                 self._send_json(HTTPStatus.OK, self.server.store.get_profile(
@@ -2909,6 +3007,8 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
             body = self._read_json_body()
             if path == "/api/v1/share":
                 self._send_share(self.server.store.set_share(uid, body))
+            elif path == "/api/v1/share/visibility":
+                self._send_json(HTTPStatus.OK, self.server.store.share_visibility(uid, body))
             elif path == "/api/v1/share/qr":
                 share = self.server.store.get_share(uid)
                 if not share["enabled"] or ("token" in body and body["token"] != share["token"]):

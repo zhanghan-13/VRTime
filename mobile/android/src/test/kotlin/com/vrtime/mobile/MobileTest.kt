@@ -149,6 +149,28 @@ class MobileTest {
         assertTrue(day.games.single().sessions.isEmpty())
     }
 
+    @Test fun visibilityUpdatesOneGameByIdAndUsesTheLoginOrigin() = runBlocking {
+        val device = TestDevice()
+        val session = Session("https://server.example.com", "owner-token")
+        val client = Client(device, session)
+        device.response = """{"games":[{"gameId":"a","appName":"Twin","hidden":false},
+            {"gameId":"b","appName":"Twin","hidden":true}]}"""
+        val games = client.shareVisibility()
+        assertEquals("GET", device.methodName)
+        assertEquals(listOf(false, true), games.map { it.hidden })
+        device.response = device.response.replace("false", "true")
+        assertTrue(client.shareVisibility(games.first().copy(hidden = true)).all { it.hidden })
+        assertEquals("https://server.example.com/api/v1/share/visibility", device.endpoint)
+        assertEquals(session.token, device.credential)
+        assertEquals("POST", device.methodName)
+        val posted = Json.parseToJsonElement(device.payload).jsonObject
+        assertEquals(setOf("gameId", "hidden"), posted.keys)
+        assertEquals("a", posted.getValue("gameId").jsonPrimitive.content)
+        assertTrue(posted.getValue("hidden").jsonPrimitive.boolean)
+        // A stale response cannot confirm an unhide.
+        assertTrue(runCatching { client.shareVisibility(games.first()) }.isFailure)
+    }
+
     @Test fun calendarFiltersByIdentityAndKeepsGlobalTotalsAndUnfilteredDay() {
         val device = TestDevice()
         device.storeSession(Session(DEFAULT_ORIGIN, "token").encode())
@@ -239,8 +261,60 @@ class MobileTest {
                 "summary":{"totalMs":420000,"legacyMs":60000,"activeDays":1,"last7DaysMs":240000},
                 "heatmap":[{"date":"2026-12-19","totalMs":240000}]}""",
             "share" to """{"enabled":false}""",
+            "share/visibility" to """{"games":[{"gameId":"a","appName":"Both","hidden":false}]}""",
             "auth/logout" to "{}"
         )
+    }
+
+    @Test fun hidingBeforePublishingRefreshesOnlyTheCardAndNeverReusesItAfterAFailedWrite() {
+        val device = annualDevice()
+        val state = State(device, CoroutineScope(Dispatchers.Unconfined))
+        state.refresh()
+        state.goTo(Page.Share)
+        assertNull(state.sharing)
+        val visible = state.visibility!!.single()
+        assertFalse(visible.hidden)
+        val hidden = visible.copy(hidden = true)
+        device.responses = device.responses + mapOf(
+            "share/visibility" to """{"games":[{"gameId":"a","appName":"Both","hidden":true}]}""",
+            "me/profile" to """{"displayName":"Player","today":"2026-12-20","startDate":"2026-06-22","apps":[],
+                "summary":{"totalMs":0,"legacyMs":0,"activeDays":0,"last7DaysMs":0},"heatmap":[]}"""
+        )
+        state.updateVisibility(hidden)
+        assertEquals(hidden, state.visibility!!.single())
+        assertEquals(0L, state.cardProfile?.total)
+        assertTrue(state.cardProfile!!.heatmap.isEmpty())
+        assertEquals(420_000L, state.profile?.total)
+        assertEquals(240_000L, state.day?.total)
+        device.code = 503
+        state.updateVisibility(visible)
+        assertNull(state.cardProfile)
+        assertNull(state.visibility)
+        assertTrue(state.error.isNotBlank())
+        device.code = 200
+        state.updateVisibility()
+        assertEquals(hidden, state.visibility!!.single())
+        assertEquals(0L, state.cardProfile?.total)
+        state.logout()
+        assertNull(state.visibility)
+    }
+
+    @Test fun missingVisibilityNeverShowsAPosterButStillAllowsRevocation() {
+        val device = annualDevice()
+        device.responses = device.responses - "share/visibility" + (
+            "share" to """{"enabled":true,"token":"guest","displayName":"player","showTimes":false}"""
+        )
+        val state = State(device, CoroutineScope(Dispatchers.Unconfined))
+        state.refresh()
+        state.goTo(Page.Share)
+        assertTrue(state.shareLoaded)
+        assertTrue(state.error.isNotBlank())
+        assertNotNull(state.sharing)
+        assertNull(state.visibility)
+        assertNull(state.cardProfile)
+        state.revoke()
+        assertEquals("DELETE", device.methodName)
+        assertNull(state.sharing)
     }
 
     @Test fun changingGamesAndYearsSkipsGapsAndKeepsTheShareCardOnItsOwnWindow() {

@@ -17,6 +17,7 @@ from vrtime_server import VRTimeHTTPServer, VRTimeStore, ms_to_local_date
 
 NOW = 1_760_123_456_000
 SHARE = "/api/v1/share"
+VISIBILITY = SHARE + "/visibility"
 PROFILE = "/api/v1/me/profile"
 PUBLIC = "/api/v1/public/"
 
@@ -67,6 +68,7 @@ class ProfileTest(unittest.TestCase):
 
     def test_only_personal_accounts_can_manage_links(self):
         for path, method in [(SHARE, "GET"), (SHARE, "POST"), (SHARE, "DELETE"),
+                             (VISIBILITY, "GET"), (VISIBILITY, "POST"),
                              (SHARE + "/qr", "POST"), (PROFILE, "GET"), (PROFILE + "/day", "GET")]:
             self.request(path, method, status=401)
             self.request(path, method, token="legacy-key", status=403)
@@ -78,7 +80,7 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual({"enabled": False}, self.request(SHARE, token=self.login))
         token = self.enable()
         self.assertRegex(token, r"^[a-zA-Z0-9_-]{32}$")
-        for path in [SHARE, PROFILE, "/api/v1/export", "/api/v1/sync/pull"]:
+        for path in [SHARE, VISIBILITY, PROFILE, "/api/v1/export", "/api/v1/sync/pull"]:
             self.request(path, token=token, status=401)
         self.request(PUBLIC + self.login, status=404)
         self.request(PUBLIC + token, "POST", status=401)
@@ -103,6 +105,134 @@ class ProfileTest(unittest.TestCase):
             self.assertEqual({"enabled": False}, self.request(SHARE, "DELETE", token=self.login))
         self.request(PUBLIC + second, status=404)
         self.assertNotIn(self.enable(), [first, second])
+
+    def test_hidden_games_excluded_from_all_shared_totals_and_only_those(self):
+        token = self.enable(listed=True, showTimes=True)
+        public = PUBLIC + token
+        board = "/api/v1/leaderboard"
+        day = "/day?date=" + self.today
+        game = {"sessionId": "play", "packageName": "steam:620980", "platform": "pcvr",
+                "category": "streaming", "startTimeMs": NOW - 90_000, "durationMs": 80_000}
+        self.store.push_sync({
+            "deviceId": "q", "sessions": [
+                game,
+                dict(game, sessionId="earlier", localDate="2020-08-23"),
+                dict(game, sessionId="transport", packageName="com.pico.connect", platform="pico"),
+                dict(game, sessionId="other", packageName="other", appName="Visible Game",
+                     category="standalone", platform="quest", durationMs=20_000),
+            ],
+            "baselines": [
+                {"baselineId": "balance", "packageName": "com.beatgames.beatsaber", "durationMs": 30_000},
+                {"baselineId": "old", "packageName": "old.app", "appName": "Old", "durationMs": 10_000},
+                {"baselineId": "stream", "packageName": "com.pico.connect", "category": "streaming",
+                 "platform": "pico", "durationMs": 250_000},
+            ],
+        }, user_id=self.uid)
+        entries = self.request(VISIBILITY, token=self.login)["games"]
+        self.assertEqual(["Beat Saber", "Visible Game", "Old"], [g["appName"] for g in entries])
+        self.assertTrue(all(set(g) == {"gameId", "appName", "hidden"} and not g["hidden"] for g in entries))
+        self.assertEqual(self.request(public)["calendarGames"][0]["id"], entries[0]["gameId"])
+        detail = board + "?game=" + self.request(board)["games"][0]["id"]
+        self.assertEqual(190_000, self.request(detail)["game"]["totalMs"])
+        private = self.request(PROFILE + "?calendar=annual", token=self.login)
+        sync = self.request("/api/v1/sync/pull", token=self.login)
+        for i in (0, 2):
+            entries[i]["hidden"] = True
+            response = self.request(VISIBILITY, "POST", {"gameId": entries[i]["gameId"], "hidden": True},
+                                    token=self.login)
+            self.assertEqual({"games": entries}, response)
+        self.assertEqual(token, self.enable(showTimes=True))
+        self.assertTrue(self.request(SHARE, token=self.login)["listed"])
+        for data in [self.request(public), self.request(PROFILE, token=self.login)]:
+            self.assertEqual(20_000, data["summary"]["totalMs"])
+            self.assertEqual(1, data["summary"]["todaySessions"])
+            self.assertEqual(0, data["summary"]["streamingMs"])
+            self.assertEqual(["Visible Game"], [row["appName"] for row in data["apps"]])
+            self.assertEqual(["Visible Game"], [row["appName"] for row in data["calendarGames"]])
+            self.assertEqual([{"date": self.today, "totalMs": 20_000, "sessionCount": 1}], data["heatmap"])
+        self.assertEqual(0, self.request(PROFILE, token=self.login)["summary"]["legacyMs"])
+        self.assertEqual([2025], self.request(public)["years"])
+        self.assertEqual([], self.request(public + "?year=2020")["heatmap"])
+        self.assertEqual([], self.request(public + "/day?date=2020-08-23")["apps"])
+        public_day = self.request(public + day)
+        self.assertEqual(20_000, public_day["totalMs"])
+        self.assertEqual(["Visible Game"], [a["appName"] for a in public_day["apps"]])
+        self.assertEqual(1, len(public_day["apps"][0]["sessions"]))
+        ranking = self.request(board)
+        self.assertEqual([{"displayName": "小明", "totalMs": 20_000}], ranking["players"])
+        self.assertEqual(["Visible Game"], [g["name"] for g in ranking["games"]])
+        self.request(detail, status=404)
+        self.assertEqual(220_000, private["summary"]["totalMs"])
+        self.assertEqual(private, self.request(PROFILE + "?calendar=annual", token=self.login))
+        self.assertEqual(100_000, self.request(PROFILE + day, token=self.login)["totalMs"])
+        self.assertEqual(220_000, self.request("/api/v1/stats/overview", token=self.login)["summary"]["totalMs"])
+        self.assertEqual(sync, self.request("/api/v1/sync/pull", token=self.login))
+        self.request(VISIBILITY, "POST", {"gameId": entries[0]["gameId"], "hidden": False}, token=self.login)
+        self.assertEqual(210_000, self.request(public)["summary"]["totalMs"])
+        self.assertEqual(190_000, self.request(detail)["game"]["totalMs"])
+
+    def test_visibility_survives_alias_changes_and_reopening_share_without_affecting_another_account(self):
+        other = self.store.register_user("other", "password")
+        item = {"packageName": "demo.a", "appName": "Space Game", "durationMs": 1000,
+                "sessionId": "a", "startTimeMs": NOW - 60_000}
+        for uid in (self.uid, other["user"]["userId"]):
+            self.store.push_sync({"deviceId": "quest", "sessions": [
+                item, dict(item, sessionId="b", packageName="demo.b", appName="Space-Game"),
+            ]}, user_id=uid)
+        [game] = self.request(VISIBILITY, token=self.login)["games"]
+        change = {"gameId": game["gameId"], "hidden": True}
+        self.request(VISIBILITY, "POST", change, token=other["token"], status=400)
+        for invalid in ({}, {"hidden": False}, dict(change, hidden="true"), dict(change, hidden=1),
+                        dict(change, gameId=None), dict(change, gameId="a" * 24)):
+            self.request(VISIBILITY, "POST", invalid, token=self.login, status=400)
+        self.request(VISIBILITY, "POST", change, token=self.login)
+        self.assertEqual({"enabled": False}, self.request(SHARE, token=self.login))
+        self.assertFalse(self.request(VISIBILITY, token=other["token"])["games"][0]["hidden"])
+        self.request(SHARE, "POST", {"displayName": "B", "listed": True}, token=other["token"])
+        first = self.enable(listed=True)
+        self.assertEqual([], self.request(PUBLIC + first)["apps"])
+        [rank] = self.request("/api/v1/leaderboard")["games"]
+        self.assertEqual(1, rank["players"])
+        self.assertEqual([{"displayName": "B", "totalMs": 2000}],
+                         self.request("/api/v1/leaderboard?game=" + rank["id"])["players"])
+        self.store.upsert_aliases(self.uid, [{"packageName": "demo.b", "canonicalId": "custom:alias",
+                                             "displayName": "Renamed"}])
+        second = self.enable(rotate=True)
+        self.request(PUBLIC + first, status=404)
+        self.assertEqual([], self.request(PUBLIC + second)["apps"])
+        self.request(SHARE, "DELETE", token=self.login)
+        saved = VRTimeStore(self.store.db_path, 330).share_visibility(self.uid)["games"]
+        self.assertEqual(2, len(saved))
+        self.assertTrue(all(g["hidden"] for g in saved))
+        self.store.delete_alias(self.uid, "demo.b")
+        third = self.enable(listed=True)
+        self.assertEqual([], self.request(PUBLIC + third)["apps"])
+        self.assertEqual([], self.request(PUBLIC + third + "/day?date=" + self.today)["apps"])
+
+    def test_pre_hide_before_import_and_new_merged_games(self):
+        token = self.enable(listed=True)
+        change = {"packageName": "PC:Demo", "hidden": True}
+        for bad in (None, "", "  ", "name\n", "x" * 256):
+            self.request(VISIBILITY, "POST", dict(change, packageName=bad), token=self.login, status=400)
+        for invalid in (dict(change, hidden=False), dict(change, hidden=1), dict(change, gameId="abc")):
+            self.request(VISIBILITY, "POST", invalid, token=self.login, status=400)
+        self.assertEqual({"games": [], "hidden": True},
+                         self.request(VISIBILITY, "POST", change, token=self.login))
+        self.assertEqual({"games": []}, self.request(VISIBILITY, token=self.login))
+        item = {"packageName": "pc:demo", "appName": "Private Game", "durationMs": 120_000,
+                "platform": "pcvr", "sessionId": "play", "startTimeMs": NOW - 120_000}
+        self.request("/api/v1/import", "POST", {"sessions": [item]}, token=self.login)
+        self.assertEqual([], self.request(PUBLIC + token)["apps"])
+        self.store.push_sync({"deviceId": "quest", "sessions": [
+            dict(item, sessionId="port", packageName="quest.demo", appName="Private-Game", platform="quest")
+        ]}, user_id=self.uid)
+        [game] = self.request(VISIBILITY, token=self.login)["games"]
+        self.assertTrue(game["hidden"])
+        self.assertEqual([], self.request(PUBLIC + token + "/day?date=" + self.today)["apps"])
+        self.assertEqual([], self.request(PROFILE, token=self.login)["apps"])
+        self.assertEqual({"games": [], "players": []}, self.request("/api/v1/leaderboard"))
+        self.request(VISIBILITY, "POST", {"gameId": game["gameId"], "hidden": False}, token=self.login)
+        self.assertEqual(240_000, self.request(PUBLIC + token)["summary"]["totalMs"])
 
     def test_live_merged_stats_without_account_or_device_metadata(self):
         token = self.enable()

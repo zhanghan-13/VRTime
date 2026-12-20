@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -50,6 +52,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.vrtime.app.data.DataExporter
 import com.vrtime.app.model.SyncConfig
 import com.vrtime.app.sync.CloudSyncClient
+import com.vrtime.app.sync.GameVisibility
 import com.vrtime.app.sync.ShareCardData
 import com.vrtime.app.sync.ShareSettings
 import com.vrtime.app.ui.components.renderShareCard
@@ -91,6 +94,8 @@ private fun ShareDialog(config: SyncConfig, onClose: () -> Unit) {
     var settings by remember { mutableStateOf<ShareSettings?>(null) }
     var profile by remember { mutableStateOf<ShareCardData?>(null) }
     var preview by remember { mutableStateOf<Bitmap?>(null) }
+    var games by remember { mutableStateOf<List<GameVisibility>?>(null) }
+    var choosing by remember { mutableStateOf(false) }
     var name by remember { mutableStateOf("") }
     var showTimes by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(true) }
@@ -114,7 +119,13 @@ private fun ShareDialog(config: SyncConfig, onClose: () -> Unit) {
             settings = saved
             name = saved.name
             showTimes = saved.showTimes
-            profile = client.getShareCard(config, saved).getOrThrow()
+            // Older self-hosted servers may still need to revoke an existing link.
+            games = client.shareVisibility(config).getOrNull()
+            if (games == null) {
+                error = "无法确认隐藏设置，请重新读取或检查服务版本。"
+            } else {
+                profile = client.getShareCard(config, saved).getOrThrow()
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -127,6 +138,31 @@ private fun ShareDialog(config: SyncConfig, onClose: () -> Unit) {
         } finally {
             busy = false
             changing = false
+        }
+    }
+
+    fun updateVisibility(current: ShareSettings, change: GameVisibility? = null) {
+        if (busy) return
+        busy = true
+        changing = change != null
+        notice = ""
+        error = ""
+        // If the write succeeds but the response is lost, never export the old card.
+        preview = null
+        profile = null
+        scope.launch {
+            try {
+                games = client.shareVisibility(config, change).getOrNull()
+                if (games != null) {
+                    profile = client.getShareCard(config, current).getOrNull()
+                    if (profile == null) error = "无法生成卡片，请刷新重试。"
+                } else {
+                    error = "无法确认隐藏设置，请重新读取或检查服务版本。"
+                }
+            } finally {
+                changing = false
+                busy = false
+            }
         }
     }
 
@@ -183,6 +219,15 @@ private fun ShareDialog(config: SyncConfig, onClose: () -> Unit) {
                     Checkbox(checked = showTimes, onCheckedChange = null, enabled = !busy)
                     Text("同时公开每次游玩的起止时刻和平台", fontSize = 13.sp)
                 }
+                OutlinedButton(
+                    onClick = {
+                        choosing = true
+                        if (games == null) updateVisibility(saved)
+                    },
+                    enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp)
+                ) {
+                    Text(games?.let { "隐藏游戏 · 已隐藏 ${it.count { game -> game.hidden }} 款" } ?: "隐藏游戏 · 重新读取")
+                }
                 if (!enabled || dirty) {
                     Button(
                         onClick = {
@@ -190,7 +235,7 @@ private fun ShareDialog(config: SyncConfig, onClose: () -> Unit) {
                                 load(change = true) { client.publishShare(config, name, showTimes).getOrThrow() }
                             }
                         },
-                        enabled = !busy && name.isNotBlank() && (enabled || profile != null),
+                        enabled = !busy && name.isNotBlank() && profile != null,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp)
                     ) { Text(if (enabled) "保存并更新访客页" else "开启分享并生成二维码") }
                 }
@@ -227,7 +272,7 @@ private fun ShareDialog(config: SyncConfig, onClose: () -> Unit) {
                         ) { Text("保存分享卡") }
                         OutlinedButton(
                             modifier = Modifier.weight(1f).heightIn(min = 46.dp),
-                            enabled = !busy && !dirty,
+                            enabled = !busy && !dirty && games != null,
                             onClick = {
                                 val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 clipboard.setPrimaryClip(ClipData.newPlainText("VRTime", link))
@@ -236,7 +281,7 @@ private fun ShareDialog(config: SyncConfig, onClose: () -> Unit) {
                         ) { Text("复制链接") }
                     }
                     Row {
-                        TextButton(onClick = { pending = LinkChange.ROTATE }, enabled = !busy && !dirty) {
+                        TextButton(onClick = { pending = LinkChange.ROTATE }, enabled = !busy && !dirty && games != null) {
                             Text("更换链接")
                         }
                         TextButton(onClick = { pending = LinkChange.REVOKE }, enabled = !busy) {
@@ -290,6 +335,52 @@ private fun ShareDialog(config: SyncConfig, onClose: () -> Unit) {
                 }
             }
         }
+    }
+
+    if (choosing && saved != null) {
+        var query by remember { mutableStateOf("") }
+        val choices = games?.filter { it.name.contains(query.trim(), ignoreCase = true) }
+        AlertDialog(
+            onDismissRequest = { if (!busy) choosing = false },
+            title = { Text("隐藏游戏") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("勾选后立即保存。只有你能看到这些游戏，访客主页、分享卡和公开榜的时长及明细都会排除它们。")
+                    when {
+                        choices == null -> if (!busy) {
+                            Text(error, color = VRColors.ErrorRed)
+                            TextButton(onClick = { updateVisibility(saved) }) { Text("重新读取") }
+                        }
+                        games.isNullOrEmpty() -> Text("还没有同步的游戏")
+                        else -> {
+                            OutlinedTextField(query, { query = it }, label = { Text("搜索游戏") },
+                                singleLine = true, modifier = Modifier.fillMaxWidth())
+                            if (choices.isEmpty()) Text("未找到匹配的游戏")
+                            LazyColumn(Modifier.heightIn(max = 264.dp)) {
+                                items(choices, key = { it.id }) { game ->
+                                    Row(
+                                        Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                            .toggleable(game.hidden, enabled = !busy, role = Role.Checkbox) {
+                                                updateVisibility(saved, game.copy(hidden = it))
+                                            },
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Checkbox(game.hidden, onCheckedChange = null, enabled = !busy)
+                                        Text(game.name)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { choosing = false }, enabled = !busy) {
+                    Text(if (busy) "正在处理…" else "完成")
+                }
+            }
+        )
     }
 
     pending?.let { operation ->

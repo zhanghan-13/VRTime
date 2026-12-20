@@ -217,6 +217,64 @@ def check_dashboard_filter(page):
     assert "Trail" not in page.locator("#day-list").inner_text()
 
 
+def check_hidden_game(owner, viewer, link):
+    # A failed update must clear the old poster and leave unrelated edits intact.
+    owner.fill("[name=nickname]", "旅行者 2")
+    owner.click(".vs-privacy")
+    query = owner.get_by_label("搜索游戏名称")
+    query.fill("none")
+    expect(owner.locator(".vs-empty")).to_have_text("没有匹配的游戏")
+    query.fill("TrAiL")
+    expect(owner.locator(".vs-games label:visible")).to_have_count(1)
+    trail = owner.get_by_role("checkbox", name="Trail")
+    owner.route("**/api/v1/share/visibility", lambda route: route.fulfill(status=503, json={}), times=1)
+    trail.click()
+    expect(owner.locator(".vs-result")).to_contain_text("修改结果未确认")
+    assert owner.get_attribute(".vs-download", "href") is None
+    # A success status without the requested visibility is not confirmation.
+    owner.click(".vs-reload")
+    expect(trail).not_to_be_checked()
+    owner.route("**/api/v1/share/visibility", lambda route: route.fulfill(json={"games": []}), times=1)
+    trail.click()
+    expect(owner.locator(".vs-result")).to_contain_text("修改结果未确认")
+    assert owner.get_attribute(".vs-download", "href") is None
+    # Hold the old, unfiltered poster until the replacement has rendered.
+    pending = []
+    def hold(route):
+        pending.append((route, route.fetch()))
+    owner.route("**/api/v1/me/profile", hold, times=1)
+    with owner.expect_request("**/api/v1/me/profile"):
+        owner.click(".vs-reload")
+    expect(trail).not_to_be_checked()
+    with owner.expect_response("**/api/v1/me/profile") as poster:
+        trail.click()
+    assert poster.value.json()["summary"]["totalMs"] == 1200000
+    assert [app["appName"] for app in poster.value.json()["apps"]] == ["<b>Game</b>"]
+    expect(owner.locator(".vs-count")).to_have_text("已隐藏 2 款")
+    owner.click(".vs-back")
+    expect(owner.locator("[name=nickname]")).to_have_value("旅行者 2")
+    owner.fill("[name=nickname]", "旅行者")
+    expect(owner.locator(".vs-download")).to_be_visible()
+    assert owner.input_value(".vs-link") == link
+    owner.evaluate("window.filtered = document.querySelector('.vs-download').href")
+    route, response = pending[0]
+    assert response.json()["summary"]["totalMs"] == 2400000
+    with owner.expect_response("**/api/v1/me/profile") as old:
+        route.fulfill(response=response)
+    old.value.finished()
+    owner.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))")
+    assert owner.evaluate("window.filtered === document.querySelector('.vs-download').href")
+    viewer.reload()
+    expect(viewer.locator(".rank-game strong")).to_have_text(["<b>Game</b>"])
+    assert "Trail" not in viewer.locator("body").inner_text()
+    expect(viewer.locator(".calendar-total")).to_have_text("20 分钟")
+    expect(owner.locator(".rank-list")).to_contain_text("Trail")
+    owner.click(".vs-privacy")
+    trail.click()
+    expect(owner.locator(".vs-count")).to_have_text("已隐藏 1 款")
+    owner.click(".vs-back")
+
+
 def main():
     os.environ.pop("VRTIME_PUBLIC_URL", None)
     os.environ["VRTIME_QUIET_LOGS"] = "1"
@@ -281,6 +339,14 @@ def main():
         owner.check("[name=times]")
         assert not owner.is_checked("[name=listed]")
         owner.check("[name=listed]")
+        owner.click(".vs-privacy")
+        expect(owner.locator(".vs-games label")).to_have_count(3)
+        assert not owner.locator(".vs-games label b").count()
+        owner.get_by_role("checkbox", name="Archive").click()
+        expect(owner.locator(".vs-count")).to_have_text("已隐藏 1 款")
+        owner.click(".vs-back")
+        assert not store.get_share(uid)["enabled"]
+        expect(owner.locator("[name=listed]")).to_be_checked()
         owner.click(".vs-save")
         with owner.expect_download() as download:
             owner.click(".vs-download")
@@ -299,6 +365,7 @@ def main():
         expect(viewer.locator(".year-label")).to_contain_text("2026")
         assert not viewer.locator(".year-switch").count()
         check_profile_filter(viewer, guest=True)
+        check_hidden_game(owner, viewer, link)
 
         # A sync adds a non-adjacent year, including an older game missing from 2026.
         leap = dt.datetime(2012, 2, 29, 10, tzinfo=now.tzinfo)
@@ -398,6 +465,7 @@ def main():
         check_dashboard_filter(owner)
         assert owner.get_attribute("#btn-visitor", "href") == private.public_url + "/p/" + store.get_share(uid)["token"]
         owner.click("#btn-share")
+        expect(owner.locator(".vs-privacy")).to_contain_text("已隐藏 1 款")
         owner.click(".vs-stop")
         owner.get_by_text("已关闭分享，旧链接和二维码已失效。").wait_for()
         assert not owner.is_visible("#btn-visitor")
@@ -430,10 +498,16 @@ def main():
         owner.click(".vs-stop")
         owner.get_by_text("已关闭分享，旧链接和二维码已失效。").wait_for()
         assert not store.get_share(uid)["enabled"]
+        owner.goto(root + "/headset/")
+        owner.click('button[data-tab="sync"]')
+        owner.click("#btn-share")
+        owner.click(".vs-privacy")
+        expect(owner.get_by_role("checkbox", name="Archive")).to_be_checked()
+        expect(owner.locator(".vs-games label").first).to_have_text("Archive")
         check_guest_timeline(viewer, store, private.public_url, now)
         assert not errors, errors
         print("PASS: poster, QR, copy, direct guest link, active years, game filters on three views, "
-              "guest timeline and rank pagination, time privacy, rotation, revocation, QR failure")
+              "guest timeline and rank pagination, time privacy, hidden games, rotation, revocation, QR failure")
 
 
 if __name__ == "__main__":

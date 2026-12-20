@@ -66,6 +66,7 @@ internal data class Day(val date: String, val total: Long, val offset: Int, val 
 }
 internal data class DayGame(val id: String?, val name: String, val total: Long, val sessions: List<Play>)
 internal data class Play(val start: Long, val end: Long, val duration: Long, val platform: String)
+internal data class GameVisibility(val id: String, val name: String, val hidden: Boolean)
 internal data class Sharing(val token: String, val nickname: String, val times: Boolean, val origin: String) {
     val link get() = "$origin/p/$token"
 }
@@ -164,6 +165,19 @@ internal class Client(private val device: Device, val session: Session) {
         val publicUrl = settings["publicUrl"]?.jsonPrimitive?.contentOrNull?.trimEnd('/').orEmpty()
         return Sharing(settings.string("token"), settings.string("displayName"),
             settings.getValue("showTimes").jsonPrimitive.boolean, publicUrl.ifBlank { session.origin })
+    }
+
+    suspend fun shareVisibility(change: GameVisibility? = null): List<GameVisibility> {
+        val path = "share/visibility"
+        val data = if (change == null) json(path) else json(path, "POST", buildJsonObject {
+            put("gameId", change.id)
+            put("hidden", change.hidden)
+        })
+        val games = data.objects("games").map {
+            GameVisibility(it.string("gameId"), it.string("appName"), it.getValue("hidden").jsonPrimitive.boolean)
+        }
+        check(change == null || games.any { it.id == change.id && it.hidden == change.hidden })
+        return games
     }
 
     suspend fun qr(share: Sharing): ImageBitmap {

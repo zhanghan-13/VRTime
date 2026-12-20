@@ -7,6 +7,7 @@ from pathlib import Path
 
 
 HISTORY = ("users", "devices", "play_sessions", "legacy_baselines", "game_aliases", "sync_clock")
+PRIVACY = ("hidden_game_packages",)
 LOCAL = ("auth_tokens", "pairing_codes", "profile_shares", "server_settings")
 
 
@@ -21,7 +22,9 @@ def prepare(source: Path, destination: Path) -> dict[str, int]:
         tables = {row[0] for row in copy.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
         )}
-        if tables != set(HISTORY + LOCAL):
+        # Older databases predate per-game visibility. Never drop an existing
+        # privacy list when a migrated player later enables a new share link.
+        if not set(HISTORY + LOCAL) <= tables <= set(HISTORY + LOCAL + PRIVACY):
             raise ValueError("数据库表与 VRTime 1.5 不匹配，请先核对版本和迁移范围")
         with copy:
             for table in LOCAL:
@@ -30,7 +33,8 @@ def prepare(source: Path, destination: Path) -> dict[str, int]:
             "PRAGMA foreign_key_check"
         ).fetchone():
             raise ValueError("迁移副本未通过 SQLite 完整性检查")
-        counts = {t: copy.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in HISTORY}
+        counts = {t: copy.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
+                  for t in HISTORY + PRIVACY if t in tables}
 
         # Only write the compacted database. Deleted tokens must not survive on free pages.
         fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
