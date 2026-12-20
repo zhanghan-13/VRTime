@@ -44,6 +44,8 @@ internal class State(val device: Device, private val scope: CoroutineScope) {
         private set
     private var fullDay by mutableStateOf<Day?>(null)
     val day get() = fullDay?.forGame(calendarGame?.id)
+    var cardProfile by mutableStateOf<Profile?>(null)
+        private set
     var sharing by mutableStateOf<Sharing?>(null)
         private set
     var shareLoaded by mutableStateOf(false)
@@ -67,6 +69,7 @@ internal class State(val device: Device, private val scope: CoroutineScope) {
     }
 
     private fun clearShare() {
+        cardProfile = null
         sharing = null
         shareLoaded = false
         qr = null
@@ -117,25 +120,39 @@ internal class State(val device: Device, private val scope: CoroutineScope) {
 
     private suspend fun load(active: Client) {
         clearShare()
-        val data = active.profile()
-        profile = data
-        calendarGame = data.calendarGames.find { it.id == calendarGame?.id }
-        selectedDate = preferredDate(data)
-        fullDay = null
         if (page == Page.Share) loadShare(active)
-        fullDay = active.day(selectedDate)
+        showCalendar(active.calendar(profile?.year), calendarGame?.id)
     }
 
-    private fun preferredDate(data: Profile): String {
-        val days = calendarGame?.dailyMs ?: data.heatmap
-        return selectedDate.takeIf { it in days } ?: days.keys.maxOrNull() ?: data.today
+    private suspend fun showCalendar(initial: Profile, gameId: String?) {
+        var data = initial
+        var game = data.calendarGames.find { it.id == gameId }
+        val years = game?.years ?: data.years
+        // A game can first appear in a different year. A refresh can also remove a year's last play.
+        if (data.year != null && data.year !in years) {
+            val target = years.firstOrNull() ?: data.today.take(4).toInt()
+            if (target != data.year) {
+                data = checkNotNull(client).calendar(target)
+                game = data.calendarGames.find { it.id == gameId }
+            }
+        }
+        val days = game?.dailyMs ?: data.heatmap
+        val date = selectedDate.takeIf { it in days } ?: days.keys.maxOrNull() ?: data.endDate
+        val refreshDay = data !== profile || fullDay?.date != date
+        profile = data
+        calendarGame = game
+        if (refreshDay) loadDay(date)
+    }
+
+    fun selectYear(year: Int) = runTask {
+        val data = checkNotNull(profile)
+        if (year != data.year && year in (calendarGame?.years ?: data.years)) {
+            showCalendar(checkNotNull(client).calendar(year), calendarGame?.id)
+        }
     }
 
     fun filterGame(id: String?) = runTask {
-        val data = checkNotNull(profile)
-        calendarGame = data.calendarGames.find { it.id == id }
-        val date = preferredDate(data)
-        if (fullDay?.date != date) loadDay(date)
+        showCalendar(checkNotNull(profile), id)
     }
 
     fun select(date: String) = runTask { loadDay(date) }
@@ -143,7 +160,7 @@ internal class State(val device: Device, private val scope: CoroutineScope) {
     private suspend fun loadDay(date: String) {
         selectedDate = date
         fullDay = null
-        fullDay = checkNotNull(client).day(date)
+        fullDay = checkNotNull(client).day(date, annual = profile?.year != null)
     }
 
     fun goTo(next: Page) {
@@ -158,6 +175,7 @@ internal class State(val device: Device, private val scope: CoroutineScope) {
     }
 
     private suspend fun loadShare(active: Client, name: String? = null, times: Boolean = false, rotate: Boolean = false) {
+        if (cardProfile == null) cardProfile = active.profile()
         val settings = active.sharing(name, times, rotate)
         sharing = settings
         qr = null
@@ -221,7 +239,7 @@ internal fun VRTime(device: Device) {
                             when (state.page) {
                                 Page.Calendar -> CalendarPanel(data, state)
                                 Page.Games -> GamesPanel(data)
-                                Page.Share -> SharingPanel(data, state)
+                                Page.Share -> SharingPanel(state)
                             }
                         }
                     } else if (!state.working) {

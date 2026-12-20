@@ -76,6 +76,7 @@ test("switching accounts cancels an export waiting on the previous account", asy
 test("an expired session clears previously loaded games", async () => {
   const app = dashboard();
   app.run('allAppsCache = [{appName: "Previous"}]');
+  app.run('selectedYear = 2024; selectedGame = "previous"; yearSlot.textContent = "2024 年"');
   Object.assign(app.element("hm-game"), { hidden: false, title: "Previous", onchange() {} });
   app.element("hm-summary").textContent = "活跃 1 天 · 1h";
   app.resolve(unauthorized);
@@ -86,14 +87,17 @@ test("an expired session clears previously loaded games", async () => {
   assert.equal(app.element("hm-game").title, "");
   assert.equal(app.element("hm-game").onchange, null);
   assert.equal(app.element("hm-summary").textContent, "");
+  assert.equal(app.element("hm-year").textContent, "");
+  assert.equal(app.run("selectedYear"), undefined);
+  assert.equal(app.run("selectedGame"), "");
 });
 
 test("a slow day response cannot replace the selected game's totals or sessions", async () => {
   const app = dashboard();
   app.switchUser();
   const stale = app.run('loadDay("2026-12-19")');
-  app.element("hm-game").value = "b";
   await app.run(`
+    selectedGame = "b";
     api = async () => ({ apps: [
       { canonicalId: "a", appName: "Twin", totalMs: 3600000, streamingMs: 3600000 },
       { canonicalId: "b", appName: "Twin", totalMs: 1200000, streamingMs: 600000 },
@@ -120,6 +124,63 @@ test("a failed device switch keeps day requests on the displayed platform", asyn
     loadOverview("quest");
   `);
   await app.run('loadDay("2026-12-19")');
-  assert.match(app.run("paths[0]"), /overview.*platform=quest/);
-  assert.match(app.run("paths.at(-1)"), /day.*platform=pico/);
+  assert.match(app.run("paths[0]"), /overview.*calendar=annual.*platform=quest/);
+  assert.match(app.run("paths.at(-1)"), /day.*calendar=annual.*platform=pico/);
+});
+
+test("the calendar keeps a valid year, skips gaps and falls back to the latest game year", async () => {
+  const app = dashboard();
+  app.resolve(unauthorized);
+  await app.ready;
+  app.run(`
+    const history = { today: "2026-03-01", years: [2025, 2023, 2020],
+      calendarGames: [{ id: "one", years: [2023, 2020] }] };
+  `);
+  assert.equal(app.run('yearFor(history, "one", 2020)'), 2020);
+  assert.equal(app.run('yearFor(history, "one", 2025)'), 2023);
+  assert.equal(app.run('yearFor(history, "", 2024)'), 2025);
+  assert.equal(app.run('yearFor(history, "missing", 2023)'), 2023);
+  assert.equal(app.run('yearFor({...history, years: []}, "", 2019)'), 2026);
+});
+
+test("a late year cannot replace a newer selection, and changing years does not reload the app ranking", async () => {
+  const app = dashboard();
+  app.switchUser();
+  app.resolve(unauthorized);
+  await app.ready;
+  const pending = app.run(`
+    const draws = [], paths = [];
+    const history = { today: "2026-03-01", years: [2026, 2024], calendarGames: [] };
+    setupHeatmap = data => draws.push(data.year);
+    let finish;
+    api = path => {
+      paths.push(path);
+      if (path.endsWith("year=2024")) return new Promise(resolve => { finish = resolve; });
+      return Promise.resolve({...history, year: 2026});
+    };
+    loadOverview("all", { year: 2024, gameId: "" });
+  `);
+  await app.run('loadOverview("all", { year: 2026, gameId: "" })');
+  app.run("finish({...history, year: 2024})");
+  await pending;
+  assert.equal(app.run("draws.join()"), "2026");
+  assert.equal(app.run("paths.length"), 2);
+});
+
+test("a failed calendar request restores the displayed year and game", async () => {
+  const app = dashboard();
+  app.switchUser();
+  app.resolve(unauthorized);
+  await app.ready;
+  app.element("hm-year-select").value = "2024";
+  app.element("hm-game").value = "other";
+  await app.run(`
+    selectedYear = 2026;
+    selectedGame = "current";
+    api = async () => { throw new Error("offline"); };
+    loadOverview("all", { year: 2024, gameId: "other" });
+  `);
+  assert.equal(app.element("hm-year-select").value, "2026");
+  assert.equal(app.element("hm-game").value, "current");
+  assert.match(app.element("hm-status").textContent, /无法读取 2024/);
 });

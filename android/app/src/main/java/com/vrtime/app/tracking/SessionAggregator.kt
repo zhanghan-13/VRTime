@@ -749,28 +749,34 @@ object SessionAggregator {
         }
     }
 
+    private fun playedDate(date: String, today: LocalDate): LocalDate? =
+        runCatching { LocalDate.parse(date) }.getOrNull()
+            ?.takeIf { it.year >= 1970 && it <= today && it.toString() == date }
+
+    // Apply the same date bounds as the annual API before a PCVR record can suppress headset time.
+    fun calendarSessions(sessions: List<PlaySession>, today: LocalDate): List<PlaySession> =
+        effectiveSessionsForTotals(sessions.filter { it.durationMs > 0 && playedDate(it.localDate, today) != null })
+
     fun computeSummary(
         sessions: List<PlaySession>,
         baselines: List<LegacyBaseline> = emptyList(),
         today: LocalDate = LocalDate.now(),
-        windowDays: Int = PlayCalendar.DAYS,
+        windowDays: Int? = null,
         preprocessed: Boolean = false
     ): OverviewSummary {
-        val startDate = today.minusDays((windowDays - 1).toLong())
-        val startStr = startDate.toString()
+        val startDate = windowDays?.let { today.minusDays(it - 1L) }
         val todayStr = today.toString()
-        val weekStartStr = today.minusDays(6).toString()
 
-        val effectiveSessions = if (preprocessed) sessions else effectiveSessionsForTotals(sessions)
+        val effectiveSessions = if (preprocessed) sessions else calendarSessions(sessions, today)
         val effectiveBaselines = if (preprocessed) baselines else effectiveBaselinesForTotals(effectiveSessions, baselines)
-        val inWindow = effectiveSessions.filter { it.localDate >= startStr && it.localDate <= todayStr }
-        val heatmap = computeHeatmapMap(inWindow)
+        val heatmap = computeHeatmapMap(effectiveSessions)
+        val dates = heatmap.keys.mapNotNull { playedDate(it, today) }.sorted()
+        val inWindow = if (startDate == null) dates else dates.filter { it >= startDate }
 
         val todayBucket = heatmap[todayStr]
-        val last7Ms = heatmap.values
-            .filter { it.date >= weekStartStr && it.date <= todayStr }
-            .sumOf { it.totalMs }
-        val exactWindowMs = inWindow.sumOf { it.durationMs }
+        val weekStart = today.minusDays(6)
+        val last7Ms = dates.takeLastWhile { it >= weekStart }.sumOf { heatmap.getValue(it.toString()).totalMs }
+        val exactWindowMs = inWindow.sumOf { heatmap.getValue(it.toString()).totalMs }
         val allExactMs = effectiveSessions.sumOf { it.durationMs }
 
         val legacyMs = effectiveBaselines.sumOf { it.durationMs }
@@ -787,24 +793,13 @@ object SessionAggregator {
 
         var longestStreak = 0
         var running = 0
-        for (i in 0 until windowDays) {
-            val d = startDate.plusDays(i.toLong()).toString()
-            if ((heatmap[d]?.totalMs ?: 0L) > 0L) {
-                running++
-                if (running > longestStreak) longestStreak = running
-            } else {
-                running = 0
-            }
+        var previous: LocalDate? = null
+        for (date in inWindow) {
+            running = if (previous?.plusDays(1) == date) running + 1 else 1
+            longestStreak = maxOf(longestStreak, running)
+            previous = date
         }
-        var currentStreak = running
-        if (currentStreak == 0) {
-            var yRunning = 0
-            for (i in (windowDays - 2) downTo 0) {
-                val d = startDate.plusDays(i.toLong()).toString()
-                if ((heatmap[d]?.totalMs ?: 0L) > 0L) yRunning++ else break
-            }
-            currentStreak = yRunning
-        }
+        val currentStreak = if (previous == today || previous == today.minusDays(1)) running else 0
 
         return OverviewSummary(
             todayMs = todayBucket?.totalMs ?: 0L,
@@ -815,7 +810,7 @@ object SessionAggregator {
             totalMs = lifetimeTotalMs,
             streamingMs = streamingMs,
             streamingSharePct = streamingPct,
-            activeDays = heatmap.count { it.value.totalMs > 0L },
+            activeDays = inWindow.size,
             currentStreak = currentStreak,
             longestStreak = longestStreak
         )
@@ -918,19 +913,21 @@ object SessionAggregator {
 
     /** Reuse the ranking's resolved groups across dates, including packages first seen on another day. */
     fun computeCalendar(apps: List<AppStat>, today: LocalDate): PlayCalendar {
-        val dates = today.minusDays(PlayCalendar.DAYS - 1L).toString()..today.toString()
         val games = linkedMapOf<String, String>()
-        val groups = mutableMapOf<String, MutableList<DailyAppGroup>>()
+        val years = mutableMapOf<Int, MutableMap<String, MutableList<DailyAppGroup>>>()
         for (app in apps) {
-            val byDate = app.sessions.filter { it.durationMs > 0 && it.localDate in dates }.groupBy { it.localDate }
-            if (byDate.isEmpty()) continue
-            games[app.canonicalId] = app.appName
+            val byDate = app.sessions.filter { it.durationMs > 0 }.groupBy { it.localDate }
             for ((date, sessions) in byDate) {
+                val day = playedDate(date, today) ?: continue
+                games[app.canonicalId] = app.appName
+                val groups = years.getOrPut(day.year) { mutableMapOf() }
                 groups.getOrPut(date) { mutableListOf() }.add(dayGroup(app, sessions))
             }
         }
-        groups.values.forEach { it.sortByDescending { group -> group.totalMs } }
-        return PlayCalendar(today, games, groups)
+        for (groups in years.values) {
+            groups.values.forEach { it.sortByDescending { group -> group.totalMs } }
+        }
+        return PlayCalendar(today, games, years)
     }
 
     fun groupDaySessions(

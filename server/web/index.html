@@ -104,48 +104,64 @@
     .stat-label { font-size: 12px; color: var(--text-2); }
     .stat-val { font-size: 22px; font-weight: 600; margin-top: 4px; }
     .stat-sub { font-size: 12px; color: var(--text-3); margin-top: 2px; }
-    .heatmap-box { padding: 16px 18px; }
+    .heatmap-box { padding: 16px 18px; container-type: inline-size; }
     .section-head {
       display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
       gap: 8px; margin-bottom: 12px;
     }
     .section-head h2 { margin: 0; font-size: 14px; font-weight: 600; }
-    .heatmap-title, .heatmap-tools, .heatmap-legend { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .heatmap-title, .heatmap-tools, .heatmap-legend, .heatmap-foot { display: flex; align-items: center; gap: 12px; min-width: 0; }
     .heatmap-title { flex-wrap: wrap; gap: 4px 12px; }
+    .heatmap-foot { flex-wrap: wrap; justify-content: space-between; gap: 6px; margin-top: 6px; }
     .heatmap-legend { gap: 5px; flex-shrink: 0; }
     #hm-summary { color: var(--accent); font-size: 12px; }
+    #hm-status:not(:empty) { margin: 0 0 10px; }
+    #hm-year { flex-shrink: 0; font-size: 14px; font-weight: 600; }
+    .year-switch { display: flex; align-items: center; border: 1px solid #2b374c; border-radius: 7px; background: var(--panel-alt); }
+    .year-switch button, .year-switch select {
+      background: transparent; border: 0; color: inherit; font: inherit; color-scheme: dark;
+      padding: 0 2px; min-height: 32px; border-radius: 6px; cursor: pointer;
+    }
+    .year-switch button { width: 32px; font: 22px/1 Arial; }
+    .year-switch button:disabled { opacity: .3; cursor: default; }
+    .year-switch button:enabled:hover { background: #223045; color: var(--accent); }
     #hm-game {
-      min-width: 0; max-width: 240px; padding: 6px 8px; color-scheme: dark;
+      min-width: 0; max-width: 240px; min-height: 34px; padding: 6px 8px; color-scheme: dark;
       border-radius: 7px; border: 1px solid #2b374c; background: var(--panel-alt);
       color: var(--text); font: inherit; font-size: 13px; text-overflow: ellipsis; cursor: pointer;
     }
     #hm-game:hover, #hm-game:focus-visible { border-color: var(--accent); }
-    @media (max-width: 760px) {
-      .heatmap-tools { width: 100%; justify-content: space-between; }
-      #hm-game { min-height: 38px; }
+    @container (max-width: 660px) {
+      .heatmap-tools { width: 100%; justify-content: space-between; gap: 8px; }
+      #hm-game { flex: 1; min-height: 40px; }
+      .year-switch button, .year-switch select { min-height: 38px; }
     }
     .heatmap-scroll {
-      --cell-size: clamp(16px, 2.3vw, 25px);
-      position: relative; overflow-x: auto; padding: 0 4px 5px; margin: 0 -4px;
+      --cell-size: 21px; --cell-gap: 4px;
+      position: relative; overflow-x: auto; scroll-padding-left: 26px; padding: 0 4px 5px; margin: 0 -4px;
+    }
+    @container (min-width: 780px) {
+      /* Fit up to 54 week columns, their gaps and the weekday labels. */
+      .heatmap-scroll { --cell-size: min(24px, calc((100cqw - 186px) / 54)); --cell-gap: 3px; }
     }
     .heatmap-wrap { display: flex; gap: 8px; width: max-content; min-width: 100%; }
     .heatmap-wrap > :last-child { flex-grow: 1; }
     .weekdays {
-      display: grid; grid-template-rows: repeat(7, var(--cell-size)); gap: 4px; align-items: center;
+      display: grid; grid-template-rows: repeat(7, var(--cell-size)); gap: var(--cell-gap); align-items: center;
       position: sticky; left: 0; z-index: 1; background: var(--panel); box-shadow: 4px 0 var(--panel), -4px 0 var(--panel);
-      padding-top: 20px; font-size: 11px; color: var(--text-3);
+      margin-top: 20px; font-size: 11px; color: var(--text-3);
     }
-    .months { display: flex; gap: 4px; height: 18px; font-size: 11px; color: var(--text-2); margin-bottom: 2px; }
+    .months { display: flex; gap: var(--cell-gap); height: 18px; font-size: 11px; color: var(--text-2); margin-bottom: 2px; }
     .month-cell, .grid-col { flex: 1 0 var(--cell-size); min-width: var(--cell-size); }
-    .month-cell { white-space: nowrap; }
-    .month-cell:last-child { display: flex; justify-content: flex-end; }
-    .grid-cols { display: flex; gap: 4px; }
-    .grid-col { display: flex; flex-direction: column; gap: 4px; }
+    .month-cell { contain: inline-size; white-space: nowrap; }
+    .grid-cols { display: flex; gap: var(--cell-gap); }
+    .grid-col { display: flex; flex-direction: column; gap: var(--cell-gap); }
     .grid-col > * { width: 100%; height: var(--cell-size); border: 0; padding: 0; }
     .heatmap-legend .cell { width: 13px; height: 13px; }
     .cell { border-radius: 3px; cursor: pointer; transition: transform 120ms ease; }
-    .grid-col .cell:hover { transform: scale(1.08); }
-    .cell.selected { outline: 2px solid #edf2f7; outline-offset: 1px; }
+    .grid-col .cell:enabled:hover { transform: scale(1.08); }
+    .grid-col .cell:disabled { opacity: .4; cursor: default; }
+    .cell.selected { outline: 2px solid #edf2f7; outline-offset: 0; }
     .split { display: grid; grid-template-columns: 7fr 5fr; gap: 16px; margin-top: 16px; }
     @media (max-width: 900px) { .split { grid-template-columns: 1fr; } }
     .box { min-width: 0; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
@@ -369,31 +385,36 @@
     <div class="panel heatmap-box">
       <div class="section-head">
         <div class="heatmap-title">
-          <h2>VR 活跃热力图（近 26 周）</h2>
+          <h2>VR 活跃热力图</h2>
           <span id="hm-summary" class="num" aria-live="polite"></span>
         </div>
         <div class="heatmap-tools">
           <select id="hm-game" aria-label="选择游戏" hidden></select>
-          <div class="muted heatmap-legend">
-            <span>少</span>
-            <span class="cell" style="background:#1a212e;cursor:default"></span>
-            <span class="cell" style="background:#0e4429;cursor:default"></span>
-            <span class="cell" style="background:#006d32;cursor:default"></span>
-            <span class="cell" style="background:#26a641;cursor:default"></span>
-            <span class="cell" style="background:#39d353;cursor:default"></span>
-            <span>多</span>
-          </div>
+          <div id="hm-year"></div>
         </div>
       </div>
+      <div id="hm-status" class="muted" role="status"></div>
       <div class="heatmap-scroll">
         <div class="heatmap-wrap">
           <div class="weekdays">
-            <span></span><span>一</span><span></span><span>三</span><span></span><span>五</span><span></span>
+            <span>一</span><span></span><span>三</span><span></span><span>五</span><span></span><span>日</span>
           </div>
           <div>
             <div class="months" id="hm-months"></div>
             <div class="grid-cols" id="hm-grid"></div>
           </div>
+        </div>
+      </div>
+      <div class="heatmap-foot muted">
+        <span id="hm-note"></span>
+        <div class="heatmap-legend">
+          <span>少</span>
+          <span class="cell" style="background:#1a212e;cursor:default"></span>
+          <span class="cell" style="background:#0e4429;cursor:default"></span>
+          <span class="cell" style="background:#006d32;cursor:default"></span>
+          <span class="cell" style="background:#26a641;cursor:default"></span>
+          <span class="cell" style="background:#39d353;cursor:default"></span>
+          <span>多</span>
         </div>
       </div>
     </div>
@@ -475,8 +496,12 @@
 
   <script>
     const gamePicker = document.getElementById("hm-game");
+    const yearSlot = document.getElementById("hm-year");
+    const calendarStatus = document.getElementById("hm-status");
     let headset = null;
     let mode = "all";
+    let selectedYear;
+    let selectedGame = "";
     let selectedDate = "";
     let authTab = "login";
     let currentUser = null;
@@ -621,6 +646,10 @@
       gamePicker.hidden = true;
       gamePicker.onchange = null;
       gamePicker.innerHTML = gamePicker.title = "";
+      selectedYear = undefined;
+      selectedGame = "";
+      yearSlot.className = yearSlot.textContent = calendarStatus.textContent = "";
+      document.getElementById("hm-note").textContent = "";
       document.getElementById("hm-summary").textContent = "";
       document.getElementById("hm-grid").innerHTML = "";
       document.getElementById("hm-months").innerHTML = "";
@@ -807,13 +836,13 @@
 
     async function loadDay(dateStr) {
       const request = ++dayRequest;
-      const gameId = gamePicker.value;
+      const gameId = selectedGame;
       selectedDate = dateStr;
       document.getElementById("day-heading").textContent = `${dateStr} 游玩记录`;
       document.getElementById("day-meta").textContent = "";
       document.getElementById("day-list").textContent = "加载中...";
       try {
-        const data = await api(`/api/v1/stats/day?date=${encodeURIComponent(dateStr)}&${queryParams()}`);
+        const data = await api(`/api/v1/stats/day?date=${encodeURIComponent(dateStr)}&calendar=annual&${queryParams()}`);
         if (request !== dayRequest) return;
         const apps = Array.isArray(data.apps) && data.apps.length
           ? data.apps
@@ -921,7 +950,12 @@
       }
     }
 
-    async function loadOverview(filter = mode) {
+    function yearFor(data, gameId, year) {
+      const years = data.calendarGames.find(game => game.id === gameId)?.years || data.years;
+      return years.includes(year) ? year : years[0] || Number(data.today.slice(0, 4));
+    }
+
+    async function loadOverview(filter = mode, selection) {
       if (!token) {
         updateAccountUI();
         resetDashboard();
@@ -931,14 +965,24 @@
       }
       const request = ++overviewRequest;
       if (!currentUser && (!await checkSession() || request !== overviewRequest)) return;
+      const year = selection?.year ?? selectedYear;
+      const gameId = selection?.gameId ?? selectedGame;
       try {
-        if (filter !== mode) setStatus("正在切换设备…");
+        calendarStatus.textContent = selection ? `正在读取 ${year} 年的记录…` : "";
         const params = queryParams(filter);
-        const [data, appsRes] = await Promise.all([
-          api(`/api/v1/stats/overview?days=182&${params}`),
-          api(`/api/v1/stats/apps?${params}${headset ? "&recent=1" : ""}`)
+        const getYear = y => api(`/api/v1/stats/overview?calendar=annual&${params}${y ? "&year=" + y : ""}`);
+        let [data, appsRes] = await Promise.all([
+          getYear(year),
+          selection ? null : api(`/api/v1/stats/apps?${params}${headset ? "&recent=1" : ""}`)
         ]);
         if (request !== overviewRequest) return;
+        // The selected game or platform may only have records in a different year.
+        const target = yearFor(data, gameId, year);
+        if (target !== data.year) {
+          data = await getYear(target);
+          if (request !== overviewRequest) return;
+        }
+        if (selection) return setupHeatmap(data, gameId);
         // Keep day requests on the displayed platform until its replacement arrives.
         mode = filter;
         document.querySelectorAll("#filter-seg button").forEach(b => b.classList.toggle("active", b.dataset.mode === mode));
@@ -956,41 +1000,82 @@
         document.getElementById("s-7d-sub").textContent = `日均 ${fmtMs(s.last7DaysMs / 7)}`;
         document.getElementById("s-total").textContent = `${(s.totalMs / 3600000).toFixed(1)}h`;
         const legacyPart = s.legacyMs > 0 ? ` · 含存量 ${(s.legacyMs / 3600000).toFixed(1)}h` : "";
-        document.getElementById("s-total-sub").textContent = `活跃 ${s.activeDays} 天${legacyPart}`;
+        document.getElementById("s-total-sub").textContent = `活跃 ${s.lifetimeActiveDays} 天${legacyPart}`;
         document.getElementById("s-streak").textContent = `${s.currentStreak} 天`;
-        document.getElementById("s-streak-sub").textContent = `最长 ${s.longestStreak} 天`;
+        document.getElementById("s-streak-sub").textContent = `最长 ${s.lifetimeLongestStreak} 天`;
         document.getElementById("s-stream").textContent = `${s.streamingSharePct}%`;
         document.getElementById("s-stream-sub").textContent = fmtMs(s.streamingMs);
 
         renderApps(allAppsCache);
-        await setupHeatmap(data);
+        await setupHeatmap(data, gameId);
       } catch (e) {
         if (request !== overviewRequest) return;
+        gamePicker.value = selectedGame;
+        const picker = document.getElementById("hm-year-select");
+        if (picker) picker.value = String(selectedYear);
+        if (selection) {
+          calendarStatus.textContent = `无法读取 ${year} 年的记录，请重新选择。`;
+          return;
+        }
         setStatus(`加载失败：${e.message}`, true);
         if (String(e.message).includes("登录")) openModal("auth-modal");
       }
     }
 
-    function setupHeatmap({ startDate, today, heatmap, calendarGames = [] }) {
-      const allDays = Object.fromEntries(heatmap.map(day => [day.date, day.totalMs]));
-      const previous = gamePicker.value;
-      gamePicker.replaceChildren(new Option("全部游戏", ""));
-      for (const game of calendarGames) gamePicker.add(new Option(game.appName, game.id));
-      gamePicker.hidden = !calendarGames.length;
-      if (calendarGames.some(game => game.id === previous)) gamePicker.value = previous;
-      gamePicker.onchange = () => {
-        const game = calendarGames.find(g => g.id === gamePicker.value);
-        gamePicker.title = game ? game.appName : "全部游戏";
-        renderHeatmap(startDate, today, game ? game.dailyMs : allDays);
-        return loadDay(selectedDate);
-      };
-      return gamePicker.onchange();
+    function renderYears(years) {
+      if (years.length < 2) {
+        yearSlot.className = "year-label";
+        yearSlot.textContent = `${selectedYear} 年`;
+        return;
+      }
+      if (yearSlot.className !== "year-switch") {
+        yearSlot.className = "year-switch";
+        yearSlot.innerHTML = `
+          <button class="year-prev" aria-label="上一年">‹</button>
+          <select id="hm-year-select" aria-label="选择年份"></select>
+          <button class="year-next" aria-label="下一年">›</button>`;
+      }
+      const [prev, picker, next] = yearSlot.children;
+      picker.replaceChildren();
+      for (const year of years) picker.add(new Option(`${year} 年`, year));
+      picker.value = String(selectedYear);
+      const index = years.indexOf(selectedYear);
+      prev.disabled = index < 0 || index === years.length - 1;
+      next.disabled = index <= 0;
+      const change = year => loadOverview(mode, { year, gameId: selectedGame });
+      prev.onclick = () => change(years[index + 1]);
+      next.onclick = () => change(years[index - 1]);
+      picker.onchange = () => change(Number(picker.value));
     }
 
-    function renderHeatmap(startStr, endStr, dailyMs) {
+    function setupHeatmap(data, gameId) {
+      const { year, years, today, heatmap, calendarGames } = data;
+      const game = calendarGames.find(g => g.id === gameId);
+      selectedYear = year;
+      selectedGame = game?.id || "";
+      calendarStatus.textContent = "";
+      gamePicker.replaceChildren(new Option("全部游戏", ""));
+      for (const g of calendarGames) gamePicker.add(new Option(g.appName, g.id));
+      gamePicker.hidden = !calendarGames.length;
+      gamePicker.value = selectedGame;
+      gamePicker.title = game?.appName || "全部游戏";
+      gamePicker.onchange = () => {
+        const id = gamePicker.value;
+        const target = yearFor(data, id, year);
+        if (target !== year) return loadOverview(mode, { year: target, gameId: id });
+        ++overviewRequest;
+        return setupHeatmap(data, id);
+      };
+      renderYears(game?.years || years);
+      const dailyMs = game ? game.dailyMs : Object.fromEntries(heatmap.map(day => [day.date, day.totalMs]));
+      renderHeatmap(year, today, dailyMs);
+      return loadDay(selectedDate);
+    }
+
+    function renderHeatmap(year, today, dailyMs) {
       const day = 86400000;
-      const start = Date.parse(startStr), end = Date.parse(endStr);
-      const first = start - new Date(start).getUTCDay() * day;
+      const start = Date.UTC(year, 0, 1), end = Date.UTC(year, 11, 31);
+      const first = start - ((new Date(start).getUTCDay() + 6) % 7) * day;
 
       const grid = document.getElementById("hm-grid");
       const months = document.getElementById("hm-months");
@@ -998,17 +1083,14 @@
       months.innerHTML = "";
       const cells = new Map();
       let lastMonth = -1;
-      let active = 0, total = 0, latest = endStr;
+      let active = 0, total = 0, latest = today.startsWith(year + "-") ? today : `${year}-01-01`;
       for (let week = first; week <= end; week += 7 * day) {
         const col = document.createElement("div");
         col.className = "grid-col";
         const mLabel = document.createElement("div");
         mLabel.className = "month-cell";
-        // Skip a short leading month so adjacent one-week labels never collide.
         const month = new Date(Math.min(week + 6 * day, end)).getUTCMonth();
-        if (month !== lastMonth && (week !== first || month === new Date(week + 13 * day).getUTCMonth())) {
-          mLabel.textContent = `${month + 1}月`;
-        }
+        if (month !== lastMonth) mLabel.textContent = `${month + 1}月`;
         lastMonth = month;
         months.appendChild(mLabel);
 
@@ -1019,15 +1101,21 @@
           }
           const iso = new Date(d).toISOString().slice(0, 10);
           const ms = dailyMs[iso] || 0;
+          const cell = document.createElement("button");
+          cell.className = "cell";
+          cell.style.background = heatColor(ms);
+          cell.disabled = iso > today;
+          cell.title = `${iso} · ${cell.disabled ? "尚未到来" : ms > 0 ? fmtMs(ms) : "未游玩"}`;
+          cell.setAttribute("aria-label", cell.title);
+          col.appendChild(cell);
+          if (cell.disabled) continue;
           if (ms > 0) {
+            cell.classList.add("played");
             active++;
             total += ms;
             latest = iso;
           }
-          const cell = document.createElement("button");
-          cell.className = "cell";
-          cell.style.background = heatColor(ms);
-          cell.title = `${iso} · ${ms > 0 ? fmtMs(ms) : "未游玩"}`;
+          cell.setAttribute("aria-pressed", "false");
           cell.tabIndex = -1;
           cells.set(d, cell);
           cell.onkeydown = e => {
@@ -1038,13 +1126,14 @@
           };
           cell.onclick = () => {
             selected.classList.remove("selected");
+            selected.setAttribute("aria-pressed", "false");
             selected.tabIndex = -1;
             selected = cell;
             selected.tabIndex = 0;
             cell.classList.add("selected");
+            cell.setAttribute("aria-pressed", "true");
             return loadDay(iso);
           };
-          col.appendChild(cell);
         }
         grid.appendChild(col);
       }
@@ -1052,10 +1141,21 @@
       if (!dailyMs[selectedDate]) selectedDate = latest;
       let selected = cells.get(Date.parse(selectedDate));
       selected.classList.add("selected");
+      selected.setAttribute("aria-pressed", "true");
       selected.tabIndex = 0;
-      const scroll = document.querySelector(".heatmap-scroll");
-      scroll.scrollLeft = selected.offsetLeft - scroll.clientWidth * .75;
+      revealCalendarDay();
     }
+
+    function revealCalendarDay() {
+      const grid = document.getElementById("hm-grid");
+      const selected = grid.querySelector(".selected");
+      const scroll = document.querySelector(".heatmap-scroll");
+      if (!selected || !scroll.clientWidth) return;
+      scroll.scrollLeft = selected.offsetLeft - scroll.clientWidth * .75;
+      document.getElementById("hm-note").textContent = !grid.querySelector(".played") ? "这一年没有游玩记录"
+        : scroll.scrollWidth > scroll.clientWidth ? "左右滑动查看全年" : "选择日期查看游玩记录";
+    }
+    if (window.ResizeObserver) new ResizeObserver(revealCalendarDay).observe(document.querySelector(".heatmap-scroll"));
 
     function renderApps(apps) {
       if (headset) return headset.renderTop(apps);

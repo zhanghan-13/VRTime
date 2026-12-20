@@ -53,8 +53,9 @@ internal fun CalendarPanel(profile: Profile, state: State) {
                     Text(duration(profile.week), color = Color.White, fontWeight = FontWeight.SemiBold)
                 }
                 Column(Modifier.weight(1f)) {
-                    Label("近 182 天活跃", color = Mint)
-                    Text("${profile.activeDays} 天", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    Label(if (profile.lifetimeActiveDays != null) "累计活跃" else "近 182 天活跃", color = Mint)
+                    Text("${profile.lifetimeActiveDays ?: profile.activeDays} 天", color = Color.White,
+                        fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -134,30 +135,76 @@ private fun GamePicker(games: List<CalendarGame>, state: State) {
 }
 
 @Composable
+private fun YearPicker(year: Int, years: List<Int>, state: State) {
+    var expanded by remember { mutableStateOf(false) }
+    val index = years.indexOf(year)
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically) {
+        TextButton(onClick = { state.selectYear(years[index + 1]) },
+            enabled = index in 0 until years.lastIndex && !state.working) { Text("上一年") }
+        Box {
+            TextButton(onClick = { expanded = true }, enabled = !state.working) {
+                Text("$year 年", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Ink)
+                Text("▾", Modifier.padding(start = 6.dp), fontSize = 18.sp)
+            }
+            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false },
+                modifier = Modifier.heightIn(max = 320.dp)) {
+                for (item in years) {
+                    DropdownMenuItem(
+                        text = { Text("$item 年", color = if (item == year) Green else Ink,
+                            fontWeight = if (item == year) FontWeight.Bold else FontWeight.Normal) },
+                        onClick = {
+                            expanded = false
+                            if (item != year) state.selectYear(item)
+                        }
+                    )
+                }
+            }
+        }
+        TextButton(onClick = { state.selectYear(years[index - 1]) },
+            enabled = index > 0 && !state.working) { Text("下一年") }
+    }
+}
+
+@Composable
 private fun Calendar(profile: Profile, state: State) {
     val selected = state.selectedDate
     val month = Month.of(selected)
     val heatmap = state.calendarGame?.dailyMs ?: profile.heatmap
+    val years = state.calendarGame?.years ?: profile.years
     fun moveTo(value: Month) {
         val date = heatmap.keys.filter { it.startsWith(value.key) }.maxOrNull()
-            ?: minOf(value.date(value.days), profile.today)
+            ?: minOf(value.date(value.days), profile.endDate)
         state.select(date)
     }
     Column(Modifier.fillMaxWidth().background(Color.White, Panel).padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (profile.calendarGames.isNotEmpty()) {
             GamePicker(profile.calendarGames, state)
-            Label("近 182 天活跃 ${heatmap.size} 天 · ${duration(heatmap.values.sum())}",
-                Modifier.padding(horizontal = 6.dp), color = Green)
+        }
+        if (profile.year != null && years.size > 1) {
+            YearPicker(profile.year, years, state)
+        }
+        if (profile.year != null || profile.calendarGames.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                if (profile.year != null && years.size <= 1) {
+                    Text("${profile.year} 年", fontWeight = FontWeight.Bold, color = Ink)
+                    Spacer(Modifier.weight(1f))
+                }
+                val range = if (profile.year == null) "近 182 天" else ""
+                Label("${range}活跃 ${heatmap.size} 天 · ${duration(heatmap.values.sum())}", color = Green)
+            }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = { moveTo(month.previous()) },
                 enabled = month.key > profile.startDate.take(7) && !state.working) { Text("上月") }
             Spacer(Modifier.weight(1f))
-            Text("${month.year} 年 ${month.month} 月", fontWeight = FontWeight.Bold, color = Ink)
+            val monthLabel = if (profile.year == null) "${month.year} 年 ${month.month} 月" else "${month.month} 月"
+            Text(monthLabel, fontWeight = FontWeight.Bold, color = Ink)
             Spacer(Modifier.weight(1f))
             TextButton(onClick = { moveTo(month.next()) },
-                enabled = month.key < profile.today.take(7) && !state.working) { Text("下月") }
+                enabled = month.key < profile.endDate.take(7) && !state.working) { Text("下月") }
         }
         Row(Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
             for (weekday in "一二三四五六日") {
@@ -173,7 +220,7 @@ private fun Calendar(profile: Profile, state: State) {
                         continue
                     }
                     val date = month.date(ordinal)
-                    val enabled = date in profile.startDate..profile.today
+                    val enabled = date in profile.startDate..profile.endDate
                     val ms = heatmap[date] ?: 0
                     val shape = RoundedCornerShape(9.dp)
                     val color = when {
@@ -196,7 +243,8 @@ private fun Calendar(profile: Profile, state: State) {
         }
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            Label(if (profile.calendarGames.isEmpty()) "最近 182 天" else "点选日期查看记录", Modifier.weight(1f))
+            Label(if (profile.year == null && profile.calendarGames.isEmpty()) "最近 182 天" else "点选日期查看记录",
+                Modifier.weight(1f))
             Label("少")
             for (color in listOf(Paper, Color(0xffc4efdb), Color(0xff75d4ab), Green)) {
                 Box(Modifier.size(12.dp).background(color, CircleShape))

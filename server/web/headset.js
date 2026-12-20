@@ -85,11 +85,7 @@ export function mountHeadset() {
       $("hs-" + button.dataset.tab).hidden = !active;
     }
     if (tab === "apps") revealSelection();
-    if (tab === "overview") {
-      const cell = $("hm-grid").querySelector(".selected");
-      const scroll = layout.querySelector(".heatmap-scroll");
-      if (cell) scroll.scrollLeft = cell.offsetLeft - scroll.clientWidth * .75;
-    }
+    if (tab === "overview") revealCalendarDay();
   }
   $("hs-rail").querySelectorAll("nav button").forEach(button => {
     button.onclick = () => navigate(button.dataset.tab);

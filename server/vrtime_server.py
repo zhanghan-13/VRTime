@@ -266,6 +266,26 @@ def ms_to_local_date(timestamp_ms: int, tz_offset_minutes: int = 480) -> str:
     return _local_time(timestamp_ms, tz_offset_minutes).date().isoformat()
 
 
+def _requested_year(qs: dict[str, list[str]]) -> int | None:
+    if "year" not in qs:
+        return None
+    if len(qs["year"]) != 1 or not re.fullmatch(r"[0-9]{4}", qs["year"][0]):
+        raise ValueError("请提供单个四位年份（YYYY）")
+    return int(qs["year"][0])
+
+
+def _calendar_date(date: str, today: dt.date, annual: bool) -> None:
+    earliest = dt.date(FIRST_PROFILE_YEAR, 1, 1) if annual else today - dt.timedelta(days=PROFILE_DAYS - 1)
+    try:
+        day = dt.date.fromisoformat(date)
+        if day.isoformat() != date or not earliest <= day <= today:
+            raise ValueError
+    except ValueError:
+        if annual:
+            raise ValueError(f"请选择 {earliest} 至 {today} 的日期（YYYY-MM-DD）") from None
+        raise ValueError(f"请选择最近 {PROFILE_DAYS} 天内的日期（YYYY-MM-DD）") from None
+
+
 def ms_to_local_datetime(timestamp_ms: int, tz_offset_minutes: int = 480) -> str:
     return _local_time(timestamp_ms, tz_offset_minutes).isoformat(sep=" ", timespec="seconds")
 
@@ -1644,9 +1664,12 @@ class VRTimeStore:
         days: int = 182,
         today_override: str | None = None,
         user_id: str = LEGACY_USER_ID,
+        *, annual: bool = False, year: int | None = None,
     ) -> dict[str, Any]:
-        sessions, baselines, aliases = self._stats_data(user_id, platform, category)
-        stats = self._overview_stats(sessions, baselines, days, today_override)
+        annual = annual or year is not None
+        today = today_override or ms_to_local_date(now_ms(), self.tz_offset_minutes)
+        sessions, baselines, aliases = self._stats_data(user_id, platform, category, today if annual else None)
+        stats = self._overview_stats(sessions, baselines, days, today, year, annual=annual)
         daily_ms = {}
         ranking = self._rank_apps(sessions, baselines, aliases, daily_ms)
         stats["topApps"] = ranking[:8]
@@ -1697,13 +1720,17 @@ class VRTimeStore:
 
     def _overview_stats(
         self, all_sessions: list[dict[str, Any]], all_baselines: list[dict[str, Any]],
-        days: int, today_override: str | None, year: int | None = None,
+        days: int, today_override: str | None, year: int | None = None, *, annual: bool = False,
     ) -> dict[str, Any]:
         days = max(7, min(days, 366))
         today_str = today_override or ms_to_local_date(now_ms(), self.tz_offset_minutes)
         today_date = dt.date.fromisoformat(today_str)
+        if annual and year is None:
+            year = max((int(s["localDate"][:4]) for s in all_sessions), default=today_date.year)
         start_date = today_date - dt.timedelta(days=days - 1)
         if year is not None:
+            if not FIRST_PROFILE_YEAR <= year <= today_date.year:
+                raise ValueError(f"请选择 {FIRST_PROFILE_YEAR} 至 {today_date.year} 年")
             start_date = dt.date(year, 1, 1)
             days = (min(today_date, dt.date(year, 12, 31)) - start_date).days + 1
         start_str = start_date.isoformat()
@@ -1821,24 +1848,18 @@ class VRTimeStore:
 
     def get_profile(
         self, user_id: str, display_name: str, show_times: bool, date: str | None = None,
-        *, public: bool = False, year: int | None = None,
+        *, public: bool = False, annual: bool = False, year: int | None = None,
     ) -> dict[str, Any]:
         # Explicit field lists keep new private metadata out of the public API.
         today = _local_time(now_ms(), self.tz_offset_minutes).date()
-        if public and year is not None and not FIRST_PROFILE_YEAR <= year <= today.year:
-            raise ValueError(f"请选择 {FIRST_PROFILE_YEAR} 至 {today.year} 年")
-        public_until = today.isoformat() if public else None
+        # Existing clients and share posters still use the default rolling window.
+        annual = public or annual or year is not None
+        through = today.isoformat() if annual else None
         if date is not None:
-            earliest = dt.date(FIRST_PROFILE_YEAR, 1, 1) if public else today - dt.timedelta(days=PROFILE_DAYS - 1)
-            try:
-                day = dt.date.fromisoformat(date)
-                if day.isoformat() != date or not earliest <= day <= today:
-                    raise ValueError
-            except ValueError:
-                if public:
-                    raise ValueError(f"请选择 {earliest} 至 {today} 的日期（YYYY-MM-DD）") from None
-                raise ValueError(f"请选择最近 {PROFILE_DAYS} 天内的日期（YYYY-MM-DD）") from None
-            details = self.get_day_sessions(date, user_id=user_id, public_until=public_until)
+            if year is not None and not FIRST_PROFILE_YEAR <= year <= today.year:
+                raise ValueError(f"请选择 {FIRST_PROFILE_YEAR} 至 {today.year} 年")
+            _calendar_date(date, today, annual)
+            details = self.get_day_sessions(date, user_id=user_id, public_until=through)
             apps = []
             for app in details["apps"]:
                 # Android daily and Windows SRUM hourly buckets lack exact start/end times.
@@ -1852,10 +1873,8 @@ class VRTimeStore:
             return {"date": date, "tzOffsetMinutes": self.tz_offset_minutes, "showTimes": show_times,
                     "totalMs": details["totalMs"], "apps": apps}
 
-        sessions, baselines, aliases = self._stats_data(user_id, public_until=public_until)
-        if public and year is None:
-            year = max((int(s["localDate"][:4]) for s in sessions), default=today.year)
-        stats = self._overview_stats(sessions, baselines, PROFILE_DAYS, today.isoformat(), year)
+        sessions, baselines, aliases = self._stats_data(user_id, public_until=through)
+        stats = self._overview_stats(sessions, baselines, PROFILE_DAYS, today.isoformat(), year, annual=annual)
         daily_ms = {}
         ranking = self._rank_apps(sessions, baselines, aliases, daily_ms)
         summary_keys = ("todayMs", "todaySessions", "last7DaysMs", "windowMs",
@@ -1863,9 +1882,10 @@ class VRTimeStore:
                         "currentStreak", "longestStreak")
         app_keys = ("totalMs", "sessionCount", "lastDate", "picoMs", "questMs", "pcvrMs", "androidMs")
         calendar = {}
-        if public:
+        if annual:
             calendar = {"year": stats["year"], "years": stats["years"]}
             summary_keys += ("lifetimeActiveDays", "lifetimeLongestStreak")
+        if public:
             for app in ranking:
                 if not app["sessionCount"]:
                     app["lastDate"] = ""
@@ -2614,7 +2634,10 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
-        qs = parse_qs(parsed.query, keep_blank_values=path.startswith("/api/v1/public/") or path == "/api/v1/leaderboard")
+        calendar_route = path in {"/api/v1/me/profile", "/api/v1/me/profile/day",
+                                  "/api/v1/stats/overview", "/api/v1/stats/day"}
+        qs = parse_qs(parsed.query, keep_blank_values=calendar_route or path.startswith("/api/v1/public/")
+                      or path == "/api/v1/leaderboard")
 
         if path in {"/leaderboard", "/leaderboard/"}:
             self._send_web_file("leaderboard.html")
@@ -2659,11 +2682,7 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
             data = None
             if match:
                 try:
-                    year = None
-                    if "year" in qs:
-                        if len(qs["year"]) != 1 or not re.fullmatch(r"[0-9]{4}", qs["year"][0]):
-                            raise ValueError("请提供单个四位年份（YYYY）")
-                        year = int(qs["year"][0])
+                    year = _requested_year(qs)
                     date = None
                     if match[2]:
                         if len(qs.get("date", [])) != 1:
@@ -2731,11 +2750,19 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
         uid = user["userId"]
 
         try:
+            annual = calendar_route and "calendar" in qs
+            if annual and qs["calendar"] != ["annual"]:
+                raise ValueError("请提供单个有效的日历范围")
+            year = _requested_year(qs) if annual else None
+            if annual and path.endswith("/day") and len(qs.get("date", [])) != 1:
+                raise ValueError("请提供单个日期（YYYY-MM-DD）")
             if path == "/api/v1/share":
                 self._send_share(self.server.store.get_share(uid))
             elif path in {"/api/v1/me/profile", "/api/v1/me/profile/day"}:
                 date = (qs.get("date") or [""])[0] if path.endswith("/day") else None
-                self._send_json(HTTPStatus.OK, self.server.store.get_profile(uid, user["displayName"], True, date))
+                self._send_json(HTTPStatus.OK, self.server.store.get_profile(
+                    uid, user["displayName"], True, date, annual=annual, year=year,
+                ))
             elif path == "/api/v1/auth/me":
                 devices = self.server.store.list_devices(user_id=uid)
                 self._send_json(HTTPStatus.OK, {"user": user, "deviceCount": len(devices)})
@@ -2771,18 +2798,23 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
                 days = int((qs.get("days") or ["182"])[0])
                 self._send_json(
                     HTTPStatus.OK,
-                    self.server.store.get_overview(platform=platform, category=category, days=days, user_id=uid),
+                    self.server.store.get_overview(platform=platform, category=category, days=days,
+                                                   user_id=uid, annual=annual, year=year),
                 )
             elif path == "/api/v1/stats/day":
                 date_str = (qs.get("date") or [""])[0]
                 if len(date_str) != 10:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing or invalid date (YYYY-MM-DD)"})
                     return
+                through = ms_to_local_date(now_ms(), self.server.store.tz_offset_minutes) if annual else None
+                if through:
+                    _calendar_date(date_str, dt.date.fromisoformat(through), annual=True)
                 platform = (qs.get("platform") or ["all"])[0]
                 category = (qs.get("category") or ["all"])[0]
                 self._send_json(
                     HTTPStatus.OK,
-                    self.server.store.get_day_sessions(date_str, platform=platform, category=category, user_id=uid),
+                    self.server.store.get_day_sessions(date_str, platform=platform, category=category, user_id=uid,
+                                                      public_until=through),
                 )
             elif path == "/api/v1/stats/apps":
                 platform = (qs.get("platform") or ["all"])[0]

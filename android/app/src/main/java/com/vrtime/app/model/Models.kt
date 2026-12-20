@@ -127,21 +127,23 @@ data class DailyAppGroup(
     val sessions: List<PlaySession>
 )
 
-/** A day tap can select an empty date. Changing the game or device prefers a played date. */
+/** Games span the whole history. Only the selected game's played years can be navigated. */
 data class PlayCalendar(
     val today: LocalDate = LocalDate.now(),
     val games: Map<String, String> = emptyMap(),
-    private val groups: Map<String, List<DailyAppGroup>> = emptyMap(),
+    private val groupsByYear: Map<Int, Map<String, List<DailyAppGroup>>> = emptyMap(),
     val gameId: String? = null,
+    private val preferredYear: Int? = null,
     private val preferredDate: String? = null,
     private val allowEmpty: Boolean = false
 ) {
-    companion object {
-        const val DAYS = 26 * 7
-    }
-
     private fun matches(group: DailyAppGroup) = gameId == null || gameId == group.canonicalId
 
+    val years = groupsByYear.filterValues { dates ->
+        gameId == null || dates.values.any { it.any(::matches) }
+    }.keys.sortedDescending()
+    val year = preferredYear?.takeIf { it in years } ?: years.firstOrNull() ?: today.year
+    private val groups = groupsByYear[year].orEmpty()
     val dailyMs = groups.mapValues { (_, apps) ->
         apps.sumOf { if (matches(it)) it.totalMs else 0L }
     }.filterValues { it > 0 }
@@ -149,14 +151,24 @@ data class PlayCalendar(
         ?: dailyMs.keys.maxOrNull() ?: today.toString()
     val selectedDayApps = groups[selectedDate].orEmpty().filter(::matches)
 
-    fun selectDate(date: String) = copy(preferredDate = date, allowEmpty = true)
+    fun selectDate(date: String): PlayCalendar {
+        val day = runCatching { LocalDate.parse(date) }.getOrNull() ?: return this
+        if (day.year != year || day > today) return this
+        return copy(preferredYear = year, preferredDate = date, allowEmpty = true)
+    }
 
-    fun selectGame(id: String?, date: String = selectedDate) =
-        copy(gameId = id?.takeIf { it in games }, preferredDate = date, allowEmpty = false)
+    fun selectYear(value: Int): PlayCalendar {
+        if (value == year || value !in years) return this
+        return copy(preferredYear = value, preferredDate = null, allowEmpty = false)
+    }
+
+    fun selectGame(id: String?) =
+        copy(gameId = id?.takeIf { it in games }, preferredYear = year, preferredDate = selectedDate, allowEmpty = false)
 
     fun restore(previous: PlayCalendar, sameDevice: Boolean): PlayCalendar {
-        val next = selectGame(previous.gameId, previous.selectedDate)
-        return if (sameDevice && previous.allowEmpty && previous.gameId == next.gameId && today == previous.today) {
+        val id = previous.gameId?.takeIf { it in games }
+        val next = copy(gameId = id, preferredYear = previous.year, preferredDate = previous.selectedDate)
+        return if (sameDevice && previous.allowEmpty && previous.gameId == id && today == previous.today) {
             next.selectDate(previous.selectedDate)
         } else next
     }

@@ -286,6 +286,63 @@ class ProfileTest(unittest.TestCase):
         self.assertNotIn("private.", json.dumps([data, app]))
         self.assertEqual([], self.request(PROFILE, token=self.login)["calendarGames"])
 
+    def test_private_calendars_share_one_annual_window_without_changing_posters(self):
+        def session(date, game, platform):
+            start = dt.datetime.fromisoformat(date + "T09:00:00+05:30")
+            return {"sessionId": date + game, "packageName": "sample." + game, "appName": game,
+                    "startTimeMs": int(start.timestamp() * 1000), "durationMs": 60_000, "platform": platform}
+
+        self.store.push_sync({"deviceId": "a", "sessions": [
+            session("2020-02-29", "Flight", "pico"), session("2020-02-29", "Trail", "quest"),
+            session("2020-12-31", "Flight", "pico"), session("2023-03-15", "Trail", "quest"),
+            session("2024-09-04", "Flight", "pico"), session("2026-01-01", "Future", "pico")
+        ], "baselines": [{"baselineId": "old", "packageName": "classic", "durationMs": 2_000}]},
+                             user_id=self.uid)
+        self.assertFalse(self.store.get_share(self.uid)["enabled"])
+        for path in (PROFILE, "/api/v1/stats/overview"):
+            annual = path + "?calendar=annual"
+            self.request(annual, status=401)
+            default = self.request(annual, token=self.login)
+            self.assertEqual([2024, 2023, 2020], default["years"])
+            self.assertEqual(2024, default["year"])
+            self.assertEqual(["2024-09-04"], [d["date"] for d in default["heatmap"]])
+            selected = self.request(annual + "&year=2020", token=self.login)
+            self.assertEqual("2020-01-01", selected["startDate"])
+            self.assertEqual(["2020-02-29", "2020-12-31"], [d["date"] for d in selected["heatmap"]])
+            games = {g["appName"]: g for g in selected["calendarGames"]}
+            self.assertEqual({"Flight", "Trail"}, set(games))
+            self.assertEqual([2024, 2020], games["Flight"]["years"])
+            self.assertEqual([2023, 2020], games["Trail"]["years"])
+            self.assertEqual({"2020-02-29": 60_000}, games["Trail"]["dailyMs"])
+            self.assertEqual(2, selected["summary"]["activeDays"])
+            self.assertEqual(180_000, selected["summary"]["windowMs"])
+            for data in (default, selected):
+                self.assertEqual(4, data["summary"]["lifetimeActiveDays"])
+                self.assertEqual(302_000, data["summary"]["totalMs"])
+                self.assertEqual(2_000, data["summary"]["legacyMs"])
+            self.assertNotIn("year", self.request(path, token=self.login))
+            self.assertEqual([], self.request(path, token=self.login)["heatmap"])
+        quest = self.request("/api/v1/stats/overview?calendar=annual&platform=quest", token=self.login)
+        self.assertEqual([2023, 2020], quest["years"])
+        self.assertEqual(2023, quest["year"])
+        for path in (PROFILE + "/day", "/api/v1/stats/day"):
+            day = self.request(path + "?calendar=annual&date=2020-02-29", token=self.login)
+            self.assertEqual(120_000, day["totalMs"])
+            self.assertEqual(2, len(day["apps"]))
+            self.assertTrue(all(app["sessions"] for app in day["apps"]))
+        self.assertFalse(self.store.get_share(self.uid)["enabled"])
+
+    def test_private_calendar_empty_and_invalid_input(self):
+        for path in (PROFILE, "/api/v1/stats/overview"):
+            calendar = self.request(path + "?calendar=annual", token=self.login)
+            self.assertEqual(2025, calendar["year"])
+            self.assertEqual([], calendar["years"])
+            for invalid in ("", "1969", "2026", "24", "2024&year=2024", "2024&year=", "2024.0"):
+                self.request(path + "?calendar=annual&year=" + invalid, token=self.login, status=400)
+        for path in (PROFILE + "/day", "/api/v1/stats/day"):
+            for invalid in ("", "2024-02-30", "1969-12-31", "2026-01-01", "2024-01-01&date="):
+                self.request(path + "?calendar=annual&date=" + invalid, token=self.login, status=400)
+
     def test_baselines_and_invalid_old_imports_do_not_create_active_days(self):
         path = PUBLIC + self.enable()
         self.store.push_sync({

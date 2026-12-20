@@ -14,6 +14,7 @@ import com.vrtime.app.tracking.RawDailyBucket
 import com.vrtime.app.tracking.RawEventType
 import com.vrtime.app.tracking.RawUsageEvent
 import com.vrtime.app.tracking.SessionAggregator
+import com.vrtime.app.ui.components.calendarWeeks
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -743,9 +744,9 @@ class SessionAggregatorTest {
     }
 
     @Test
-    fun calendarUsesFullCanonicalSessionsAndOnlyDatedPlayInRange() {
+    fun calendarUsesFullCanonicalSessionsAndOnlyDatedPlayInTheYear() {
         val today = LocalDate.parse("2026-12-04")
-        val first = today.minusDays(181).toString()
+        val first = "2026-01-01"
         val sessions = (0..12).map { play(1, it * 3) } + listOf(
             play(1, 45).copy(platform = DevicePlatform.PCVR, packageName = "steam:620980",
                 category = AppCategory.STREAMING, appName = "PC port"),
@@ -753,7 +754,7 @@ class SessionAggregatorTest {
                 packageName = "com.picovr.picostreamassistant", appName = "PICO 互联"),
             play(5, 60).copy(packageName = "other", appName = "Other game"),
             play(8).copy(localDate = first, packageName = "mapped", appName = "Custom title"),
-            play(1).copy(localDate = today.minusDays(182).toString(), packageName = "old", appName = "Old game"),
+            play(1).copy(localDate = "2025-12-31", packageName = "old", appName = "Old game"),
             play(1).copy(localDate = today.plusDays(1).toString(), packageName = "future", appName = "Future game"),
             play(0).copy(packageName = "zero", appName = "Nothing"),
             play(1).copy(packageName = "deleted", deleted = true)
@@ -762,10 +763,12 @@ class SessionAggregatorTest {
         val aliases = mapOf("mapped" to GameAlias("mapped", "game:beat_saber", "Beat Saber"))
         val apps = SessionAggregator.computeAppStats(sessions, listOf(archive), aliases)
         val all = SessionAggregator.computeCalendar(apps, today)
-        assertEquals(listOf("Beat Saber", "Other game"), all.games.values.toList())
+        assertEquals(listOf("Beat Saber", "Other game", "Old game"), all.games.values.toList())
+        assertEquals(listOf(2026, 2025), all.years)
         assertEquals(mapOf(first to 8 * minute, today.toString() to 19 * minute), all.dailyMs)
         assertEquals(2, all.selectedDayApps.size)
         val game = all.selectGame("game:beat_saber")
+        assertEquals(listOf(2026), game.years)
         assertEquals(mapOf(first to 8 * minute, today.toString() to 14 * minute), game.dailyMs)
         val day = game.selectedDayApps.single()
         assertEquals(14, day.sessions.size)
@@ -774,6 +777,79 @@ class SessionAggregatorTest {
         assertEquals("game:beat_saber", game.selectDate(first).selectedDayApps.single().canonicalId)
         assertEquals(all.dailyMs, game.selectGame(null).dailyMs)
         assertEquals("Archive", apps.first().appName)
+    }
+
+    @Test
+    fun calendarNavigatesOnlyPlayedYearsAndFallsBackWhenDataChanges() {
+        val today = LocalDate.parse("2026-03-01")
+        val older = play(5).copy(localDate = "2022-12-31")
+        val leap = play(15).copy(localDate = "2024-02-29")
+        val other = play(10).copy(localDate = "2026-01-01", packageName = "another", appName = "Another")
+        fun calendar(vararg sessions: PlaySession) =
+            SessionAggregator.computeCalendar(SessionAggregator.computeAppStats(sessions.toList()), today)
+
+        val all = calendar(older, leap, other)
+        assertEquals(listOf(2026, 2024, 2022), all.years)
+        assertEquals(2026, all.year)
+        assertEquals(all, all.selectYear(2025))
+        assertEquals(all, all.selectDate("2026-03-02"))
+        assertEquals(all, all.selectDate("2025-12-31"))
+        val game = all.selectGame("game:beat_saber")
+        assertEquals(listOf(2024, 2022), game.years)
+        assertEquals(2024, game.year)
+        assertEquals(mapOf("2024-02-29" to 15 * minute), game.dailyMs)
+        val past = game.selectYear(2022)
+        assertEquals("2022-12-31", past.selectedDate)
+        assertEquals(5 * minute, past.selectedDayApps.single().totalMs)
+        assertEquals(2022, past.selectGame(null).year)
+        assertEquals(2026, past.selectGame("pkg:another").year)
+        val emptyDay = past.selectDate("2022-01-01")
+        assertTrue(emptyDay.selectedDayApps.isEmpty())
+        assertEquals("2022-01-01", calendar(older, leap).restore(emptyDay, true).selectedDate)
+        assertEquals("2024-02-29", calendar(leap, other).restore(emptyDay, true).selectedDate)
+        assertEquals(2022, calendar(older).year)
+        val empty = calendar(
+            older.copy(localDate = "2021-02-29"),
+            older.copy(localDate = "2026-12-31"), older.copy(localDate = "0001-01-01")
+        ).restore(past, true)
+        assertEquals(null, empty.gameId)
+        assertTrue(empty.games.isEmpty() && empty.years.isEmpty() && empty.dailyMs.isEmpty())
+        assertEquals(today.year, empty.year)
+        assertEquals(today.toString(), empty.selectedDate)
+    }
+
+    @Test
+    fun annualGridCoversEachDayExactlyOnceIncludingLeapYearsWith54Columns() {
+        for (year in listOf(2000, 2023, 2024, 2025, 2026)) {
+            val weeks = calendarWeeks(year)
+            val start = LocalDate.of(year, 1, 1)
+            val expected = List(start.lengthOfYear()) { start.plusDays(it.toLong()) }
+            assertEquals(expected, weeks.flatMap { it.dates.filterNotNull() })
+            assertEquals((1..12).map { "${it}月" }, weeks.map { it.monthLabel }.filter { it.isNotEmpty() })
+            assertEquals(if (year == 2000) 54 else 53, weeks.size)
+            assertTrue(weeks.all { it.dates.size == 7 })
+        }
+    }
+
+    @Test
+    fun summaryCountsLifetimeActiveDatesAndCrossYearStreaksWhileTodayAndWeekRoll() {
+        val today = LocalDate.parse("2026-01-02")
+        val sessions = listOf(
+            "2023-12-30", "2023-12-31", "2024-01-01", "2024-01-02", "2024-01-02",
+            "2025-12-26", "2025-12-27", "2025-12-31", "2026-01-01", "2026-01-01", "2026-01-02",
+            "2026-01-03", "2023-02-29", "+02025-12-24"
+        ).map { play(1).copy(localDate = it) }
+        val summary = SessionAggregator.computeSummary(sessions, today = today)
+        assertEquals(9, summary.activeDays)
+        assertEquals(4, summary.longestStreak)
+        assertEquals(3, summary.currentStreak)
+        assertEquals(minute, summary.todayMs)
+        assertEquals(5 * minute, summary.last7DaysMs)
+        assertEquals(11 * minute, summary.exactWindowMs)
+        assertEquals(11 * minute, summary.totalMs)
+        val yesterday = SessionAggregator.computeSummary(sessions.filterNot { it.localDate == "2026-01-02" }, today = today)
+        assertEquals(2, yesterday.currentStreak)
+        assertEquals(4, yesterday.longestStreak)
     }
 
     @Test

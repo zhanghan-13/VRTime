@@ -160,11 +160,41 @@ def check_guest_timeline(page, store, root, now):
     expect(page.locator(".rank-page")).to_have_text("1 / 2")
 
 
+def check_private_years(page, *, dashboard):
+    panel = page.locator(".heatmap-box" if dashboard else ".annual")
+    cells = panel.locator("#hm-grid .cell" if dashboard else ".calendar .cell")
+    details = page.locator("#day-list" if dashboard else ".day-body")
+    years = panel.get_by_label("选择年份")
+    games = panel.get_by_label("选择游戏")
+    expect(years).to_have_value("2026")
+    assert years.locator("option").evaluate_all("opts => opts.map(o => o.value)") == ["2026", "2012"]
+    expect(cells).to_have_count(365)
+    expect(panel.locator('[aria-label^="2026-12-21"]')).to_be_disabled()
+    panel.get_by_role("button", name="上一年").click()
+    expect(years).to_have_value("2012")
+    expect(cells).to_have_count(366)
+    expect(details).to_contain_text("Leap")
+    expect(panel.locator('[aria-label^="2012-02-29"]')).to_have_attribute("aria-pressed", "true")
+    games.select_option(label="Leap")
+    expect(panel.locator(".year-label")).to_contain_text("2012")
+    expect(panel.locator(".year-switch")).to_have_count(0)
+    games.select_option(label="Trail")
+    expect(panel.locator(".year-label")).to_contain_text("2026")
+    expect(details).to_contain_text("Trail")
+    games.select_option(label="全部游戏")
+    years.select_option("2012")
+    expect(details).to_contain_text("Leap")
+    panel.get_by_role("button", name="下一年").click()
+    expect(years).to_have_value("2026")
+    expect(details).to_contain_text("<b>Game</b>")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
 def check_dashboard_filter(page):
     games = page.locator('.heatmap-box select[aria-label="选择游戏"]')
     expect(games.locator("option:checked")).to_have_text("全部游戏")
-    assert set(games.locator("option").all_text_contents()) == {"全部游戏", "<b>Game</b>", "Trail"}
-    assert page.locator("#hm-grid .cell").count() == 182
+    assert set(games.locator("option").all_text_contents()) == {"全部游戏", "<b>Game</b>", "Trail", "Leap"}
+    assert page.locator("#hm-grid .cell").count() == 365
     games.select_option(label="Trail")
     expect(page.locator("#day-list")).to_contain_text("Trail")
     assert page.locator("#day-list .day-group-card").count() == 1
@@ -217,7 +247,7 @@ def main():
         browser = pw.chromium.launch(channel="chrome", headless=True)
         stack.callback(browser.close)
         phone = dict(viewport={"width": 375, "height": 820}, has_touch=True, is_mobile=True)
-        owner = browser.new_page(**phone)
+        owner = browser.new_context(**phone).new_page()
         viewer = browser.new_page(**phone)
         errors = []
         for page in (owner, viewer):
@@ -236,7 +266,9 @@ def main():
         owner.fill("#password", "synthetic")
         owner.click("button[type=submit]")
         owner.wait_for_selector(".slot time")
-        assert owner.locator(".cell").count() == 182
+        assert owner.locator(".cell").count() == 365
+        expect(owner.locator(".year-label")).to_contain_text("2026")
+        expect(owner.locator(".year-switch")).to_have_count(0)
         assert "存量" in owner.locator(".rank-list").inner_text()
         check_profile_filter(owner)
         owner.click("#share")
@@ -273,6 +305,11 @@ def main():
             {"sessionId": "early", "appName": "<b>Game</b>", "packageName": "test.game", "durationMs": 60000,
              "platform": "quest", "startTimeMs": int(leap.timestamp() * 1000) - 60000}
         ]}, user_id=uid)
+        private_calendar = owner.context.new_page()
+        private_calendar.goto(root + "/mobile/")
+        check_private_years(private_calendar, dashboard=False)
+        assert "存量" in private_calendar.locator(".rank-list").inner_text()
+        private_calendar.close()
         viewer.reload()
         viewer.wait_for_selector(".slot time")
         assert "存量" not in viewer.locator("body").inner_text()
@@ -348,9 +385,10 @@ def main():
         viewer.get_by_text("访客主页链接已失效").wait_for()
         owner.goto(root + "/")
         owner.wait_for_selector("#btn-visitor")
-        owner.wait_for_selector(".heatmap-box select")
+        owner.wait_for_selector("#hm-game")
         assert owner.locator(".heatmap-box").evaluate("el => el.scrollWidth <= el.clientWidth")
         owner.set_viewport_size({"width": 1440, "height": 900})
+        check_private_years(owner, dashboard=True)
         check_dashboard_filter(owner)
         assert owner.get_attribute("#btn-visitor", "href") == private.public_url + "/p/" + store.get_share(uid)["token"]
         owner.click("#btn-share")

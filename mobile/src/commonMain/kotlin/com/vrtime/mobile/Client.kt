@@ -45,9 +45,14 @@ internal fun validOrigin(input: String, allowLoopback: Boolean): String {
 internal data class Profile(
     val owner: String, val today: String, val startDate: String,
     val total: Long, val week: Long, val activeDays: Int, val legacy: Long,
-    val heatmap: Map<String, Long>, val games: List<Game>, val calendarGames: List<CalendarGame>
+    val heatmap: Map<String, Long>, val games: List<Game>, val calendarGames: List<CalendarGame>,
+    val year: Int?, val years: List<Int>, val lifetimeActiveDays: Int?
+) {
+    val endDate = if (year == null) today else minOf(today, "$year-12-31")
+}
+internal data class CalendarGame(
+    val id: String, val name: String, val dailyMs: Map<String, Long>, val years: List<Int>
 )
-internal data class CalendarGame(val id: String, val name: String, val dailyMs: Map<String, Long>)
 internal data class Game(
     val name: String, val total: Long, val lastDate: String,
     val platforms: List<Pair<String, Long>>
@@ -69,6 +74,7 @@ private val platformLabels = mapOf("pico" to "PICO", "quest" to "Quest", "pcvr" 
 private fun JsonObject.string(key: String) = getValue(key).jsonPrimitive.content
 private fun JsonObject.long(key: String) = getValue(key).jsonPrimitive.long
 private fun JsonObject.objects(key: String) = getValue(key).jsonArray.map { it.jsonObject }
+private fun JsonObject.years() = this["years"]?.jsonArray.orEmpty().map { it.jsonPrimitive.int }
 
 internal class Client(private val device: Device, val session: Session) {
     private suspend fun request(path: String, method: String, body: JsonObject?): ByteArray {
@@ -105,16 +111,24 @@ internal class Client(private val device: Device, val session: Session) {
 
     suspend fun logout() { json("auth/logout", "POST", buildJsonObject {}) }
 
-    suspend fun profile(): Profile {
-        val data = json("me/profile")
+    // Sharing keeps the original rolling window even when viewing a previous year.
+    suspend fun profile() = parseProfile(json("me/profile"))
+
+    suspend fun calendar(year: Int? = null) =
+        parseProfile(json("me/profile?calendar=annual" + (year?.let { "&year=$it" } ?: "")))
+
+    private fun parseProfile(data: JsonObject): Profile {
         val summary = data.getValue("summary").jsonObject
+        val year = data["year"]?.jsonPrimitive?.intOrNull
         val heatmap = data.objects("heatmap").associate { it.string("date") to it.long("totalMs") }
-        // Older servers only send the combined calendar. Do not infer dates from lifetime rankings.
+        // Keep games played only in other years. Older servers just return the rolling window.
         val calendarGames = data["calendarGames"]?.jsonArray.orEmpty().mapNotNull { entry ->
             val game = entry.jsonObject
             val days = game.getValue("dailyMs").jsonObject.mapValues { it.value.jsonPrimitive.long }
                 .filter { (date, ms) -> date in heatmap && ms > 0 }
-            if (days.isEmpty()) null else CalendarGame(game.string("id"), game.string("appName"), days)
+            val years = game.years()
+            if (days.isEmpty() && years.isEmpty()) null
+            else CalendarGame(game.string("id"), game.string("appName"), days, years)
         }
         return Profile(
             data.string("displayName"), data.string("today"), data.string("startDate"),
@@ -125,12 +139,12 @@ internal class Client(private val device: Device, val session: Session) {
                 Game(app.string("appName"), app.long("totalMs"), app.string("lastDate"),
                     platformLabels.map { (key, label) -> label to app.long(key + "Ms") }
                         .filter { it.second > 0 }.sortedByDescending { it.second })
-            }, calendarGames
+            }, calendarGames, year, data.years(), summary["lifetimeActiveDays"]?.jsonPrimitive?.intOrNull
         )
     }
 
-    suspend fun day(date: String): Day {
-        val data = json("me/profile/day?date=" + date)
+    suspend fun day(date: String, annual: Boolean = false): Day {
+        val data = json("me/profile/day?" + (if (annual) "calendar=annual&" else "") + "date=$date")
         return Day(data.string("date"), data.long("totalMs"), data.long("tzOffsetMinutes").toInt(),
             data.objects("apps").map { app ->
                 DayGame(app["gameId"]?.jsonPrimitive?.contentOrNull, app.string("appName"), app.long("totalMs"), app.objects("sessions").map {

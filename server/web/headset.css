@@ -59,12 +59,13 @@
 #hs-overview .stat-val { font-size:clamp(21px,1.65vw,27px); line-height:1.35; }
 #hs-overview #s-7d-sub { color:var(--accent); }
 #hs-overview .heatmap-box { padding:20px; }
-#hs-overview .heatmap-scroll { --cell-size:clamp(16px,1.25vw,21px); overflow-x:auto; }
-#hs-overview .heatmap-wrap { min-width:0; }
+#hs-overview #hm-game { min-height:42px; font-size:14px; }
+#hs-overview .year-switch button, #hs-overview .year-switch select { min-height:40px; }
+#hs-overview .year-switch button { width:38px; font:24px/1 Arial; }
+#hs-overview #hm-summary { font-size:14px; }
 #hs-overview .grid-col > * { border-radius:4px; }
-#hs-overview .grid-col, #hs-overview .months, #hs-overview .grid-cols { gap:5px; }
 #hs-overview .months { font-size:13px; height:24px; }
-#hs-overview .weekdays { grid-template-rows:repeat(7,var(--cell-size)); gap:5px; font-size:13px; padding-top:26px; }
+#hs-overview .weekdays { font-size:13px; margin-top:26px; }
 #hs-overview .split { align-items:start; grid-template-columns:minmax(0,1.45fr) minmax(0,1fr); gap:var(--gap); }
 #hs-overview .day-group-head { padding:14px; }
 #hs-overview .day-group-left > div > div:first-child { font-size:16px !important; }

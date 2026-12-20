@@ -222,6 +222,7 @@ window.VRView = (() => {
 
   function activity(parent, data, days, getDay, onRevoked, section, gameId) {
     const annual = !!data.year;
+    const isGuest = !!onRevoked;
     const scroll = add(parent, 'div', 'scroll');
     const grid = add(scroll, 'div', 'calendar');
     const start = Date.parse(data.startDate), today = Date.parse(data.today);
@@ -279,10 +280,10 @@ window.VRView = (() => {
     legendFor(foot);
     section.replaceChildren();
     const title = add(section,'div','between day-head');
-    const label = add(title,annual ? 'h2' : 'h3','','游玩记录');
-    const content = add(section,'div',annual ? 'play-days' : 'day-body');
+    const label = add(title,isGuest ? 'h2' : 'h3','','游玩记录');
+    const content = add(section,'div',isGuest ? 'play-days' : 'day-body');
     let showDate;
-    if (annual) {
+    if (isGuest) {
       showDate = playDays(title, content, active, days,
         (data.calendarGames || []).filter(g => !gameId || g.id === gameId), select);
     } else {
@@ -313,7 +314,7 @@ window.VRView = (() => {
       reveal(cells.get(date));
       const body = showDate(date);
       body.replaceChildren();
-      if (!days.get(date)) return add(body,'p','blank',(annual ? dateLabel(date) + ' · ' : '') + '这天没有游玩记录');
+      if (!days.get(date)) return add(body,'p','blank',(isGuest ? dateLabel(date) + ' · ' : '') + '这天没有游玩记录');
       body.textContent = '正在读取记录…';
       try {
         const day = await getDay(date);
@@ -321,7 +322,7 @@ window.VRView = (() => {
         body.replaceChildren();
         const apps = gameId ? day.apps.filter(app => app.gameId === gameId) : day.apps;
         if (!apps.length) return add(body, 'p', 'blank', '这天没有游玩记录');
-        dayDetails(body, {...day, apps}, annual);
+        dayDetails(body, {...day, apps}, isGuest);
       } catch(e) {
         if (request !== seq || !body.isConnected) return;
         if (e.status===404 && onRevoked) return onRevoked();
@@ -413,7 +414,7 @@ window.VRView = (() => {
         draw(id);
       } catch(e) {
         if (seq !== request || !panel.isConnected) return;
-        if (e.status === 404) return onRevoked();
+        if (e.status === 404 && onRevoked) return onRevoked();
         draw(currentGame);
         status.textContent = '无法读取 ' + year + ' 年的记录。';
         add(status, 'button', '', '重试').onclick = () => change(id, year);
@@ -452,11 +453,11 @@ window.VRView = (() => {
     const panel = annual || add(columns,'section','panel recent');
     const details = annual && add(columns,'section','panel day');
     calendar(panel,details,data,getYear,getDay,onRevoked);
-    ranking(add(columns,'section','panel'),data.apps,!!getYear);
+    ranking(add(columns,'section','panel'),data.apps,!!onRevoked);
     const tz = Math.abs(data.tzOffsetMinutes);
     const zone = 'UTC' + (data.tzOffsetMinutes >= 0 ? '+' : '−') + pad(Math.floor(tz/60)) + ':' + pad(tz%60);
     const footer = add(root,'footer','','统计日期 ' + data.today + ' · ' + zone);
-    if (!getYear && s.legacyMs) add(footer,'div','','累计含 ' + duration(s.legacyMs) + ' 存量，日历只显示有日期的记录。');
+    if (!onRevoked && s.legacyMs) add(footer,'div','','累计含 ' + duration(s.legacyMs) + ' 存量，日历只显示有日期的记录。');
   }
   function message(root, title, text, retry) {
     root.replaceChildren();

@@ -24,9 +24,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,8 +37,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.platform.ViewConfiguration
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -44,6 +49,7 @@ import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vrtime.app.model.PlayCalendar
@@ -61,11 +67,24 @@ private fun heatColorForMs(durationMs: Long): Color {
     }
 }
 
-private data class HeatmapWeekColumn(
+internal data class HeatmapWeekColumn(
     val index: Int,
     val monthLabel: String,
     val dates: List<LocalDate?>
 )
+
+internal fun calendarWeeks(year: Int): List<HeatmapWeekColumn> {
+    val start = LocalDate.of(year, 1, 1)
+    val end = LocalDate.of(year, 12, 31)
+    val firstSunday = start.minusDays(start.dayOfWeek.value % 7L)
+    val weeks = ((end.toEpochDay() - firstSunday.toEpochDay()) / 7 + 1).toInt()
+    return List(weeks) { index ->
+        val sunday = firstSunday.plusWeeks(index.toLong())
+        val dates = List(7) { sunday.plusDays(it.toLong()).takeIf { day -> day.year == year } }
+        val month = dates.firstOrNull { it?.dayOfMonth == 1 }
+        HeatmapWeekColumn(index, if (month == null) "" else "${month.monthValue}月", dates)
+    }
+}
 
 @Composable
 private fun GamePicker(
@@ -121,53 +140,73 @@ private fun GamePicker(
 }
 
 @Composable
+private fun YearPicker(calendar: PlayCalendar, onSelect: (Int) -> Unit) {
+    val years = calendar.years
+    if (years.size < 2) return
+    val index = years.indexOf(calendar.year)
+    var expanded by remember(years) { mutableStateOf(false) }
+    Surface(
+        shape = RoundedCornerShape(9.dp), color = VRColors.SurfaceAlt,
+        border = BorderStroke(1.dp, VRColors.Border)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(enabled = index < years.lastIndex, onClick = { onSelect(years[index + 1]) }) {
+                Icon(VRIcons.ChevronDown, "上一年", Modifier.size(20.dp).rotate(90f))
+            }
+            Box {
+                Row(
+                    Modifier.heightIn(min = 48.dp).clickable { expanded = true }.padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Text("${calendar.year} 年", fontSize = 13.sp, color = VRColors.TextPrimary)
+                    Icon(VRIcons.ChevronDown, "选择年份", Modifier.size(16.dp), tint = VRColors.TextSecondary)
+                }
+                DropdownMenu(
+                    expanded = expanded, onDismissRequest = { expanded = false },
+                    modifier = Modifier.heightIn(max = 308.dp), containerColor = VRColors.SurfaceElevated
+                ) {
+                    years.forEach { year ->
+                        val active = year == calendar.year
+                        DropdownMenuItem(
+                            text = { Text("$year 年", color = if (active) VRColors.Emerald else VRColors.TextPrimary) },
+                            modifier = Modifier.semantics { selected = active },
+                            onClick = {
+                                expanded = false
+                                onSelect(year)
+                            }
+                        )
+                    }
+                }
+            }
+            IconButton(enabled = index > 0, onClick = { onSelect(years[index - 1]) }) {
+                Icon(VRIcons.ChevronDown, "下一年", Modifier.size(20.dp).rotate(-90f))
+            }
+        }
+    }
+}
+
+@Composable
 fun ContributionHeatmapCard(
     calendar: PlayCalendar,
     onSelectDate: (String) -> Unit,
     onSelectGame: (String?) -> Unit,
+    onSelectYear: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val cellHeight = 20.dp
-    val cellGap = 4.dp
+    val cellGap = 3.dp
 
     val today = calendar.today
-    val startDate = today.minusDays(PlayCalendar.DAYS - 1L)
-    val columns = remember(startDate, today) {
-        val result = mutableListOf<HeatmapWeekColumn>()
-        // Sunday = 0 .. Saturday = 6
-        val padStart = startDate.dayOfWeek.value % 7
-        var cursor = startDate.minusDays(padStart.toLong())
-        var lastMonth = -1
-        var colIndex = 0
-        while (!cursor.isAfter(today)) {
-            val weekDates = (0 until 7).map {
-                val d = cursor
-                cursor = cursor.plusDays(1)
-                if (d.isBefore(startDate) || d.isAfter(today)) null else d
-            }
-            val firstOfMonth = weekDates.firstOrNull { it != null && it.dayOfMonth == 1 }
-            val firstValid = weekDates.firstOrNull { it != null }
-            val monthCandidate = firstOfMonth ?: firstValid?.takeIf {
-                colIndex == 0 && it.month == cursor.plusDays(6).month
-            }
-            val monthText = if (monthCandidate != null && monthCandidate.monthValue != lastMonth) {
-                lastMonth = monthCandidate.monthValue
-                "${monthCandidate.monthValue}月"
-            } else {
-                ""
-            }
-            result += HeatmapWeekColumn(colIndex, monthText, weekDates)
-            colIndex++
-        }
-        result
-    }
+    val columns = remember(calendar.year) { calendarWeeks(calendar.year) }
 
     val scrollState = rememberScrollState()
     // Keep hit targets usable on narrow screens and spread weeks across wider headset panels.
     val viewport = scrollState.viewportSize
     val density = LocalDensity.current
     val pitchPx = with(density) {
-        maxOf(26.dp.roundToPx(), (viewport + cellGap.roundToPx()) / columns.size)
+        val fit = (viewport + cellGap.roundToPx()) / columns.size
+        if (fit >= 16.dp.roundToPx()) fit else 24.dp.roundToPx()
     }
     val colPitch = with(density) { pitchPx.toDp() }
     val cellWidth = colPitch - cellGap
@@ -196,7 +235,9 @@ fun ContributionHeatmapCard(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             BoxWithConstraints(Modifier.fillMaxWidth()) {
-                val compact = maxWidth < 550.dp
+                val multiYear = calendar.years.size > 1
+                val compact = maxWidth < if (multiYear) 740.dp else 550.dp
+                val sideBySide = multiYear && maxWidth >= 360.dp
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         Modifier.fillMaxWidth(),
@@ -205,7 +246,7 @@ fun ContributionHeatmapCard(
                     ) {
                         Column(Modifier.weight(1f)) {
                             Text(
-                                "VR 活跃热力图（近 ${PlayCalendar.DAYS / 7} 周）",
+                                if (multiYear) "VR 活跃热力图" else "${calendar.year} 年 VR 活跃热力图",
                                 fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = VRColors.TextPrimary
                             )
                             Text(
@@ -213,7 +254,10 @@ fun ContributionHeatmapCard(
                                 fontSize = 12.sp, color = VRColors.Emerald
                             )
                         }
-                        if (!compact) GamePicker(calendar, onSelectGame, Modifier.widthIn(max = 228.dp))
+                        if (!compact) {
+                            GamePicker(calendar, onSelectGame, Modifier.widthIn(max = 228.dp))
+                            YearPicker(calendar, onSelectYear)
+                        }
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -225,7 +269,19 @@ fun ContributionHeatmapCard(
                             Text("多", fontSize = 11.sp, color = VRColors.TextSecondary)
                         }
                     }
-                    if (compact) GamePicker(calendar, onSelectGame, Modifier.fillMaxWidth())
+                    if (compact && sideBySide) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(Modifier.weight(1f)) { GamePicker(calendar, onSelectGame, Modifier.fillMaxWidth()) }
+                            YearPicker(calendar, onSelectYear)
+                        }
+                    } else if (compact) {
+                        YearPicker(calendar, onSelectYear)
+                        GamePicker(calendar, onSelectGame, Modifier.fillMaxWidth())
+                    }
                 }
             }
 
@@ -282,38 +338,49 @@ fun ContributionHeatmapCard(
                         }
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(cellGap)) {
-                        columns.forEach { col ->
-                            Column(verticalArrangement = Arrangement.spacedBy(cellGap)) {
-                                col.dates.forEach { date ->
-                                    if (date == null) {
-                                        Spacer(modifier = Modifier.size(cellWidth, cellHeight))
-                                    } else {
-                                        val iso = date.toString()
-                                        val totalMs = calendar.dailyMs[iso] ?: 0L
-                                        val isSelected = iso == calendar.selectedDate
-                                        Box(
-                                            modifier = Modifier
-                                                .size(cellWidth, cellHeight)
-                                                .clip(RoundedCornerShape(3.dp))
-                                                .background(heatColorForMs(totalMs))
-                                                .then(
-                                                    if (isSelected) {
-                                                        Modifier.border(
-                                                            1.5.dp,
-                                                            VRColors.TextPrimary,
-                                                            RoundedCornerShape(3.dp)
-                                                        )
-                                                    } else {
-                                                        Modifier
+                    // Compose's default 48 dp touch expansion overlaps adjacent dates in a full year.
+                    // Let each date include its own share of the gap, never its neighbour's centre.
+                    val config = LocalViewConfiguration.current
+                    val targets = remember(config, colPitch) {
+                        object : ViewConfiguration by config {
+                            override val minimumTouchTargetSize = DpSize(colPitch, cellHeight + cellGap)
+                        }
+                    }
+                    CompositionLocalProvider(LocalViewConfiguration provides targets) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(cellGap)) {
+                            columns.forEach { col ->
+                                Column(verticalArrangement = Arrangement.spacedBy(cellGap)) {
+                                    col.dates.forEach { date ->
+                                        if (date == null) {
+                                            Spacer(modifier = Modifier.size(cellWidth, cellHeight))
+                                        } else {
+                                            val iso = date.toString()
+                                            val totalMs = calendar.dailyMs[iso] ?: 0L
+                                            val isSelected = iso == calendar.selectedDate
+                                            val future = date > today
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(cellWidth, cellHeight)
+                                                    .clip(RoundedCornerShape(3.dp))
+                                                    .background(if (future) VRColors.Heat0.copy(alpha = .35f) else heatColorForMs(totalMs))
+                                                    .then(
+                                                        if (isSelected) {
+                                                            Modifier.border(
+                                                                1.5.dp,
+                                                                VRColors.TextPrimary,
+                                                                RoundedCornerShape(3.dp)
+                                                            )
+                                                        } else {
+                                                            Modifier
+                                                        }
+                                                    )
+                                                    .semantics {
+                                                        contentDescription = if (future) "$iso · 尚未到来" else "$iso · ${formatDuration(totalMs)}"
+                                                        selected = isSelected
                                                     }
-                                                )
-                                                .semantics {
-                                                    contentDescription = "$iso · ${formatDuration(totalMs)}"
-                                                    selected = isSelected
-                                                }
-                                                .clickable { onSelectDate(iso) }
-                                        )
+                                                    .clickable(enabled = !future) { onSelectDate(iso) }
+                                            )
+                                        }
                                     }
                                 }
                             }

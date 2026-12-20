@@ -187,7 +187,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                     // Deduplicate / suppress streaming-transport connectors (e.g. PICO 互联) against
                     // the FULL account dataset FIRST before applying platform filters (`PICO`/`Quest`/etc.)
                     // so switching to the `PICO` tab never resurrects superseded streaming-connector time.
-                    val effectiveAllSessions = SessionAggregator.effectiveSessionsForTotals(activeSessions)
+                    val effectiveAllSessions = SessionAggregator.calendarSessions(activeSessions, today)
                     val effectiveAllBaselines = SessionAggregator.effectiveBaselinesForTotals(
                         sessions = effectiveAllSessions,
                         baselines = activeBaselines
@@ -277,6 +277,10 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
 
     fun selectHeatmapGame(id: String?) {
         _uiState.update { it.copy(calendar = it.calendar.selectGame(id)) }
+    }
+
+    fun selectHeatmapYear(year: Int) {
+        _uiState.update { it.copy(calendar = it.calendar.selectYear(year)) }
     }
 
     fun updateSearch(query: String) {

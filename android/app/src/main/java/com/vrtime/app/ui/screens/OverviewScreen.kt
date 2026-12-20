@@ -61,6 +61,7 @@ fun OverviewScreen(
     isWideLayout: Boolean,
     onSelectDate: (String) -> Unit,
     onSelectGame: (String?) -> Unit,
+    onSelectYear: (Int) -> Unit,
     onOpenApp: (String) -> Unit,
     onViewAllApps: () -> Unit,
     modifier: Modifier = Modifier
@@ -76,6 +77,7 @@ fun OverviewScreen(
         ContributionHeatmapCard(
             calendar = state.calendar,
             onSelectGame = onSelectGame,
+            onSelectYear = onSelectYear,
             onSelectDate = onSelectDate
         )
 

@@ -22,12 +22,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 @Composable
-internal fun SharingPanel(profile: Profile, state: State) {
+internal fun SharingPanel(state: State) {
+    val profile = state.cardProfile
     val share = state.sharing
     val qr = state.qr
     val layer = rememberGraphicsLayer()
     val full = Modifier.fillMaxWidth()
-    if (!state.shareLoaded) {
+    if (!state.shareLoaded || profile == null) {
         if (!state.working) TextButton({ state.goTo(Page.Share) }) { Text("重试") }
         return
     }

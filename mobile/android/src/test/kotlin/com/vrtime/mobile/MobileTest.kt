@@ -161,7 +161,7 @@ class MobileTest {
                 {"id":"old","appName":"Old","dailyMs":{"2024-01-01":1000,"2026-12-12":0}}
             ]}"""
         device.responses = mapOf(
-            "me/profile" to summary,
+            "me/profile?calendar=annual" to summary,
             "me/profile/day?date=2026-12-12" to """{"date":"2026-12-12","totalMs":600000,"tzOffsetMinutes":480,
                 "apps":[{"gameId":"a","appName":"Twin","totalMs":600000,"sessions":[]}]}""",
             "me/profile/day?date=2026-11-08" to """{"date":"2026-11-08","totalMs":1200000,"tzOffsetMinutes":480,
@@ -172,6 +172,8 @@ class MobileTest {
         val state = State(device, CoroutineScope(Dispatchers.Unconfined))
         state.refresh()
         assertEquals("", state.error)
+        assertNull(state.profile?.year) // The server ignored calendar=annual and returned 182 days.
+        assertEquals("2026-12-12", state.profile?.endDate)
         assertEquals("2026-12-12", state.selectedDate)
         assertEquals(listOf("a", "b"), state.profile?.calendarGames?.map { it.id })
         state.filterGame("b")
@@ -195,7 +197,7 @@ class MobileTest {
         assertEquals(0L, state.day?.total)
         state.refresh()
         assertEquals("b", state.calendarGame?.id)
-        device.responses = device.responses + ("me/profile" to summary.replace("\"b\"", "\"c\""))
+        device.responses = device.responses + ("me/profile?calendar=annual" to summary.replace("\"b\"", "\"c\""))
         state.refresh()
         assertNull(state.calendarGame)
         state.filterGame("a")
@@ -205,5 +207,118 @@ class MobileTest {
         assertNull(state.calendarGame)
         assertNull(state.day)
         assertEquals("", state.selectedDate)
+    }
+
+    private val annualPath = "me/profile?calendar=annual"
+    private val dayPath = "me/profile/day?calendar=annual&date="
+
+    private fun annualDevice() = TestDevice().apply {
+        storeSession(Session(DEFAULT_ORIGIN, "token").encode())
+        val summary = """"displayName":"Player","today":"2026-12-20","apps":[],
+            "years":[2026,2024],"summary":{"totalMs":420000,"legacyMs":60000,
+                "activeDays":1,"lifetimeActiveDays":2,"last7DaysMs":240000}"""
+        val current = """{$summary,"year":2026,"startDate":"2026-01-01",
+            "heatmap":[{"date":"2026-12-19","totalMs":240000}],"calendarGames":[
+                {"id":"a","appName":"Both","years":[2026,2024],"dailyMs":{"2026-12-19":240000}},
+                {"id":"b","appName":"Leap","years":[2024],"dailyMs":{}}
+            ]}"""
+        responses = mapOf(
+            annualPath to current,
+            "$annualPath&year=2026" to current,
+            "$annualPath&year=2024" to """{$summary,"year":2024,"startDate":"2024-01-01",
+                "heatmap":[{"date":"2024-02-29","totalMs":120000}],"calendarGames":[
+                    {"id":"a","appName":"Both","years":[2026,2024],"dailyMs":{"2024-02-29":30000}},
+                    {"id":"b","appName":"Leap","years":[2024],"dailyMs":{"2024-02-29":90000}}
+                ]}""",
+            dayPath + "2026-12-19" to """{"date":"2026-12-19","totalMs":240000,"tzOffsetMinutes":480,
+                "apps":[{"gameId":"a","appName":"Both","totalMs":240000,"sessions":[]}]}""",
+            dayPath + "2024-02-29" to """{"date":"2024-02-29","totalMs":120000,"tzOffsetMinutes":480,
+                "apps":[{"gameId":"a","appName":"Both","totalMs":30000,"sessions":[]},
+                        {"gameId":"b","appName":"Leap","totalMs":90000,"sessions":[]}]}""",
+            "me/profile" to """{"displayName":"Player","today":"2026-12-20","startDate":"2026-06-22","apps":[],
+                "summary":{"totalMs":420000,"legacyMs":60000,"activeDays":1,"last7DaysMs":240000},
+                "heatmap":[{"date":"2026-12-19","totalMs":240000}]}""",
+            "share" to """{"enabled":false}""",
+            "auth/logout" to "{}"
+        )
+    }
+
+    @Test fun changingGamesAndYearsSkipsGapsAndKeepsTheShareCardOnItsOwnWindow() {
+        val device = annualDevice()
+        val state = State(device, CoroutineScope(Dispatchers.Unconfined))
+        state.refresh()
+        assertEquals("", state.error)
+        assertEquals(2026, state.profile?.year)
+        assertEquals(listOf(2026, 2024), state.profile?.years)
+        assertEquals("2026-12-20", state.profile?.endDate)
+        state.selectYear(2025)
+        assertEquals(2026, state.profile?.year)
+        state.filterGame("b")
+        assertEquals(listOf(2024), state.calendarGame?.years)
+        assertEquals(2024, state.profile?.year)
+        assertEquals(2, state.profile?.lifetimeActiveDays)
+        assertEquals(1, state.profile?.activeDays)
+        assertEquals("2024-12-31", state.profile?.endDate)
+        assertEquals("2024-02-29", state.selectedDate)
+        assertEquals(90_000L, state.day?.total)
+        state.selectYear(2026)
+        assertEquals(2024, state.profile?.year)
+        state.goTo(Page.Share)
+        assertTrue(state.shareLoaded)
+        assertEquals("2026-06-22", state.cardProfile?.startDate)
+        assertEquals(mapOf("2026-12-19" to 240_000L), state.cardProfile?.heatmap)
+        assertEquals(2024, state.profile?.year)
+        state.goTo(Page.Calendar)
+        state.filterGame("a")
+        assertEquals(30_000L, state.day?.total)
+        state.selectYear(2026)
+        assertEquals("a", state.calendarGame?.id)
+        assertEquals("2026-12-19", state.selectedDate)
+        assertEquals(240_000L, state.day?.total)
+        state.logout()
+        assertNull(state.cardProfile)
+        assertNull(state.calendarGame)
+        assertNull(state.profile)
+    }
+
+    @Test fun failedYearRequestPreservesCurrentViewAndRefreshRecoversWhenAHistoryEntryDisappears() {
+        val device = annualDevice()
+        val state = State(device, CoroutineScope(Dispatchers.Unconfined))
+        state.refresh()
+        device.code = 503
+        state.filterGame("b")
+        assertTrue(state.error.isNotBlank())
+        assertEquals(2026, state.profile?.year)
+        assertNull(state.calendarGame)
+        assertEquals("2026-12-19", state.day?.date)
+        device.code = 200
+        state.selectYear(2024)
+        assertEquals("", state.error)
+        assertEquals("2024-02-29", state.day?.date)
+        device.responses = device.responses + ("$annualPath&year=2024" to
+            """{"displayName":"Player","today":"2026-12-20","startDate":"2024-01-01","apps":[],
+                "summary":{"totalMs":300000,"legacyMs":60000,"last7DaysMs":240000,
+                    "activeDays":0,"lifetimeActiveDays":1},
+                "year":2024,"years":[2026],"heatmap":[],"calendarGames":[]}""")
+        state.refresh()
+        assertEquals(2026, state.profile?.year)
+        assertEquals("2026-12-19", state.day?.date)
+    }
+
+    @Test fun withoutDatedRecordsTheAnnualCalendarOpensOnTodayAndOffersNoYears() {
+        val device = annualDevice()
+        device.responses = mapOf(
+            annualPath to """{"displayName":"Player","today":"2026-01-01","startDate":"2026-01-01","apps":[],
+                "summary":{"totalMs":60000,"legacyMs":60000,"last7DaysMs":0,"activeDays":0,"lifetimeActiveDays":0},
+                "year":2026,"years":[],"heatmap":[],"calendarGames":[]}""",
+            dayPath + "2026-01-01" to """{"date":"2026-01-01","totalMs":0,"tzOffsetMinutes":480,"apps":[]}"""
+        )
+        val state = State(device, CoroutineScope(Dispatchers.Unconfined))
+        state.refresh()
+        assertEquals("", state.error)
+        assertTrue(state.profile!!.years.isEmpty())
+        assertEquals("2026-01-01", state.selectedDate)
+        assertEquals(state.profile?.startDate, state.profile?.endDate)
+        assertEquals(0L, state.day?.total)
     }
 }

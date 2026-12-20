@@ -40,8 +40,11 @@
     logout.hidden = $('#controls').hidden = false;
     profile.textContent = '正在读取游玩记录…';
     try {
-      const data = await request('me/profile');
-      if (id === generation) VRView.render(profile,data,date=>request('me/profile/day?date='+date));
+      const calendar = 'me/profile?calendar=annual';
+      const data = await request(calendar);
+      if (id === generation) VRView.render(profile, data,
+        date => request('me/profile/day?calendar=annual&date=' + date),
+        null, data.year ? year => request(calendar + '&year=' + year) : null);
     } catch(e) {
       if (id === generation) VRView.message(profile,'无法读取记录','请检查网络及服务端版本。',refresh);
     }
