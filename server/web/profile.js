@@ -1,6 +1,7 @@
 /* Shared by the private phone view and the read-only, cookie-free guest view. */
 window.VRView = (() => {
   const DAY = 86400000;
+  const PAGE_SIZE = 6;
   const platforms = { pico: 'PICO', quest: 'Quest', pcvr: 'PCVR', android: 'Android' };
   const palette = ['#e9efed','#b3ead2','#69d5a9','#17ac7c','#007252'];
   const level = ms => !(ms > 0) ? 0 : ms < 1800000 ? 1 : ms < 3600000 ? 2 : ms < 7200000 ? 3 : 4;
@@ -69,6 +70,25 @@ window.VRView = (() => {
     ctx.restore();
   }
 
+  function pageControls(header, kind, title, count, go) {
+    const pages = Math.ceil(count / PAGE_SIZE);
+    if (pages < 2) return () => {};
+    const controls = add(header, 'div', 'actions ' + kind + '-nav');
+    const label = add(controls, 'span', 'muted ' + kind + '-page');
+    label.setAttribute('aria-live', 'polite');
+    const prev = add(controls, 'button', kind + '-prev', '‹');
+    const next = add(controls, 'button', kind + '-next', '›');
+    prev.setAttribute('aria-label', title + '上一页');
+    next.setAttribute('aria-label', title + '下一页');
+    return index => {
+      label.textContent = (index + 1) + ' / ' + pages;
+      prev.disabled = index === 0;
+      next.disabled = index === pages - 1;
+      prev.onclick = () => go(index - 1);
+      next.onclick = () => go(index + 1);
+    };
+  }
+
   function ranking(parent, apps, isGuest) {
     const header = add(parent, 'div', 'between rank-head');
     const head = isGuest ? add(header, 'div', 'rank-title') : header;
@@ -76,9 +96,8 @@ window.VRView = (() => {
     add(head, 'span', 'muted', apps.length + ' 款应用');
     if (!apps.length) return add(parent, 'p', 'blank', '暂时没有游戏记录');
     const list = add(parent, 'ol', 'rank-list');
-    const size = 6;
     function append(start) {
-      for (let i = start; i < Math.min(start + size, apps.length); i++) {
+      for (let i = start; i < Math.min(start + PAGE_SIZE, apps.length); i++) {
         const app = apps[i];
         const item = add(list, 'li', 'rank-item');
         add(item, 'span', '', pad(i + 1));
@@ -93,7 +112,7 @@ window.VRView = (() => {
         if (tags.length) add(row, 'div', 'muted', tags.join(' · '));
       }
     }
-    if (apps.length <= size) return append(0);
+    if (apps.length <= PAGE_SIZE) return append(0);
     if (!isGuest) {
       const more = add(parent, 'button', 'more');
       const next = () => {
@@ -104,23 +123,12 @@ window.VRView = (() => {
       more.onclick = next;
       return next();
     }
-    const pages = Math.ceil(apps.length / size);
-    const controls = add(header, 'div', 'actions rank-nav');
-    const label = add(controls, 'span', 'muted rank-page');
-    label.setAttribute('aria-live', 'polite');
-    const prev = add(controls, 'button', 'rank-prev', '‹');
-    const next = add(controls, 'button', 'rank-next', '›');
-    prev.setAttribute('aria-label', '最常玩上一页');
-    next.setAttribute('aria-label', '最常玩下一页');
+    const updatePage = pageControls(header, 'rank', '最常玩', apps.length, page);
     function page(index) {
-      label.textContent = (index + 1) + ' / ' + pages;
-      prev.disabled = index === 0;
-      next.disabled = index === pages - 1;
-      prev.onclick = () => page(index - 1);
-      next.onclick = () => page(index + 1);
+      updatePage(index);
       list.replaceChildren();
-      list.start = 1 + index * size;
-      append(index * size);
+      list.start = 1 + index * PAGE_SIZE;
+      append(index * PAGE_SIZE);
     }
     page(0);
   }
@@ -159,20 +167,21 @@ window.VRView = (() => {
   }
 
   // Use the calendar totals for collapsed rows. Only the selected date needs a day request.
-  function playDays(parent, active, days, games, select) {
-    const size = 6;
+  function playDays(header, parent, active, days, games, select) {
     const recent = active.slice().reverse();
-    let start = 0;
+    const updatePage = pageControls(header, 'day', '游玩记录', recent.length,
+      page => select(recent[page * PAGE_SIZE]));
+    let page = 0;
     return date => {
-      // Include a selected empty date without changing which days the arrows visit.
-      const dates = days.has(date) ? recent : [...recent, date].sort().reverse();
-      const index = dates.indexOf(date);
-      if (index < start || index >= start + size) start = index - 1;
-      start = Math.max(0, Math.min(start, dates.length - size));
+      // Empty calendar dates leave the current page and its boundaries intact.
+      const index = recent.indexOf(date);
+      if (index >= 0) page = Math.floor(index / PAGE_SIZE);
+      updatePage(page);
+      const start = page * PAGE_SIZE;
       const restoreFocus = parent.contains(document.activeElement);
       parent.replaceChildren();
-      let body;
-      for (const key of dates.slice(start, start + size)) {
+      let body = index < 0 ? add(parent, 'div', 'day-body') : null;
+      for (const key of recent.slice(start, start + PAGE_SIZE)) {
         const row = add(parent, 'div', 'play-day');
         row.dataset.date = key;
         const button = add(row, 'button', 'play-summary');
@@ -186,7 +195,6 @@ window.VRView = (() => {
           button.setAttribute('aria-disabled', 'true');
           add(button, 'span', 'muted', '周' + '日一二三四五六'[new Date(key).getUTCDay()]);
           body = add(row, 'div', 'day-body');
-          body.setAttribute('aria-live', 'polite');
           if (restoreFocus) button.focus({preventScroll:true});
         } else {
           const main = matches.reduce((a, b) => !a || b.dailyMs[key] > a.dailyMs[key] ? b : a, null);
@@ -196,6 +204,7 @@ window.VRView = (() => {
         }
         if (!selected || matches.length > 1) add(button, 'b', '', duration(days.get(key)));
       }
+      body.setAttribute('aria-live', 'polite');
       return body;
     };
   }
@@ -271,13 +280,24 @@ window.VRView = (() => {
     section.replaceChildren();
     const title = add(section,'div','between day-head');
     const label = add(title,annual ? 'h2' : 'h3','','游玩记录');
-    const controls = add(title,'div','actions');
-    const prev = add(controls,'button','','‹'), next = add(controls,'button','','›');
-    prev.setAttribute('aria-label','上一个游玩日'); next.setAttribute('aria-label','下一个游玩日');
     const content = add(section,'div',annual ? 'play-days' : 'day-body');
-    const timeline = annual && playDays(content, active, days,
-      (data.calendarGames || []).filter(g => !gameId || g.id === gameId), select);
-    if (!annual) content.setAttribute('aria-live','polite');
+    let showDate;
+    if (annual) {
+      showDate = playDays(title, content, active, days,
+        (data.calendarGames || []).filter(g => !gameId || g.id === gameId), select);
+    } else {
+      const controls = add(title,'div','actions');
+      const prev = add(controls,'button','','‹'), next = add(controls,'button','','›');
+      prev.setAttribute('aria-label','上一个游玩日'); next.setAttribute('aria-label','下一个游玩日');
+      content.setAttribute('aria-live','polite');
+      showDate = date => {
+        const before = active.filter(d=>d<date).pop(), after = active.find(d=>d>date);
+        prev.disabled = !before; next.disabled = !after;
+        prev.onclick = () => select(before); next.onclick = () => select(after);
+        label.textContent = (date === data.today ? '今天' : dateLabel(date)) + ' · ' + duration(days.get(date) || 0);
+        return content;
+      };
+    }
     let request = 0;
     function reveal(cell) {
       const rect = cell.getBoundingClientRect(), box = scroll.getBoundingClientRect();
@@ -291,13 +311,9 @@ window.VRView = (() => {
         if (annual) cell.tabIndex = date===key ? 0 : -1;
       }
       reveal(cells.get(date));
-      const before = active.filter(d=>d<date).pop(), after = active.find(d=>d>date);
-      prev.disabled = !before; next.disabled = !after;
-      prev.onclick = () => select(before); next.onclick = () => select(after);
-      if (!annual) label.textContent = (date === data.today ? '今天' : dateLabel(date)) + ' · ' + duration(days.get(date) || 0);
-      const body = annual ? timeline(date) : content;
+      const body = showDate(date);
       body.replaceChildren();
-      if (!days.get(date)) return add(body,'p','blank','这天没有游玩记录');
+      if (!days.get(date)) return add(body,'p','blank',(annual ? dateLabel(date) + ' · ' : '') + '这天没有游玩记录');
       body.textContent = '正在读取记录…';
       try {
         const day = await getDay(date);

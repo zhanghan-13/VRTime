@@ -35,7 +35,9 @@ def check_profile_filter(page, *, guest=False):
     expect(selected).to_contain_text("20 分钟")
     if guest:
         expect(page.locator(".play-day")).to_have_count(1)
-    assert page.get_by_role("button", name="下一个游玩日").is_disabled()
+        expect(page.locator(".day-head button:visible")).to_have_count(0)
+    else:
+        expect(page.get_by_role("button", name="下一个游玩日")).to_be_disabled()
     assert page.locator(".hero").inner_text() == overview
     assert page.locator(".rank-list").inner_text() == ranking
     games.select_option(label="全部游戏")
@@ -44,6 +46,11 @@ def check_profile_filter(page, *, guest=False):
     expect(selected).to_contain_text("30 分钟")
     expect(page.locator(".year-count")).to_have_text("活跃 2 天")
     expect(page.locator(".calendar-total")).to_have_text("40 分钟")
+    if not guest:
+        page.get_by_role("button", name="下一个游玩日").click()
+        expect(titles).to_have_text(["<b>Game</b>"])
+        page.get_by_role("button", name="上一个游玩日").click()
+        expect(titles).to_have_text(["Trail", "<b>Game</b>"])
 
 
 def check_guest_timeline(page, store, root, now):
@@ -68,17 +75,28 @@ def check_guest_timeline(page, store, root, now):
     days = page.locator(".columns > .day .play-day")
     selected = page.locator('.play-day[aria-current="date"]')
     titles = page.locator(".day-body strong:visible")
+    counter = page.locator(".day-head .day-page")
+    prev_page, next_page = page.locator(".day-prev"), page.locator(".day-next")
+    first = [f"2026-12-{n}" for n in (20, 18, 16, 14, 12, 10)]
+    last = ["2026-12-08", "2026-12-06"]
+
+    def dates():
+        return days.evaluate_all("rows => rows.map(row => row.dataset.date)")
+
     expect(titles).to_have_text(["Run 0"])
     assert requests == ["2026-12-20"]  # Collapsed days use calendar summaries.
-    assert days.evaluate_all("rows => rows.map(row => row.dataset.date)") == [
-        f"2026-12-{n}" for n in (20, 18, 16, 14, 12, 10)]
+    assert dates() == first
     expect(selected).to_have_attribute("data-date", "2026-12-20")
-    expect(page.get_by_role("button", name="下一个游玩日")).to_be_disabled()
+    expect(counter).to_have_text("1 / 2")
+    expect(prev_page).to_have_accessible_name("游玩记录上一页")
+    expect(next_page).to_have_accessible_name("游玩记录下一页")
+    expect(prev_page).to_be_disabled()
     expect(days.last.locator(".play-summary")).to_contain_text("Run 5")
     days.last.locator("button.play-summary").click()
     expect(page.locator('.cell[aria-label^="2026-12-10"]')).to_have_attribute("aria-pressed", "true")
     expect(selected).to_have_attribute("data-date", "2026-12-10")
     expect(titles).to_have_text(["Run 5", "Run 2"])
+    assert dates() == first
     selected.locator(".day-more").click()
     expect(titles).to_have_text(["Run 5", "Run 2", "Run 1"])
 
@@ -92,25 +110,54 @@ def check_guest_timeline(page, store, root, now):
     expect(ranking.first).to_contain_text("07")
     expect(page.locator(".rank-next")).to_be_disabled()
     expect(titles).to_have_text(["Run 5", "Run 2", "Run 1"])
-    page.get_by_role("button", name="上一个游玩日").click()
+    next_page.click()
+    expect(counter).to_have_text("2 / 2")
+    expect(next_page).to_be_disabled()
     expect(selected).to_have_attribute("data-date", "2026-12-08")
+    expect(page.locator('.cell[aria-label^="2026-12-08"]')).to_have_attribute("aria-pressed", "true")
     expect(titles).to_have_text(["Run 6"])
-    expect(days).to_have_count(6)
-    page.locator('.cell[aria-label^="2026-12-07"]').click()
-    expect(selected).to_have_attribute("data-date", "2026-12-07")
-    expect(selected).to_contain_text("这天没有游玩记录")
-    page.get_by_role("button", name="上一个游玩日").click()
+    assert dates() == last
+    prev_page.click()
+    expect(counter).to_have_text("1 / 2")
+    expect(selected).to_have_attribute("data-date", "2026-12-20")
+    expect(titles).to_have_text(["Run 0"])
+    assert dates() == first
+
+    # An empty day can show a message without displacing any real day on a full page.
+    page.locator('.cell[aria-label^="2026-12-19"]').click()
+    expect(page.locator(".day-body .blank")).to_contain_text("这天没有游玩记录")
+    expect(selected).to_have_count(0)
+    expect(counter).to_have_text("1 / 2")
+    assert dates() == first
+    page.locator('.cell[aria-label^="2026-12-06"]').click()
+    expect(counter).to_have_text("2 / 2")
+    expect(selected).to_have_attribute("data-date", "2026-12-06")
     expect(titles).to_have_text(["Run 7"])
-    expect(page.get_by_role("button", name="上一个游玩日")).to_be_disabled()
-    expect(ranking).to_have_count(2)
+    assert dates() == last
+    assert requests == ["2026-12-20", "2026-12-10", "2026-12-08", "2026-12-20", "2026-12-06"]
+
+    games = page.locator('select[aria-label="选择游戏"]')
+    games.select_option(label="Run 1")
+    expect(titles).to_have_text(["Run 1"])
+    assert dates() == ["2026-12-18", "2026-12-10"]
+    expect(page.locator(".day-head button:visible")).to_have_count(0)
+    expect(counter).not_to_be_visible()
+    games.select_option(label="全部游戏")
+    expect(counter).to_have_text("1 / 2")
+    assert dates() == first
+    expect(page.locator(".rank-page")).to_have_text("2 / 2")
+    expect(ranking.locator("strong")).to_have_text(["Run 6", "Run 7"])
     page.locator(".rank-prev").click()
     expect(ranking).to_have_count(6)
-    assert requests == ["2026-12-20", "2026-12-10", "2026-12-08", "2026-12-06"]
     page.set_viewport_size({"width": 320, "height": 720})
     assert page.evaluate("""() => {
       const [days, games] = [...document.querySelectorAll('.columns > .panel')].map(e => e.getBoundingClientRect());
       return days.bottom < games.top && days.left === games.left && document.documentElement.scrollWidth <= innerWidth;
     }""")
+    next_page.click()
+    expect(titles).to_have_text(["Run 6"])
+    assert dates() == last
+    expect(page.locator(".rank-page")).to_have_text("1 / 2")
 
 
 def check_dashboard_filter(page):
@@ -238,7 +285,7 @@ def main():
         games = viewer.locator('select[aria-label="选择游戏"]')
         assert years.input_value() == "2026"
         assert years.locator("option").evaluate_all("opts => opts.map(o => o.value)") == ["2026", "2012"]
-        viewer.click('[aria-label="上一个游玩日"]')
+        viewer.click('.play-day[data-date="2026-12-19"] button.play-summary')
         games.select_option(label="Leap")
         expect(viewer.locator(".year-label")).to_contain_text("2012")
         assert not viewer.locator(".year-switch").count()
@@ -342,7 +389,7 @@ def main():
         check_guest_timeline(viewer, store, private.public_url, now)
         assert not errors, errors
         print("PASS: poster, QR, copy, direct guest link, active years, game filters on three views, "
-              "guest timeline, rank pagination, time privacy, rotation, revocation, QR failure")
+              "guest timeline and rank pagination, time privacy, rotation, revocation, QR failure")
 
 
 if __name__ == "__main__":
