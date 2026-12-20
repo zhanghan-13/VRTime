@@ -227,6 +227,23 @@ def resolve_canonical_game(
     return f"pkg:{pkg_low}", (app_name.strip() or package_name), False
 
 
+def _game_resolver(aliases: dict[str, tuple[str, str]]):
+    """Apply the ranking's title fallback in first-play order, across dates."""
+    titles: dict[str, str] = {}
+    names: dict[str, str] = {}
+
+    def resolve(pkg: str, app_name: str) -> tuple[str, str, bool]:
+        cid, name, custom = resolve_canonical_game(pkg, app_name, aliases)
+        title = normalize_title_key(name)
+        if len(title) >= 3:
+            first = titles.setdefault(title, cid)
+            if not custom and cid.startswith("pkg:"):
+                cid = first
+        return cid, names.setdefault(cid, name), custom
+
+    return resolve
+
+
 def now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -1628,7 +1645,10 @@ class VRTimeStore:
     ) -> dict[str, Any]:
         sessions, baselines, aliases = self._stats_data(user_id, platform, category)
         stats = self._overview_stats(sessions, baselines, days, today_override)
-        stats["topApps"] = self._rank_apps(sessions, baselines, aliases)[:8]
+        daily_ms = {}
+        ranking = self._rank_apps(sessions, baselines, aliases, daily_ms)
+        stats["topApps"] = ranking[:8]
+        stats["calendarGames"] = self._calendar_games(ranking, daily_ms, stats)
         stats["devices"] = self.list_devices(user_id=user_id)
         return stats
 
@@ -1643,7 +1663,7 @@ class VRTimeStore:
                 f"""
                 SELECT * FROM play_sessions
                 WHERE {where_sql}
-                ORDER BY start_time_ms ASC
+                ORDER BY start_time_ms, package_name, app_name
                 """,
                 params,
             ).fetchall()
@@ -1722,8 +1742,7 @@ class VRTimeStore:
         calendar = {}
         lifetime = {}
         if year is not None:
-            first_year = min(today_date.year - 1, year, int(dates[0][:4]) if dates else today_date.year)
-            calendar = {"year": year, "years": list(range(today_date.year, first_year - 1, -1))}
+            calendar = {"year": year, "years": sorted({int(d[:4]) for d in dates}, reverse=True)}
             lifetime = {"lifetimeActiveDays": len(dates), "lifetimeLongestStreak": longest_streak}
             dates = [d for d in dates if d.startswith(f"{year}-")]
             _, longest_streak = self._streaks(dates, today_date)
@@ -1769,16 +1788,43 @@ class VRTimeStore:
             return "未命名应用"
         return name
 
+    @staticmethod
+    def _profile_game_id(user_id: str, cid: str) -> str:
+        # Match day rows to calendar entries without publishing package names or account IDs.
+        return hashlib.sha256(f"{user_id}\0{cid}".encode()).hexdigest()[:24]
+
+    def _calendar_games(
+        self, ranking: list[dict[str, Any]], daily_ms: dict[str, dict[str, int]],
+        stats: dict[str, Any], profile_user: str | None = None,
+    ) -> list[dict[str, Any]]:
+        # Only return dated play in this view. Annual profiles also need the
+        # available years for games last played outside the displayed year.
+        window = {day["date"] for day in stats["heatmap"]}
+        games = []
+        for app in ranking:
+            cid = app["canonicalId"]
+            dates = daily_ms.get(cid, {})
+            visible = {d: ms for d, ms in dates.items() if d in window}
+            if not dates or (not visible and "year" not in stats):
+                continue
+            game = {
+                "id": self._profile_game_id(profile_user, cid) if profile_user else cid,
+                "appName": self._profile_app_name(app) if profile_user else app["appName"],
+                "dailyMs": visible,
+            }
+            if "year" in stats:
+                game["years"] = sorted({int(d[:4]) for d in dates}, reverse=True)
+            games.append(game)
+        return games
+
     def get_profile(
         self, user_id: str, display_name: str, show_times: bool, date: str | None = None,
         *, public: bool = False, year: int | None = None,
     ) -> dict[str, Any]:
         # Explicit field lists keep new private metadata out of the public API.
         today = _local_time(now_ms(), self.tz_offset_minutes).date()
-        if public:
-            year = today.year if year is None else year
-            if not FIRST_PROFILE_YEAR <= year <= today.year:
-                raise ValueError(f"请选择 {FIRST_PROFILE_YEAR} 至 {today.year} 年")
+        if public and year is not None and not FIRST_PROFILE_YEAR <= year <= today.year:
+            raise ValueError(f"请选择 {FIRST_PROFILE_YEAR} 至 {today.year} 年")
         public_until = today.isoformat() if public else None
         if date is not None:
             earliest = dt.date(FIRST_PROFILE_YEAR, 1, 1) if public else today - dt.timedelta(days=PROFILE_DAYS - 1)
@@ -1798,14 +1844,18 @@ class VRTimeStore:
                     {k: s[k] for k in ("startTimeMs", "endTimeMs", "durationMs", "platform")}
                     for s in app["sessions"] if show_times and not s["sessionId"].startswith(("daily-agg:", "srum:"))
                 ]
-                apps.append({"appName": self._profile_app_name(app), "totalMs": app["totalMs"],
+                apps.append({"gameId": self._profile_game_id(user_id, app["canonicalId"]),
+                             "appName": self._profile_app_name(app), "totalMs": app["totalMs"],
                              "sessions": sessions})
             return {"date": date, "tzOffsetMinutes": self.tz_offset_minutes, "showTimes": show_times,
                     "totalMs": details["totalMs"], "apps": apps}
 
         sessions, baselines, aliases = self._stats_data(user_id, public_until=public_until)
+        if public and year is None:
+            year = max((int(s["localDate"][:4]) for s in sessions), default=today.year)
         stats = self._overview_stats(sessions, baselines, PROFILE_DAYS, today.isoformat(), year)
-        ranking = self._rank_apps(sessions, baselines, aliases)
+        daily_ms = {}
+        ranking = self._rank_apps(sessions, baselines, aliases, daily_ms)
         summary_keys = ("todayMs", "todaySessions", "last7DaysMs", "windowMs",
                         "totalMs", "streamingMs", "standaloneMs", "streamingSharePct", "activeDays",
                         "currentStreak", "longestStreak")
@@ -1826,6 +1876,7 @@ class VRTimeStore:
             "today": stats["today"], "startDate": stats["startDate"],
             "summary": {k: stats["summary"][k] for k in summary_keys},
             "heatmap": [{k: b[k] for k in ("date", "totalMs", "sessionCount")} for b in stats["heatmap"]],
+            "calendarGames": self._calendar_games(ranking, daily_ms, stats, user_id),
             "apps": [{"appName": self._profile_app_name(a), **{k: a[k] for k in app_keys}} for a in ranking],
         }
 
@@ -1849,6 +1900,17 @@ class VRTimeStore:
                 """,
                 [*params, date_str],
             ).fetchall()
+            resolve = _game_resolver(custom_aliases)
+            if rows:
+                # The first package for a normalized title can be on another day.
+                # Read just the distinct identities, with the same filters as _stats_data.
+                transport = "AND (category <> 'streaming' OR platform = 'pcvr')" if has_pcvr else ""
+                for pkg, name in conn.execute(
+                    f"""SELECT package_name, app_name FROM play_sessions WHERE {where_sql} {transport}
+                        GROUP BY package_name, app_name
+                        ORDER BY MIN(start_time_ms), package_name, app_name""", params,
+                ):
+                    resolve(pkg, name)
         sessions = self._effective_sessions_for_totals(
             [self._row_to_session(r) for r in rows],
             suppress_streaming_transport=has_pcvr,
@@ -1857,18 +1919,9 @@ class VRTimeStore:
         streaming_ms = sum(s["durationMs"] for s in sessions if s["category"] == "streaming")
 
         # Group the day's sessions by canonical game/app and rank by total duration descending
-        title_to_cid: dict[str, str] = {}
         grouped: dict[str, dict[str, Any]] = {}
         for s in sessions:
-            pkg = s["packageName"]
-            cid, cname, is_custom = resolve_canonical_game(pkg, s["appName"], custom_aliases)
-            norm = normalize_title_key(cname)
-            if not is_custom and cid.startswith("pkg:") and len(norm) >= 3 and norm in title_to_cid:
-                cid = title_to_cid[norm]
-                cname = grouped[cid]["appName"]
-            elif len(norm) >= 3 and norm not in title_to_cid:
-                title_to_cid[norm] = cid
-
+            cid, cname, _ = resolve(s["packageName"], s["appName"])
             bucket = grouped.get(cid)
             if bucket is None:
                 bucket = {
@@ -1958,20 +2011,10 @@ class VRTimeStore:
     def _rank_apps(
         effective_sessions: list[dict[str, Any]], effective_baselines: list[dict[str, Any]],
         custom_aliases: dict[str, tuple[str, str]],
+        daily_ms: dict[str, dict[str, int]] | None = None,
     ) -> list[dict[str, Any]]:
-        # First pass: resolve canonical key per package & index by normalized title for fallback merging
-        title_to_cid: dict[str, str] = {}
+        resolve_group = _game_resolver(custom_aliases)
         merged: dict[str, dict[str, Any]] = {}
-
-        def resolve_group(pkg: str, app_name: str) -> tuple[str, str, bool]:
-            cid, cname, is_custom = resolve_canonical_game(pkg, app_name, custom_aliases)
-            norm = normalize_title_key(cname)
-            if not is_custom and cid.startswith("pkg:") and len(norm) >= 3 and norm in title_to_cid:
-                existing_cid = title_to_cid[norm]
-                return existing_cid, merged[existing_cid]["appName"], False
-            if len(norm) >= 3 and norm not in title_to_cid:
-                title_to_cid[norm] = cid
-            return cid, cname, is_custom
 
         def ensure_bucket(cid: str, pkg: str, display_name: str, cat: str, is_custom: bool) -> dict[str, Any]:
             if cid not in merged:
@@ -2027,6 +2070,9 @@ class VRTimeStore:
                 cur["standaloneMs"] += exact_ms
             cur["sessionCount"] += 1
             d_str = s["localDate"]
+            if daily_ms is not None and exact_ms > 0:
+                dates = daily_ms.setdefault(cid, {})
+                dates[d_str] = dates.get(d_str, 0) + exact_ms
             if d_str and (not cur["firstDate"] or d_str < cur["firstDate"]):
                 cur["firstDate"] = d_str
             if d_str and (not cur["lastDate"] or d_str > cur["lastDate"]):

@@ -129,6 +129,9 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(330, data["tzOffsetMinutes"])
         self.assertEqual(210_000, data["summary"]["totalMs"])
         self.assertEqual(110_000, data["heatmap"][0]["totalMs"])
+        self.assertEqual([2025], data["years"])
+        self.assertEqual([("Beat Saber", {self.today: 90_000}), ("未命名应用", {self.today: 20_000})],
+                         [(g["appName"], g["dailyMs"]) for g in data["calendarGames"]])
         self.assertEqual(["Beat Saber", "未命名应用"], [a["appName"] for a in data["apps"]])
         self.assertEqual(190_000, data["apps"][0]["totalMs"])
         private = self.request(PROFILE, token=self.login)
@@ -139,6 +142,7 @@ class ProfileTest(unittest.TestCase):
         suffix = "/day?date=" + self.today
         hidden = self.request(PUBLIC + token + suffix + "&showTimes=true", token=self.login)
         self.assertEqual(110_000, hidden["totalMs"])
+        self.assertEqual([g["id"] for g in data["calendarGames"]], [g["gameId"] for g in hidden["apps"]])
         self.assertTrue(all(a["sessions"] == [] for a in hidden["apps"]))
         own = self.request(PROFILE + suffix, token=self.login)
         self.assertEqual(90_000, own["apps"][0]["totalMs"])
@@ -167,7 +171,8 @@ class ProfileTest(unittest.TestCase):
         earlier = str(start - dt.timedelta(days=1))
         self.request(PROFILE + "/day?date=" + earlier, token=self.login, status=400)
         self.assertEqual([], self.request(path + "/day?date=" + earlier)["apps"])
-        self.assertEqual([2025, 2024], self.request(path)["years"])
+        self.assertEqual([], self.request(path)["years"])
+        self.assertEqual(2025, self.request(path)["year"])
         self.assertEqual("2024-01-01", self.request(path + "?year=2024")["startDate"])
         for invalid in ("", "0", "0001", "1969", "2026", "9999", "02024", "2024.0", "+2024", "2024%20",
                         "2024&year=2024", "2024&year=", "%EF%BC%92%EF%BC%90%EF%BC%92%EF%BC%94"):
@@ -206,7 +211,10 @@ class ProfileTest(unittest.TestCase):
             path = PUBLIC + self.enable()
             current = self.request(path)
             self.assertEqual(2026, current["year"])
-            self.assertEqual([2026, 2025, 2024, 2023, 2022], current["years"])
+            self.assertEqual([2026, 2025, 2024, 2022], current["years"])
+            [game] = current["calendarGames"]
+            self.assertEqual(current["years"], game["years"])
+            self.assertEqual({"2026-01-01": 2000}, game["dailyMs"])
             self.assertEqual("2026-01-01", current["today"])
             self.assertEqual([{"date": "2026-01-01", "totalMs": 2000, "sessionCount": 2}], current["heatmap"])
             self.assertEqual(1, current["summary"]["activeDays"])
@@ -227,6 +235,9 @@ class ProfileTest(unittest.TestCase):
                 self.assertEqual(current["today"], data["today"])
                 self.assertEqual(current["apps"], data["apps"])
                 expected = [d for d in dates if d.startswith(str(year))]
+                self.assertEqual({d: expected.count(d) * 1000 for d in expected},
+                                 data["calendarGames"][0]["dailyMs"])
+                self.assertEqual(game["id"], data["calendarGames"][0]["id"])
                 self.assertEqual(sorted(set(expected)), [d["date"] for d in data["heatmap"]])
                 self.assertEqual(len(set(expected)), data["summary"]["activeDays"])
                 self.assertEqual(len(expected) * 1000, data["summary"]["windowMs"])
@@ -244,6 +255,37 @@ class ProfileTest(unittest.TestCase):
             self.request(path + "?year=2024", status=404)
             self.request(path + "/day?date=2024-02-29", status=404)
 
+    def test_calendar_defaults_to_last_play_and_groups_by_game_across_years(self):
+        path = PUBLIC + self.enable()
+        def played(day, package, name):
+            start = dt.datetime.fromisoformat(day + "T12:00:00+05:30")
+            return {"sessionId": day, "packageName": package, "appName": name, "durationMs": 60_000,
+                    "startTimeMs": int(start.timestamp() * 1000)}
+
+        self.store.push_sync({"deviceId": "a", "sessions": [
+            played("2022-12-05", "private.original", "Sample Game"),
+            played("2022-12-06", "private.sequel", "Sample Game 2"),
+        ]}, user_id=self.uid)
+        single = self.request(path)
+        self.assertEqual(2022, single["year"])
+        self.assertEqual([2022], single["years"])
+        self.store.push_sync({"deviceId": "b", "sessions": [
+            played("2024-02-29", "private.port", "Sample-Game"),
+        ]}, user_id=self.uid)
+        data = self.request(path)
+        self.assertEqual([2024, 2022], data["years"])
+        first, sequel = data["calendarGames"]
+        self.assertEqual([2024, 2022], first["years"])
+        self.assertEqual({"2024-02-29": 60_000}, first["dailyMs"])
+        self.assertEqual([2022], sequel["years"])
+        self.assertEqual({}, sequel["dailyMs"])
+        self.assertNotEqual(first["id"], sequel["id"])
+        [app] = self.request(path + "/day?date=2024-02-29")["apps"]
+        self.assertEqual(first["id"], app["gameId"])
+        self.assertEqual("Sample Game", app["appName"])
+        self.assertNotIn("private.", json.dumps([data, app]))
+        self.assertEqual([], self.request(PROFILE, token=self.login)["calendarGames"])
+
     def test_baselines_and_invalid_old_imports_do_not_create_active_days(self):
         path = PUBLIC + self.enable()
         self.store.push_sync({
@@ -258,6 +300,8 @@ class ProfileTest(unittest.TestCase):
             conn.execute("UPDATE play_sessions SET local_date = '2025-02-30' WHERE session_id = 'bad-date'")
         data = self.request(path)
         self.assertEqual([], data["heatmap"])
+        self.assertEqual([], data["years"])
+        self.assertEqual([], data["calendarGames"])
         self.assertEqual(90_000, data["summary"]["totalMs"])
         self.assertEqual(0, data["summary"]["lifetimeActiveDays"])
         self.assertEqual(0, data["summary"]["lifetimeLongestStreak"])

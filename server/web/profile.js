@@ -132,13 +132,8 @@ window.VRView = (() => {
     legend.append('多');
   }
 
-  function activity(parent, data, getDay, onRevoked, details) {
-    const annual = !!details;
-    if (!annual) {
-      const head = add(parent, 'div', 'between');
-      add(head, 'h2', '', '游玩日历');
-      legendFor(head);
-    }
+  function activity(parent, data, days, getDay, onRevoked, section, gameId) {
+    const annual = !!data.year;
     const scroll = add(parent, 'div', 'scroll');
     const grid = add(scroll, 'div', 'calendar');
     const start = Date.parse(data.startDate), today = Date.parse(data.today);
@@ -146,7 +141,6 @@ window.VRView = (() => {
     const first = start - ((new Date(start).getUTCDay() + 6) % 7) * DAY;
     const weeks = Math.floor((end - first) / (7 * DAY)) + 1;
     grid.style.setProperty('--weeks', weeks);
-    const days = new Map(data.heatmap.map(b => [b.date, b.totalMs]));
     const active = [...days.keys()].sort();
     const cells = new Map();
     const hint = annual ? add(parent, 'div', 'date-hint') : null;
@@ -189,13 +183,12 @@ window.VRView = (() => {
         cells.set(date,cell);
       }
     }
+    const foot = add(parent, 'div', 'between calendar-foot');
     if (annual) {
-      const foot = add(parent, 'div', 'between calendar-foot');
       const note = add(foot, 'span', 'muted', active.length ? '选择日期查看游玩记录' : '这一年没有游玩记录');
       if (active.length && scroll.scrollWidth > scroll.clientWidth) note.textContent = '左右滑动查看全年';
-      legendFor(foot);
-    } else add(parent, 'p', 'muted activity-note', '近 26 周 · 点击日期查看当天玩了什么');
-    const section = details || add(parent,'section','day');
+    } else add(foot, 'span', 'muted', '近 26 周 · 点击日期查看记录');
+    legendFor(foot);
     section.replaceChildren();
     const title = add(section,'div','between day-head');
     const label = add(title,'h3');
@@ -211,6 +204,7 @@ window.VRView = (() => {
     }
     async function select(date) {
       const seq = ++request;
+      section.dataset.date = date;
       for (const [key,cell] of cells) {
         cell.setAttribute('aria-pressed', String(date===key));
         if (annual) cell.tabIndex = date===key ? 0 : -1;
@@ -228,7 +222,9 @@ window.VRView = (() => {
         const day = await getDay(date);
         if (request !== seq || !body.isConnected) return;
         body.replaceChildren();
-        dayDetails(body, day);
+        const apps = gameId ? day.apps.filter(app => app.gameId === gameId) : day.apps;
+        if (!apps.length) return add(body, 'p', 'blank', '这天没有游玩记录');
+        dayDetails(body, {...day, apps});
       } catch(e) {
         if (request !== seq || !body.isConnected) return;
         if (e.status===404 && onRevoked) return onRevoked();
@@ -237,60 +233,101 @@ window.VRView = (() => {
       }
     }
     if (!annual) scroll.scrollLeft = scroll.scrollWidth;
-    select(active.at(-1) || (annual ? data.startDate : data.today));
+    const previous = section.dataset.date;
+    const fallback = cells.has(data.today) ? data.today : data.startDate;
+    select(days.has(previous) ? previous : active.at(-1) || fallback);
   }
 
-  function yearlyActivity(panel, details, data, getYear, getDay, onRevoked) {
-    const header = add(panel, 'div', 'between year-head');
+  function calendar(panel, details, data, getYear, getDay, onRevoked) {
+    const header = add(panel, 'div', 'calendar-head');
     const heading = add(header, 'div', 'calendar-title');
-    add(heading, 'h2', '', '游玩日历');
-    const count = add(heading, 'span', 'year-count');
-    count.setAttribute('aria-live', 'polite');
-    const controls = add(header, 'div', 'year-switch');
-    const prev = add(controls, 'button', 'year-prev');
-    const picker = add(controls, 'select');
-    const next = add(controls, 'button', 'year-next');
-    prev.setAttribute('aria-label', '上一年');
-    picker.setAttribute('aria-label', '选择年份');
-    next.setAttribute('aria-label', '下一年');
-    for (const y of data.years) picker.add(new Option(y+' 年', y));
+    const title = add(heading, 'h2');
+    const metrics = add(heading, 'div', 'calendar-metrics');
+    metrics.setAttribute('aria-live', 'polite');
+    const count = add(metrics, 'span', 'year-count');
+    const total = add(metrics, 'span', 'calendar-total');
+    const games = add(header, 'select', 'game-picker');
+    games.setAttribute('aria-label', '选择游戏');
+    const yearSlot = add(header, 'div', 'year-slot');
     const status = add(panel, 'div', 'year-status');
     status.setAttribute('role', 'status');
     const view = add(panel, 'div', 'year-view');
-    function reflectYear() {
+    if (!details) details = add(panel, 'section', 'day');
+    let currentGame = '', request = 0;
+
+    function renderYears(years) {
+      yearSlot.inert = false;
+      yearSlot.replaceChildren();
+      title.replaceChildren();
+      if (getYear && years.length < 2) add(title, 'span', 'year-label', data.year + ' 年 ');
+      title.append('游玩日历');
+      if (years.length < 2) return;
+      const controls = add(yearSlot, 'div', 'year-switch');
+      const prev = add(controls, 'button', 'year-prev');
+      const picker = add(controls, 'select');
+      const next = add(controls, 'button', 'year-next');
+      prev.setAttribute('aria-label', '上一年');
+      picker.setAttribute('aria-label', '选择年份');
+      next.setAttribute('aria-label', '下一年');
+      for (const y of years) picker.add(new Option(y+' 年', y));
       picker.value = String(data.year);
-      prev.disabled = picker.selectedIndex === picker.options.length - 1;
-      next.disabled = picker.selectedIndex === 0;
+      const index = years.indexOf(data.year);
+      prev.disabled = index < 0 || index === years.length - 1;
+      next.disabled = index <= 0;
+      prev.onclick = () => change(currentGame, years[index + 1]);
+      next.onclick = () => change(currentGame, years[index - 1]);
+      picker.onchange = () => change(currentGame, Number(picker.value));
     }
-    function draw(current) {
-      data = current;
-      reflectYear();
-      count.textContent = '活跃 ' + data.summary.activeDays + ' 天';
+
+    function draw(id) {
+      const options = data.calendarGames || [];
+      const game = options.find(g => g.id === id);
+      currentGame = game?.id || '';
+      games.replaceChildren(new Option('全部游戏', ''));
+      for (const g of options) games.add(new Option(g.appName, g.id));
+      games.hidden = !options.length;
+      games.value = currentGame;
+      games.title = game?.appName || '全部游戏';
+      renderYears(game?.years || data.years || []);
+      const days = new Map(game ? Object.entries(game.dailyMs) : data.heatmap.map(b => [b.date, b.totalMs]));
+      count.textContent = '活跃 ' + days.size + ' 天';
+      total.textContent = duration([...days.values()].reduce((sum, ms) => sum + ms, 0));
       status.replaceChildren();
       view.replaceChildren();
-      activity(view, data, getDay, onRevoked, details);
+      activity(view, data, days, getDay, onRevoked, details, currentGame);
     }
-    let request = 0;
-    async function change(year) {
+
+    async function change(id, year) {
       const seq = ++request;
-      picker.value = String(year);
-      prev.disabled = next.disabled = true;
+      if (!year || year === data.year) return draw(id);
+      yearSlot.inert = true;
       status.textContent = '正在读取 ' + year + ' 年的记录…';
       try {
-        const result = await getYear(year);
-        if (seq === request && panel.isConnected) draw(result);
+        let result = await getYear(year);
+        if (seq !== request || !panel.isConnected) return;
+        // A sync may have removed the last session for the requested year.
+        const game = result.calendarGames?.find(g => g.id === id);
+        const years = game?.years || result.years;
+        if (years.length && !years.includes(result.year)) {
+          result = await getYear(years[0]);
+          if (seq !== request || !panel.isConnected) return;
+        }
+        data = result;
+        draw(id);
       } catch(e) {
         if (seq !== request || !panel.isConnected) return;
         if (e.status === 404) return onRevoked();
-        reflectYear();
+        draw(currentGame);
         status.textContent = '无法读取 ' + year + ' 年的记录。';
-        add(status, 'button', '', '重试').onclick = () => change(year);
+        add(status, 'button', '', '重试').onclick = () => change(id, year);
       }
     }
-    picker.onchange = () => change(Number(picker.value));
-    prev.onclick = () => change(data.year - 1);
-    next.onclick = () => change(data.year + 1);
-    draw(data);
+    games.onchange = () => {
+      const game = data.calendarGames.find(g => g.id === games.value);
+      const year = game?.years && !game.years.includes(data.year) ? game.years[0] : data.year;
+      change(games.value, year);
+    };
+    draw('');
   }
 
   function render(root, data, getDay, onRevoked, getYear) {
@@ -313,10 +350,11 @@ window.VRView = (() => {
     const active = getYear ? ['累计活跃',s.lifetimeActiveDays+' 天'] : ['近 26 周活跃',s.activeDays+' 天'];
     for (const [key,value] of [['近 7 天',duration(s.last7DaysMs)],active,['最长连续',(s.lifetimeLongestStreak ?? s.longestStreak)+' 天']])
       add(add(row,'div','metric',key),'strong','',value);
-    const calendar = getYear && add(root,'section','panel annual');
+    const annual = getYear && add(root,'section','panel annual');
     const columns = add(root,'div','columns');
-    if (getYear) yearlyActivity(calendar, add(columns,'section','panel day'), data, getYear, getDay, onRevoked);
-    else activity(add(columns,'div','panel'),data,getDay,onRevoked);
+    const panel = annual || add(columns,'section','panel recent');
+    const details = annual && add(columns,'section','panel day');
+    calendar(panel,details,data,getYear,getDay,onRevoked);
     ranking(add(columns,'section','panel'),data.apps,!!getYear);
     const tz = Math.abs(data.tzOffsetMinutes);
     const zone = 'UTC' + (data.tzOffsetMinutes >= 0 ? '+' : '−') + pad(Math.floor(tz/60)) + ':' + pad(tz%60);

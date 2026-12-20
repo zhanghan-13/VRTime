@@ -64,6 +64,34 @@ class VRTimeStatsTest(unittest.TestCase):
         self.assert_hours(5, category="standalone")
         self.assertEqual(66, self.store.get_overview()["summary"]["streamingSharePct"])
 
+    def test_calendar_uses_filtered_dated_sessions_even_outside_top_eight(self):
+        def session(sid, pkg, platform, day, category="standalone"):
+            return {"sessionId": sid, "packageName": pkg, "appName": "Test game", "platform": platform,
+                    "category": category, "startTimeMs": 1_760_000_000_000 + sid * HOUR,
+                    "durationMs": HOUR, "localDate": day}
+
+        self.store.push_sync({"deviceId": "test", "sessions": [
+            session(1, "first", "pico", "2025-01-01"),
+            session(2, "second", "quest", "2025-10-09"),
+            session(3, "third", "pcvr", "2025-10-09", "streaming"),
+            session(4, "link", "pico", "2025-10-09", "streaming"),
+        ], "baselines": [self.baseline(f"old{i}", "quest", 4, "standalone") for i in range(9)]})
+        for platform, category, expected, cid in [
+            ("all", "all", 2, "pkg:first"), ("quest", "all", 1, "pkg:second"),
+            ("all", "streaming", 1, "pkg:third"), ("pico", "all", 0, None),
+        ]:
+            with self.subTest(platform=platform, category=category):
+                data = self.store.get_overview(platform, category, today_override="2025-10-09")
+                if not expected:
+                    self.assertEqual([], data["calendarGames"])
+                    continue
+                [game] = data["calendarGames"]
+                self.assertEqual(cid, game["id"])
+                self.assertEqual({"2025-10-09": expected * HOUR}, game["dailyMs"])
+                [app] = self.store.get_day_sessions("2025-10-09", platform, category)["apps"]
+                self.assertEqual(cid, app["canonicalId"])
+                self.assertEqual(expected * HOUR, app["totalMs"])
+
     def test_only_custom_source_package_is_removable_in_either_order(self):
         for i, name in enumerate(("Target", "Source")):
             self.store.push_sync({

@@ -76,8 +76,50 @@ test("switching accounts cancels an export waiting on the previous account", asy
 test("an expired session clears previously loaded games", async () => {
   const app = dashboard();
   app.run('allAppsCache = [{appName: "Previous"}]');
+  Object.assign(app.element("hm-game"), { hidden: false, title: "Previous", onchange() {} });
+  app.element("hm-summary").textContent = "活跃 1 天 · 1h";
   app.resolve(unauthorized);
   await app.ready;
   assert.equal(app.stored(), undefined);
   assert.equal(app.run("allAppsCache.length"), 0);
+  assert.equal(app.element("hm-game").hidden, true);
+  assert.equal(app.element("hm-game").title, "");
+  assert.equal(app.element("hm-game").onchange, null);
+  assert.equal(app.element("hm-summary").textContent, "");
+});
+
+test("a slow day response cannot replace the selected game's totals or sessions", async () => {
+  const app = dashboard();
+  app.switchUser();
+  const stale = app.run('loadDay("2026-12-19")');
+  app.element("hm-game").value = "b";
+  await app.run(`
+    api = async () => ({ apps: [
+      { canonicalId: "a", appName: "Twin", totalMs: 3600000, streamingMs: 3600000 },
+      { canonicalId: "b", appName: "Twin", totalMs: 1200000, streamingMs: 600000 },
+    ] });
+    loadDay("2026-12-18");
+  `);
+  app.resolve({ ok: true, json: async () => ({ apps: [] }) });
+  await Promise.all([app.ready, stale]);
+  assert.equal(app.run("dayGroupsCache.length"), 1);
+  assert.equal(app.run("dayGroupsCache[0].canonicalId"), "b");
+  assert.equal(app.element("day-heading").textContent, "2026-12-18 游玩记录");
+  assert.match(app.element("day-meta").textContent, /共 20m · 1 款应用 · 串流 10m/);
+});
+
+test("a failed device switch keeps day requests on the displayed platform", async () => {
+  const app = dashboard();
+  app.switchUser();
+  app.resolve(unauthorized);
+  await app.ready;
+  await app.run(`
+    mode = "pico";
+    const paths = [];
+    api = async path => { paths.push(path); throw new Error("offline"); };
+    loadOverview("quest");
+  `);
+  await app.run('loadDay("2026-12-19")');
+  assert.match(app.run("paths[0]"), /overview.*platform=quest/);
+  assert.match(app.run("paths.at(-1)"), /day.*platform=pico/);
 });

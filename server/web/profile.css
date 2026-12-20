@@ -10,7 +10,7 @@ input { font-size:16px }
 button,.action { display:inline-flex; justify-content:center; align-items:center; background:#fff; border:1px solid var(--line); min-height:42px; padding:0 14px; border-radius:12px; font-weight:600; font-size:14px; text-decoration:none; color:inherit }
 button,a { touch-action:manipulation; cursor:pointer; -webkit-user-select:none; user-select:none }
 button:disabled { opacity:.42; cursor:default }
-button:focus-visible,a:focus-visible { outline:3px solid #2d8bd8; outline-offset:2px }
+button:focus-visible,a:focus-visible,select:focus-visible { outline:3px solid #2d8bd8; outline-offset:2px }
 button:active:not(:disabled),.action:active { transform:scale(.97) }
 @media(hover:hover) and (pointer:fine) { button:not(:disabled):hover,.action:hover { border-color:var(--green); filter:brightness(.96) } }
 .shell { max-width:1060px; margin:auto; padding:max(22px,env(safe-area-inset-top)) max(23px,env(safe-area-inset-right)) max(36px,env(safe-area-inset-bottom)) max(23px,env(safe-area-inset-left)) }
@@ -46,8 +46,7 @@ button:active:not(:disabled),.action:active { transform:scale(.97) }
 .month { padding-left:2px }
 .cell { width:var(--step); height:var(--step); min-height:0; padding:2px; border:none; border-radius:6px; background-clip:content-box!important }
 .cell[aria-pressed=true] { outline:2px solid var(--ink); outline-offset:-1px }
-.activity-note { margin:8px 0 18px; font-size:12px }
-.panel > .day { padding-top:18px; border-top:1px solid var(--line) }
+.panel > .day { margin-top:18px; padding-top:18px; border-top:1px solid var(--line) }
 .day .actions { gap:5px }
 .day-head button { width:38px; min-height:38px; padding:0; border-radius:50%; font:23px/1 Arial }
 .day ul { padding:0; list-style:none; margin:0 }
@@ -72,9 +71,18 @@ button:active:not(:disabled),.action:active { transform:scale(.97) }
 .blank button { margin-top:16px }
 footer { text-align:center; padding:0 12px; line-height:1.9 }
 .annual { margin-top:18px }
-.calendar-title,.year-switch { display:flex; align-items:center }
-.calendar-title { gap:16px }
-.year-count { color:var(--green); font-size:14px; font-weight:600 }
+.calendar-head,.calendar-title,.calendar-metrics,.year-switch { display:flex; align-items:center }
+.calendar-head { gap:12px; flex-wrap:wrap }
+.calendar-title { gap:16px; margin-right:auto }
+.calendar-metrics { gap:8px; color:var(--green); font-size:14px; font-weight:600 }
+.calendar-total::before { content:'·'; margin-right:8px }
+.game-picker { min-height:38px; max-width:min(260px,100%); field-sizing:content; text-overflow:ellipsis; padding:0 10px; font:inherit; font-size:14px; font-weight:600; color:var(--ink); background-color:white; border:1px solid var(--line); border-radius:10px; cursor:pointer }
+.game-picker:hover { border-color:var(--green) }
+.game-picker:has(option:checked:not([value=""])) { background-color:var(--soft); color:var(--green); border-color:#bce2d4 }
+.year-slot:empty { display:none }
+.recent .calendar-title { flex-direction:column; align-items:flex-start; gap:2px }
+.recent .calendar-metrics { font-size:13px }
+.recent .game-picker { max-width:min(225px,100%) }
 .year-switch { border:1px solid var(--line); border-radius:10px }
 .year-switch button,.year-switch select { background:transparent; color:var(--ink); cursor:pointer; border:0; min-height:36px }
 .year-switch select { padding:0 4px; font:inherit; font-size:14px; font-weight:600; border-radius:6px }
@@ -104,7 +112,7 @@ footer { text-align:center; padding:0 12px; line-height:1.9 }
 @media(max-width:820px) {
   .annual .calendar { min-width:calc(30px + var(--weeks) * 24px) }
   .annual .cell { border-radius:6px; padding:2px }
-  .year-switch button,.year-switch select { min-height:42px }
+  .year-switch button,.year-switch select,.game-picker { min-height:42px }
   .year-switch button { width:40px }
 }
 @media(pointer:coarse) { .calendar { --step:25px } .day-head button { min-height:43px; width:43px } }
@@ -114,10 +122,14 @@ footer { text-align:center; padding:0 12px; line-height:1.9 }
   .calendar { --step:clamp(22px,3.3vw,27px) }
   .hero { padding:26px }
   .hero canvas { right:-3%; opacity:.77 }
+  .calendar-title { flex-direction:column; align-items:flex-start; gap:2px }
+  .calendar-metrics { font-size:13px }
+}
+@media(max-width:740px) {
+  .calendar-head { gap:10px }
+  .calendar-head .game-picker { order:1; width:100%; max-width:100%; font-size:16px }
 }
 @media(max-width:620px) {
-  .calendar-title { flex-direction:column; align-items:flex-start; gap:2px }
-  .year-count { font-size:13px }
   .year-switch select { padding:0 1px }
   .day-head { gap:6px }
   .day-head h3 { font-size:14px; overflow-wrap:anywhere }
@@ -140,4 +152,9 @@ footer { text-align:center; padding:0 12px; line-height:1.9 }
   .day h3 { font-size:15px }
   .slot { font-size:12px }
   .calendar { --step:24px }
+}
+@media(max-width:450px) {
+  .calendar-head:has(.year-switch) .calendar-title { display:contents }
+  .calendar-head:has(.year-switch) .calendar-metrics { order:2; width:100% }
+  .year-slot { margin-left:auto }
 }

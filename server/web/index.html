@@ -99,25 +99,45 @@
       gap: 8px; margin-bottom: 12px;
     }
     .section-head h2 { margin: 0; font-size: 14px; font-weight: 600; }
-    .heatmap-scroll { overflow-x: auto; padding-bottom: 4px; }
-    .heatmap-wrap { display: inline-flex; gap: 8px; align-items: flex-start; }
+    .heatmap-title, .heatmap-tools, .heatmap-legend { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .heatmap-title { flex-wrap: wrap; gap: 4px 12px; }
+    .heatmap-legend { gap: 5px; flex-shrink: 0; }
+    #hm-summary { color: var(--accent); font-size: 12px; }
+    #hm-game {
+      min-width: 0; max-width: 240px; padding: 6px 8px; color-scheme: dark;
+      border-radius: 7px; border: 1px solid #2b374c; background: var(--panel-alt);
+      color: var(--text); font: inherit; font-size: 13px; text-overflow: ellipsis; cursor: pointer;
+    }
+    #hm-game:hover, #hm-game:focus-visible { border-color: var(--accent); }
+    @media (max-width: 760px) {
+      .heatmap-tools { width: 100%; justify-content: space-between; }
+      #hm-game { min-height: 38px; }
+    }
+    .heatmap-scroll {
+      --cell-size: clamp(16px, 2.3vw, 25px);
+      position: relative; overflow-x: auto; padding: 0 4px 5px; margin: 0 -4px;
+    }
+    .heatmap-wrap { display: flex; gap: 8px; width: max-content; min-width: 100%; }
+    .heatmap-wrap > :last-child { flex-grow: 1; }
     .weekdays {
-      display: grid; grid-template-rows: repeat(7, 13px); gap: 4px;
+      display: grid; grid-template-rows: repeat(7, var(--cell-size)); gap: 4px; align-items: center;
+      position: sticky; left: 0; z-index: 1; background: var(--panel); box-shadow: 4px 0 var(--panel), -4px 0 var(--panel);
       padding-top: 20px; font-size: 11px; color: var(--text-3);
     }
     .months { display: flex; gap: 4px; height: 18px; font-size: 11px; color: var(--text-2); margin-bottom: 2px; }
-    .month-cell { width: 13px; white-space: nowrap; }
+    .month-cell, .grid-col { flex: 1 0 var(--cell-size); min-width: var(--cell-size); }
+    .month-cell { white-space: nowrap; }
+    .month-cell:last-child { display: flex; justify-content: flex-end; }
     .grid-cols { display: flex; gap: 4px; }
     .grid-col { display: flex; flex-direction: column; gap: 4px; }
-    .cell {
-      width: 13px; height: 13px; border-radius: 3px; cursor: pointer;
-      transition: transform 120ms ease;
-    }
-    .cell:hover { transform: scale(1.22); }
+    .grid-col > * { width: 100%; height: var(--cell-size); border: 0; padding: 0; }
+    .heatmap-legend .cell { width: 13px; height: 13px; }
+    .cell { border-radius: 3px; cursor: pointer; transition: transform 120ms ease; }
+    .grid-col .cell:hover { transform: scale(1.08); }
     .cell.selected { outline: 2px solid #edf2f7; outline-offset: 1px; }
     .split { display: grid; grid-template-columns: 7fr 5fr; gap: 16px; margin-top: 16px; }
     @media (max-width: 900px) { .split { grid-template-columns: 1fr; } }
-    .box { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
+    .box { min-width: 0; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
     .session-row {
       display: flex; justify-content: space-between; align-items: center; gap: 12px;
       padding: 10px 12px; background: var(--panel-alt); border: 1px solid #1e2736;
@@ -196,6 +216,8 @@
     }
     .app-card:hover { border-color: #32415a; background: #151c29; }
     .bar-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; margin-bottom: 6px; }
+    .bar-head > span:first-child { overflow-wrap: anywhere; }
+    .bar-head > span:last-child { white-space: nowrap; }
     .bar-track {
       height: 6px; border-radius: 99px; background: #1d2534; overflow: hidden; display: flex;
     }
@@ -334,15 +356,21 @@
 
     <div class="panel heatmap-box">
       <div class="section-head">
-        <h2>VR 活跃热力图（近 26 周）</h2>
-        <div class="muted" style="display:flex;align-items:center;gap:5px;">
-          <span>少</span>
-          <span class="cell" style="background:#1a212e;cursor:default"></span>
-          <span class="cell" style="background:#0e4429;cursor:default"></span>
-          <span class="cell" style="background:#006d32;cursor:default"></span>
-          <span class="cell" style="background:#26a641;cursor:default"></span>
-          <span class="cell" style="background:#39d353;cursor:default"></span>
-          <span>多</span>
+        <div class="heatmap-title">
+          <h2>VR 活跃热力图（近 26 周）</h2>
+          <span id="hm-summary" class="num" aria-live="polite"></span>
+        </div>
+        <div class="heatmap-tools">
+          <select id="hm-game" aria-label="选择游戏" hidden></select>
+          <div class="muted heatmap-legend">
+            <span>少</span>
+            <span class="cell" style="background:#1a212e;cursor:default"></span>
+            <span class="cell" style="background:#0e4429;cursor:default"></span>
+            <span class="cell" style="background:#006d32;cursor:default"></span>
+            <span class="cell" style="background:#26a641;cursor:default"></span>
+            <span class="cell" style="background:#39d353;cursor:default"></span>
+            <span>多</span>
+          </div>
         </div>
       </div>
       <div class="heatmap-scroll">
@@ -434,6 +462,7 @@
   </div>
 
   <script>
+    const gamePicker = document.getElementById("hm-game");
     let mode = "all";
     let selectedDate = "";
     let authTab = "login";
@@ -477,10 +506,10 @@
       return "#39d353";
     }
 
-    function queryParams() {
-      if (mode === "quest") return "platform=quest&category=all";
-      if (mode === "pico") return "platform=pico&category=all";
-      if (mode === "streaming") return "platform=all&category=streaming";
+    function queryParams(filter = mode) {
+      if (filter === "quest") return "platform=quest&category=all";
+      if (filter === "pico") return "platform=pico&category=all";
+      if (filter === "streaming") return "platform=all&category=streaming";
       return "platform=all&category=all";
     }
 
@@ -572,6 +601,10 @@
       document.getElementById("s-streak-sub").textContent = "最长 0 天";
       document.getElementById("s-stream").textContent = "0%";
       document.getElementById("s-stream-sub").textContent = "0m";
+      gamePicker.hidden = true;
+      gamePicker.onchange = null;
+      gamePicker.innerHTML = gamePicker.title = "";
+      document.getElementById("hm-summary").textContent = "";
       document.getElementById("hm-grid").innerHTML = "";
       document.getElementById("hm-months").innerHTML = "";
       document.getElementById("day-heading").textContent = "当日游玩记录";
@@ -754,6 +787,7 @@
 
     async function loadDay(dateStr) {
       const request = ++dayRequest;
+      const gameId = gamePicker.value;
       selectedDate = dateStr;
       document.getElementById("day-heading").textContent = `${dateStr} 游玩记录`;
       document.getElementById("day-meta").textContent = "";
@@ -761,13 +795,16 @@
       try {
         const data = await api(`/api/v1/stats/day?date=${encodeURIComponent(dateStr)}&${queryParams()}`);
         if (request !== dayRequest) return;
-        const groups = Array.isArray(data.apps) && data.apps.length
+        const apps = Array.isArray(data.apps) && data.apps.length
           ? data.apps
           : groupDaySessionsFallback(data.sessions || []);
+        const groups = gameId ? apps.filter(a => a.canonicalId === gameId) : apps;
+        const totalMs = groups.reduce((sum, a) => sum + a.totalMs, 0);
+        const streamingMs = groups.reduce((sum, a) => sum + a.streamingMs, 0);
         dayGroupsCache = groups;
         document.getElementById("day-meta").textContent =
-          data.totalMs > 0
-            ? `共 ${fmtMs(data.totalMs)} · ${groups.length} 款应用 · 串流 ${fmtMs(data.streamingMs)} · 点击展开明细`
+          totalMs > 0
+            ? `共 ${fmtMs(totalMs)} · ${groups.length} 款应用 · 串流 ${fmtMs(streamingMs)} · 点击展开明细`
             : "无记录";
         const box = document.getElementById("day-list");
         if (!groups.length) {
@@ -864,7 +901,7 @@
       }
     }
 
-    async function loadOverview() {
+    async function loadOverview(filter = mode) {
       if (!token) {
         updateAccountUI();
         resetDashboard();
@@ -873,14 +910,18 @@
         return;
       }
       const request = ++overviewRequest;
-      ++dayRequest;
       if (!currentUser && (!await checkSession() || request !== overviewRequest)) return;
       try {
+        if (filter !== mode) setStatus("正在切换设备…");
+        const params = queryParams(filter);
         const [data, appsRes] = await Promise.all([
-          api(`/api/v1/stats/overview?days=182&${queryParams()}`),
-          api(`/api/v1/stats/apps?${queryParams()}`)
+          api(`/api/v1/stats/overview?days=182&${params}`),
+          api(`/api/v1/stats/apps?${params}`)
         ]);
         if (request !== overviewRequest) return;
+        // Keep day requests on the displayed platform until its replacement arrives.
+        mode = filter;
+        document.querySelectorAll("#filter-seg button").forEach(b => b.classList.toggle("active", b.dataset.mode === mode));
         allAppsCache = appsRes.apps || [];
         setStatus(`已同步 ${data.devices.length} 台设备 · 共 ${allAppsCache.length} 款游戏/应用`);
         document.getElementById("devices-line").textContent = data.devices.length
@@ -900,10 +941,8 @@
         document.getElementById("s-stream").textContent = `${s.streamingSharePct}%`;
         document.getElementById("s-stream-sub").textContent = fmtMs(s.streamingMs);
 
-        if (!selectedDate) selectedDate = data.today;
-        renderHeatmap(data.startDate, data.today, data.heatmap);
         renderApps(allAppsCache);
-        await loadDay(selectedDate);
+        await setupHeatmap(data);
       } catch (e) {
         if (request !== overviewRequest) return;
         setStatus(`加载失败：${e.message}`, true);
@@ -911,53 +950,90 @@
       }
     }
 
-    function renderHeatmap(startStr, endStr, buckets) {
-      const map = new Map(buckets.map(b => [b.date, b]));
-      const start = new Date(startStr + "T00:00:00");
-      const end = new Date(endStr + "T00:00:00");
-      const cursor = new Date(start);
-      cursor.setDate(start.getDate() - start.getDay());
+    function setupHeatmap({ startDate, today, heatmap, calendarGames = [] }) {
+      const allDays = Object.fromEntries(heatmap.map(day => [day.date, day.totalMs]));
+      const previous = gamePicker.value;
+      gamePicker.replaceChildren(new Option("全部游戏", ""));
+      for (const game of calendarGames) gamePicker.add(new Option(game.appName, game.id));
+      gamePicker.hidden = !calendarGames.length;
+      if (calendarGames.some(game => game.id === previous)) gamePicker.value = previous;
+      gamePicker.onchange = () => {
+        const game = calendarGames.find(g => g.id === gamePicker.value);
+        gamePicker.title = game ? game.appName : "全部游戏";
+        renderHeatmap(startDate, today, game ? game.dailyMs : allDays);
+        return loadDay(selectedDate);
+      };
+      return gamePicker.onchange();
+    }
+
+    function renderHeatmap(startStr, endStr, dailyMs) {
+      const day = 86400000;
+      const start = Date.parse(startStr), end = Date.parse(endStr);
+      const first = start - new Date(start).getUTCDay() * day;
 
       const grid = document.getElementById("hm-grid");
       const months = document.getElementById("hm-months");
       grid.innerHTML = "";
       months.innerHTML = "";
-      let lastM = -1;
-
-      while (cursor <= end) {
+      const cells = new Map();
+      let lastMonth = -1;
+      let active = 0, total = 0, latest = endStr;
+      for (let week = first; week <= end; week += 7 * day) {
         const col = document.createElement("div");
         col.className = "grid-col";
         const mLabel = document.createElement("div");
         mLabel.className = "month-cell";
-        if (cursor.getMonth() !== lastM && cursor >= start) {
-          mLabel.textContent = `${cursor.getMonth() + 1}月`;
-          lastM = cursor.getMonth();
+        // Skip a short leading month so adjacent one-week labels never collide.
+        const month = new Date(Math.min(week + 6 * day, end)).getUTCMonth();
+        if (month !== lastMonth && (week !== first || month === new Date(week + 13 * day).getUTCMonth())) {
+          mLabel.textContent = `${month + 1}月`;
         }
+        lastMonth = month;
         months.appendChild(mLabel);
 
-        for (let r = 0; r < 7; r++) {
-          const d = new Date(cursor);
-          const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-          const cell = document.createElement("div");
+        for (let d = week; d < week + 7 * day; d += day) {
           if (d < start || d > end) {
-            cell.style.width = "13px"; cell.style.height = "13px";
-          } else {
-            const b = map.get(iso);
-            const ms = b ? b.totalMs : 0;
-            cell.className = "cell" + (iso === selectedDate ? " selected" : "");
-            cell.style.background = heatColor(ms);
-            cell.title = `${iso} · ${ms > 0 ? fmtMs(ms) : "未游玩"}`;
-            cell.onclick = async () => {
-              document.querySelectorAll(".cell.selected").forEach(el => el.classList.remove("selected"));
-              cell.classList.add("selected");
-              await loadDay(iso);
-            };
+            col.appendChild(document.createElement("span"));
+            continue;
           }
+          const iso = new Date(d).toISOString().slice(0, 10);
+          const ms = dailyMs[iso] || 0;
+          if (ms > 0) {
+            active++;
+            total += ms;
+            latest = iso;
+          }
+          const cell = document.createElement("button");
+          cell.className = "cell";
+          cell.style.background = heatColor(ms);
+          cell.title = `${iso} · ${ms > 0 ? fmtMs(ms) : "未游玩"}`;
+          cell.tabIndex = -1;
+          cells.set(d, cell);
+          cell.onkeydown = e => {
+            const delta = { ArrowUp: -1, ArrowDown: 1, ArrowLeft: -7, ArrowRight: 7 }[e.key];
+            if (!delta) return;
+            e.preventDefault();
+            cells.get(d + delta * day)?.focus();
+          };
+          cell.onclick = () => {
+            selected.classList.remove("selected");
+            selected.tabIndex = -1;
+            selected = cell;
+            selected.tabIndex = 0;
+            cell.classList.add("selected");
+            return loadDay(iso);
+          };
           col.appendChild(cell);
-          cursor.setDate(cursor.getDate() + 1);
         }
         grid.appendChild(col);
       }
+      document.getElementById("hm-summary").textContent = `活跃 ${active} 天 · ${fmtMs(total)}`;
+      if (!dailyMs[selectedDate]) selectedDate = latest;
+      let selected = cells.get(Date.parse(selectedDate));
+      selected.classList.add("selected");
+      selected.tabIndex = 0;
+      const scroll = document.querySelector(".heatmap-scroll");
+      scroll.scrollLeft = selected.offsetLeft - scroll.clientWidth * .75;
     }
 
     function renderApps(apps) {
@@ -1109,12 +1185,7 @@
 
     // Event bindings
     document.querySelectorAll("#filter-seg button").forEach(b => {
-      b.onclick = () => {
-        document.querySelectorAll("#filter-seg button").forEach(x => x.classList.remove("active"));
-        b.classList.add("active");
-        mode = b.dataset.mode;
-        loadOverview();
-      };
+      b.onclick = () => loadOverview(b.dataset.mode);
     });
     document.getElementById("btn-open-auth").onclick = () => { switchAuthTab("login"); openModal("auth-modal"); };
     document.getElementById("btn-logout").onclick = () => {
