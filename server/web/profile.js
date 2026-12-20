@@ -70,17 +70,18 @@ window.VRView = (() => {
   }
 
   function ranking(parent, apps, isGuest) {
-    const head = add(parent, 'div', 'between');
+    const header = add(parent, 'div', 'between rank-head');
+    const head = isGuest ? add(header, 'div', 'rank-title') : header;
     add(head, 'h2', '', '最常玩');
     add(head, 'span', 'muted', apps.length + ' 款应用');
     if (!apps.length) return add(parent, 'p', 'blank', '暂时没有游戏记录');
     const list = add(parent, 'ol', 'rank-list');
-    const more = add(parent, 'button', 'more');
-    let count = 0;
-    function next() {
-      for (const app of apps.slice(count, count + 6)) {
+    const size = 6;
+    function append(start) {
+      for (let i = start; i < Math.min(start + size, apps.length); i++) {
+        const app = apps[i];
         const item = add(list, 'li', 'rank-item');
-        add(item, 'span', '', pad(++count));
+        add(item, 'span', '', pad(i + 1));
         const row = add(item, 'div', 'rank-game');
         const info = add(row, 'div', 'rank-info');
         add(info, 'strong', '', app.appName);
@@ -91,14 +92,40 @@ window.VRView = (() => {
         else if (!isGuest) tags.push('存量');
         if (tags.length) add(row, 'div', 'muted', tags.join(' · '));
       }
-      more.hidden = count === apps.length;
-      more.textContent = '查看更多（剩余 ' + (apps.length-count) + ' 款）';
     }
-    more.onclick = next;
-    next();
+    if (apps.length <= size) return append(0);
+    if (!isGuest) {
+      const more = add(parent, 'button', 'more');
+      const next = () => {
+        append(list.childElementCount);
+        more.hidden = list.childElementCount === apps.length;
+        more.textContent = '查看更多（剩余 ' + (apps.length - list.childElementCount) + ' 款）';
+      };
+      more.onclick = next;
+      return next();
+    }
+    const pages = Math.ceil(apps.length / size);
+    const controls = add(header, 'div', 'actions rank-nav');
+    const label = add(controls, 'span', 'muted rank-page');
+    label.setAttribute('aria-live', 'polite');
+    const prev = add(controls, 'button', 'rank-prev', '‹');
+    const next = add(controls, 'button', 'rank-next', '›');
+    prev.setAttribute('aria-label', '最常玩上一页');
+    next.setAttribute('aria-label', '最常玩下一页');
+    function page(index) {
+      label.textContent = (index + 1) + ' / ' + pages;
+      prev.disabled = index === 0;
+      next.disabled = index === pages - 1;
+      prev.onclick = () => page(index - 1);
+      next.onclick = () => page(index + 1);
+      list.replaceChildren();
+      list.start = 1 + index * size;
+      append(index * size);
+    }
+    page(0);
   }
 
-  function dayDetails(parent, day) {
+  function dayDetails(parent, day, compact) {
     const clock = ms => new Date(ms + day.tzOffsetMinutes * 60000).toISOString().slice(11,16);
     const list = add(parent, 'ul');
     for (const app of day.apps) {
@@ -113,12 +140,64 @@ window.VRView = (() => {
         const tomorrow = iso(s.endTimeMs + day.tzOffsetMinutes*60000) > day.date ? '次日 ' : '';
         add(line, 'time', '', clock(s.startTimeMs) + ' – ' + tomorrow + clock(s.endTimeMs));
         add(line, 'em', '', platforms[s.platform] || '其他');
-        add(line, 'span', '', duration(s.durationMs));
+        if (!compact || s.durationMs !== app.totalMs) add(line, 'span', '', duration(s.durationMs));
         remainder -= s.durationMs;
       }
       if (remainder > 0) add(row, 'div', 'slot', '另有 ' + duration(remainder) + ' 仅记录了日期');
     }
+    if (compact && day.apps.length > 2) {
+      const more = add(parent, 'button', 'day-more');
+      const toggle = expanded => {
+        for (const row of [...list.children].slice(2)) row.hidden = !expanded;
+        more.setAttribute('aria-expanded', String(expanded));
+        more.textContent = expanded ? '收起' : '展开其余 ' + (day.apps.length - 2) + ' 款';
+        more.onclick = () => toggle(!expanded);
+      };
+      toggle(false);
+    }
     if (!day.showTimes && day.apps.length) add(parent, 'p', 'muted', '玩家仅公开了每天的合计时长。');
+  }
+
+  // Use the calendar totals for collapsed rows. Only the selected date needs a day request.
+  function playDays(parent, active, days, games, select) {
+    const size = 6;
+    const recent = active.slice().reverse();
+    let start = 0;
+    return date => {
+      // Include a selected empty date without changing which days the arrows visit.
+      const dates = days.has(date) ? recent : [...recent, date].sort().reverse();
+      const index = dates.indexOf(date);
+      if (index < start || index >= start + size) start = index - 1;
+      start = Math.max(0, Math.min(start, dates.length - size));
+      const restoreFocus = parent.contains(document.activeElement);
+      parent.replaceChildren();
+      let body;
+      for (const key of dates.slice(start, start + size)) {
+        const row = add(parent, 'div', 'play-day');
+        row.dataset.date = key;
+        const button = add(row, 'button', 'play-summary');
+        const stamp = add(button, 'time', '', dateLabel(key));
+        stamp.dateTime = key;
+        const selected = key === date;
+        const matches = games.filter(g => g.dailyMs[key] > 0);
+        button.setAttribute('aria-pressed', String(selected));
+        if (selected) {
+          row.setAttribute('aria-current', 'date');
+          button.setAttribute('aria-disabled', 'true');
+          add(button, 'span', 'muted', '周' + '日一二三四五六'[new Date(key).getUTCDay()]);
+          body = add(row, 'div', 'day-body');
+          body.setAttribute('aria-live', 'polite');
+          if (restoreFocus) button.focus({preventScroll:true});
+        } else {
+          const main = matches.reduce((a, b) => !a || b.dailyMs[key] > a.dailyMs[key] ? b : a, null);
+          const note = add(button, 'span', 'play-note muted', main?.appName || '');
+          if (matches.length > 1) add(note, 'span', '', ' 等 ' + matches.length + ' 款');
+          button.onclick = () => select(key);
+        }
+        if (!selected || matches.length > 1) add(button, 'b', '', duration(days.get(key)));
+      }
+      return body;
+    };
   }
 
   function legendFor(parent) {
@@ -191,12 +270,14 @@ window.VRView = (() => {
     legendFor(foot);
     section.replaceChildren();
     const title = add(section,'div','between day-head');
-    const label = add(title,'h3');
+    const label = add(title,annual ? 'h2' : 'h3','','游玩记录');
     const controls = add(title,'div','actions');
     const prev = add(controls,'button','','‹'), next = add(controls,'button','','›');
     prev.setAttribute('aria-label','上一个游玩日'); next.setAttribute('aria-label','下一个游玩日');
-    const body = add(section,'div');
-    body.setAttribute('aria-live','polite');
+    const content = add(section,'div',annual ? 'play-days' : 'day-body');
+    const timeline = annual && playDays(content, active, days,
+      (data.calendarGames || []).filter(g => !gameId || g.id === gameId), select);
+    if (!annual) content.setAttribute('aria-live','polite');
     let request = 0;
     function reveal(cell) {
       const rect = cell.getBoundingClientRect(), box = scroll.getBoundingClientRect();
@@ -213,8 +294,8 @@ window.VRView = (() => {
       const before = active.filter(d=>d<date).pop(), after = active.find(d=>d>date);
       prev.disabled = !before; next.disabled = !after;
       prev.onclick = () => select(before); next.onclick = () => select(after);
-      const dayLabel = date===data.today ? '今天' : (annual ? data.year + '年' : '') + dateLabel(date);
-      label.textContent = dayLabel + ' · ' + duration(days.get(date) || 0);
+      if (!annual) label.textContent = (date === data.today ? '今天' : dateLabel(date)) + ' · ' + duration(days.get(date) || 0);
+      const body = annual ? timeline(date) : content;
       body.replaceChildren();
       if (!days.get(date)) return add(body,'p','blank','这天没有游玩记录');
       body.textContent = '正在读取记录…';
@@ -224,7 +305,7 @@ window.VRView = (() => {
         body.replaceChildren();
         const apps = gameId ? day.apps.filter(app => app.gameId === gameId) : day.apps;
         if (!apps.length) return add(body, 'p', 'blank', '这天没有游玩记录');
-        dayDetails(body, {...day, apps});
+        dayDetails(body, {...day, apps}, annual);
       } catch(e) {
         if (request !== seq || !body.isConnected) return;
         if (e.status===404 && onRevoked) return onRevoked();

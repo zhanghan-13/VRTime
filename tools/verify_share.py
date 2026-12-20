@@ -14,7 +14,9 @@ import zxingcpp
 from share_lan import GuestHandler, VRTimeHTTPServer, VRTimeStore
 
 
-def check_profile_filter(page):
+def check_profile_filter(page, *, guest=False):
+    titles = page.locator(".day-body strong")
+    selected = page.locator('.play-day[aria-current="date"]' if guest else ".day h3")
     games = page.locator('#profile select[aria-label="选择游戏"]')
     expect(games.locator("option:checked")).to_have_text("全部游戏")
     assert "Archive" not in games.locator("option").all_text_contents()
@@ -29,17 +31,86 @@ def check_profile_filter(page):
     assert yesterday.evaluate("cell => cell.style.backgroundColor") != color
     expect(page.locator(".year-count")).to_have_text("活跃 1 天")
     expect(page.locator(".calendar-total")).to_have_text("20 分钟")
-    expect(page.locator(".day li strong")).to_have_text(["Trail"])
-    expect(page.locator(".day h3")).to_contain_text("20 分钟")
+    expect(titles).to_have_text(["Trail"])
+    expect(selected).to_contain_text("20 分钟")
+    if guest:
+        expect(page.locator(".play-day")).to_have_count(1)
     assert page.get_by_role("button", name="下一个游玩日").is_disabled()
     assert page.locator(".hero").inner_text() == overview
     assert page.locator(".rank-list").inner_text() == ranking
     games.select_option(label="全部游戏")
     yesterday.click()
-    expect(page.locator(".day li strong")).to_have_text(["Trail", "<b>Game</b>"])
-    expect(page.locator(".day h3")).to_contain_text("30 分钟")
+    expect(titles).to_have_text(["Trail", "<b>Game</b>"])
+    expect(selected).to_contain_text("30 分钟")
     expect(page.locator(".year-count")).to_have_text("活跃 2 天")
     expect(page.locator(".calendar-total")).to_have_text("40 分钟")
+
+
+def check_guest_timeline(page, store, root, now):
+    # Eight non-consecutive days and eight applications exceed both visible lists.
+    uid = store.register_user("timeline", "synthetic")["user"]["userId"]
+    sessions = []
+    for i in range(8):
+        sessions.append({
+            "sessionId": f"day-{i}", "platform": "quest", "packageName": f"test.run{i}",
+            "appName": f"Run {i}", "durationMs": (40 - i * 4) * 60000,
+            "startTimeMs": int((now - dt.timedelta(days=2 * i)).timestamp() * 1000),
+        })
+    for i in (1, 2):
+        sessions.append({**sessions[i], "sessionId": f"extra-{i}", "durationMs": i * 60000,
+                         "startTimeMs": sessions[5]["startTimeMs"] - i * 3600000})
+    store.push_sync({"deviceId": "timeline", "sessions": sessions}, user_id=uid)
+    share = store.set_share(uid, {"displayName": "足迹", "showTimes": True})
+    page.set_viewport_size({"width": 1440, "height": 900})
+    requests = []
+    page.on("request", lambda req: requests.append(req.url.split("/day?date=")[1]) if "/day?date=" in req.url else None)
+    page.goto(root + "/p/" + share["token"])
+    days = page.locator(".columns > .day .play-day")
+    selected = page.locator('.play-day[aria-current="date"]')
+    titles = page.locator(".day-body strong:visible")
+    expect(titles).to_have_text(["Run 0"])
+    assert requests == ["2026-12-20"]  # Collapsed days use calendar summaries.
+    assert days.evaluate_all("rows => rows.map(row => row.dataset.date)") == [
+        f"2026-12-{n}" for n in (20, 18, 16, 14, 12, 10)]
+    expect(selected).to_have_attribute("data-date", "2026-12-20")
+    expect(page.get_by_role("button", name="下一个游玩日")).to_be_disabled()
+    expect(days.last.locator(".play-summary")).to_contain_text("Run 5")
+    days.last.locator("button.play-summary").click()
+    expect(page.locator('.cell[aria-label^="2026-12-10"]')).to_have_attribute("aria-pressed", "true")
+    expect(selected).to_have_attribute("data-date", "2026-12-10")
+    expect(titles).to_have_text(["Run 5", "Run 2"])
+    selected.locator(".day-more").click()
+    expect(titles).to_have_text(["Run 5", "Run 2", "Run 1"])
+
+    ranking = page.locator(".rank-list > .rank-item")
+    expect(page.locator(".rank-page")).to_have_text("1 / 2")
+    expect(ranking.locator("strong")).to_have_text([f"Run {i}" for i in range(6)])
+    expect(page.locator(".rank-prev")).to_be_disabled()
+    page.locator(".rank-next").click()
+    expect(page.locator(".rank-page")).to_have_text("2 / 2")
+    expect(ranking.locator("strong")).to_have_text(["Run 6", "Run 7"])
+    expect(ranking.first).to_contain_text("07")
+    expect(page.locator(".rank-next")).to_be_disabled()
+    expect(titles).to_have_text(["Run 5", "Run 2", "Run 1"])
+    page.get_by_role("button", name="上一个游玩日").click()
+    expect(selected).to_have_attribute("data-date", "2026-12-08")
+    expect(titles).to_have_text(["Run 6"])
+    expect(days).to_have_count(6)
+    page.locator('.cell[aria-label^="2026-12-07"]').click()
+    expect(selected).to_have_attribute("data-date", "2026-12-07")
+    expect(selected).to_contain_text("这天没有游玩记录")
+    page.get_by_role("button", name="上一个游玩日").click()
+    expect(titles).to_have_text(["Run 7"])
+    expect(page.get_by_role("button", name="上一个游玩日")).to_be_disabled()
+    expect(ranking).to_have_count(2)
+    page.locator(".rank-prev").click()
+    expect(ranking).to_have_count(6)
+    assert requests == ["2026-12-20", "2026-12-10", "2026-12-08", "2026-12-06"]
+    page.set_viewport_size({"width": 320, "height": 720})
+    assert page.evaluate("""() => {
+      const [days, games] = [...document.querySelectorAll('.columns > .panel')].map(e => e.getBoundingClientRect());
+      return days.bottom < games.top && days.left === games.left && document.documentElement.scrollWidth <= innerWidth;
+    }""")
 
 
 def check_dashboard_filter(page):
@@ -145,7 +216,7 @@ def main():
         assert viewer.locator(".cell").count() == 365
         expect(viewer.locator(".year-label")).to_contain_text("2026")
         assert not viewer.locator(".year-switch").count()
-        check_profile_filter(viewer)
+        check_profile_filter(viewer, guest=True)
 
         # A sync adds a non-adjacent year, including an older game missing from 2026.
         leap = dt.datetime(2012, 2, 29, 10, tzinfo=now.tzinfo)
@@ -171,7 +242,7 @@ def main():
         games.select_option(label="Leap")
         expect(viewer.locator(".year-label")).to_contain_text("2012")
         assert not viewer.locator(".year-switch").count()
-        expect(viewer.locator(".day li strong")).to_have_text(["Leap"])
+        expect(viewer.locator(".day-body strong")).to_have_text(["Leap"])
         viewer.wait_for_selector('[aria-label^="2012-02-29"][aria-pressed=true]')
         assert viewer.locator(".cell").count() == 366
         assert viewer.locator(".month").count() == 54
@@ -180,7 +251,7 @@ def main():
         assert viewer.url == link
         games.select_option(label="<b>Game</b>")
         years.select_option("2012")
-        expect(viewer.locator(".day li strong")).to_have_text(["<b>Game</b>"])
+        expect(viewer.locator(".day-body strong")).to_have_text(["<b>Game</b>"])
         viewer.get_by_role("button", name="下一年").click()
         viewer.wait_for_selector('[aria-label^="2026-12-20"][aria-pressed=true]')
         assert years.input_value() == "2026"
@@ -222,7 +293,7 @@ def main():
         viewer.reload()
         viewer.get_by_text("玩家仅公开了每天的合计时长。").wait_for()
         games.select_option(label="Trail")
-        expect(viewer.locator(".day li strong")).to_have_text(["Trail"])
+        expect(viewer.locator(".day-body strong")).to_have_text(["Trail"])
         assert not viewer.locator(".slot time").count()
         owner.click(".vs-rotate")
         owner.wait_for_function("old => document.querySelector('.vs-open').href !== old", arg=link)
@@ -268,9 +339,10 @@ def main():
         owner.click(".vs-stop")
         owner.get_by_text("已关闭分享，旧链接和二维码已失效。").wait_for()
         assert not store.get_share(uid)["enabled"]
+        check_guest_timeline(viewer, store, private.public_url, now)
         assert not errors, errors
         print("PASS: poster, QR, copy, direct guest link, active years, game filters on three views, "
-              "time privacy, rotation, revocation, QR failure")
+              "guest timeline, rank pagination, time privacy, rotation, revocation, QR failure")
 
 
 if __name__ == "__main__":

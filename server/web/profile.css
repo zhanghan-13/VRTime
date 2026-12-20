@@ -48,7 +48,7 @@ button:active:not(:disabled),.action:active { transform:scale(.97) }
 .cell[aria-pressed=true] { outline:2px solid var(--ink); outline-offset:-1px }
 .panel > .day { margin-top:18px; padding-top:18px; border-top:1px solid var(--line) }
 .day .actions { gap:5px }
-.day-head button { width:38px; min-height:38px; padding:0; border-radius:50%; font:23px/1 Arial }
+.day-head button,.rank-nav button { width:38px; min-height:38px; padding:0; border-radius:50%; font:23px/1 Arial }
 .day ul { padding:0; list-style:none; margin:0 }
 .day h3 { font-size:16px }
 .day li,.rank-item { padding:14px 0; border-bottom:1px solid #eef2ef }
@@ -71,6 +71,35 @@ button:active:not(:disabled),.action:active { transform:scale(.97) }
 .blank button { margin-top:16px }
 footer { text-align:center; padding:0 12px; line-height:1.9 }
 .annual { margin-top:18px }
+.annual + .columns { grid-template-columns:minmax(0,1.15fr) minmax(0,1fr) }
+.annual + .columns .rank-item { padding:9px 0; gap:10px }
+.annual + .columns .rank-list { margin-top:6px }
+.annual + .columns .rank-info { font-size:14px }
+.annual + .columns .track { height:4px; margin:6px 0 }
+.annual + .columns .rank-game .muted { font-size:12px }
+.rank-title { display:flex; align-items:center; gap:10px }
+.annual + .columns .rank-head { flex-wrap:wrap; gap:6px }
+.rank-nav { gap:5px }
+.rank-page { margin-right:4px }
+.play-days { margin:9px -10px 0 }
+.play-day { padding:0 10px; border-bottom:1px solid #eef2ef }
+.play-day:last-child { border-bottom:none }
+.play-summary { width:100%; justify-content:flex-start; gap:12px; padding:12px 0; min-height:64px; text-align:left; border:0; background:transparent }
+.play-summary time { min-width:5em; white-space:nowrap }
+.play-summary b { color:var(--green); font-weight:600; white-space:nowrap; margin-left:auto }
+.play-summary .muted { font-weight:400 }
+.play-note { min-width:0; overflow-wrap:anywhere }
+.play-note span { white-space:nowrap }
+.play-day[aria-current] { background:#e9f7f1; border-radius:13px; border-color:transparent }
+.play-day[aria-current] .play-summary { min-height:40px; padding:10px 0 5px; cursor:default; transform:none }
+.play-day[aria-current] .play-summary time { color:var(--green) }
+.play-day:not([aria-current]):hover .play-summary time { color:var(--green); text-decoration:underline; text-underline-offset:3px }
+.play-day .day-body { padding:0 0 10px; font-size:13px; color:var(--muted) }
+.play-day .blank { padding:5px 0 8px; text-align:left }
+.play-day li,.play-day li:last-child { padding:5px 0; border-color:#d6ede3; color:var(--ink) }
+.play-day .slot { margin-top:3px; font-size:12px; flex-wrap:wrap }
+.play-day .slot em { margin-right:0 }
+.play-day .day-more { font-size:13px; color:var(--green); background:transparent; border:0; width:100%; min-height:34px }
 .calendar-head,.calendar-title,.calendar-metrics,.year-switch { display:flex; align-items:center }
 .calendar-head { gap:12px; flex-wrap:wrap }
 .calendar-title { gap:16px; margin-right:auto }
@@ -115,10 +144,10 @@ footer { text-align:center; padding:0 12px; line-height:1.9 }
   .year-switch button,.year-switch select,.game-picker { min-height:42px }
   .year-switch button { width:40px }
 }
-@media(pointer:coarse) { .calendar { --step:25px } .day-head button { min-height:43px; width:43px } }
+@media(pointer:coarse) { .calendar { --step:25px } .day-head button,.rank-nav button { min-height:43px; width:43px } }
 @media(max-width:850px) {
   .annual { margin-top:14px }
-  .columns { grid-template-columns:minmax(0,1fr); gap:14px; margin:14px 0 }
+  .columns,.annual + .columns { grid-template-columns:minmax(0,1fr); gap:14px; margin:14px 0 }
   .calendar { --step:clamp(22px,3.3vw,27px) }
   .hero { padding:26px }
   .hero canvas { right:-3%; opacity:.77 }
@@ -130,6 +159,12 @@ footer { text-align:center; padding:0 12px; line-height:1.9 }
   .calendar-head .game-picker { order:1; width:100%; max-width:100%; font-size:16px }
 }
 @media(max-width:620px) {
+  .play-days { margin-inline:-7px }
+  .play-day { padding-inline:7px }
+  .play-summary { gap:7px; min-height:57px; font-size:13px }
+  .play-note,.rank-title .muted,.rank-page { font-size:12px }
+  .rank-title { gap:6px }
+  .annual + .columns .rank-info b { font-size:13px }
   .year-switch select { padding:0 1px }
   .day-head { gap:6px }
   .day-head h3 { font-size:14px; overflow-wrap:anywhere }
@@ -157,4 +192,14 @@ footer { text-align:center; padding:0 12px; line-height:1.9 }
   .calendar-head:has(.year-switch) .calendar-title { display:contents }
   .calendar-head:has(.year-switch) .calendar-metrics { order:2; width:100% }
   .year-slot { margin-left:auto }
+}
+@media(max-width:370px) {
+  .play-summary { flex-wrap:wrap; gap:3px 8px }
+  .play-note { flex-basis:100%; order:1 }
+  .annual + .columns .rank-head { gap:3px }
+  .annual + .columns .rank-item { gap:6px }
+  .annual + .columns .rank-info { gap:5px; font-size:13px }
+  .annual + .columns .rank-info b { font-size:12px }
+  .rank-nav { gap:3px }
+  .rank-page { margin-right:0 }
 }
