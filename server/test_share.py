@@ -18,6 +18,7 @@ from vrtime_server import VRTimeHTTPServer, VRTimeStore, ms_to_local_date
 NOW = 1_760_123_456_000
 SHARE = "/api/v1/share"
 VISIBILITY = SHARE + "/visibility"
+PRIVATE_IMPORT = SHARE + "/private-import"
 PROFILE = "/api/v1/me/profile"
 PUBLIC = "/api/v1/public/"
 
@@ -68,7 +69,7 @@ class ProfileTest(unittest.TestCase):
 
     def test_only_personal_accounts_can_manage_links(self):
         for path, method in [(SHARE, "GET"), (SHARE, "POST"), (SHARE, "DELETE"),
-                             (VISIBILITY, "GET"), (VISIBILITY, "POST"),
+                             (VISIBILITY, "GET"), (VISIBILITY, "POST"), (PRIVATE_IMPORT, "POST"),
                              (SHARE + "/qr", "POST"), (PROFILE, "GET"), (PROFILE + "/day", "GET")]:
             self.request(path, method, status=401)
             self.request(path, method, token="legacy-key", status=403)
@@ -85,6 +86,67 @@ class ProfileTest(unittest.TestCase):
         self.request(PUBLIC + self.login, status=404)
         self.request(PUBLIC + token, "POST", status=401)
         self.request(PUBLIC + token, "DELETE", token=self.login, status=404)
+
+    def test_private_import_hides_before_insert_and_uses_live_pcvr_updates(self):
+        token = self.enable(listed=True, showTimes=True)
+        game = {"sessionId": "steamvr:openvr:example.exe:1", "appName": "Example",
+                "packageName": "openvr:example.exe", "platform": "pcvr", "category": "streaming",
+                "startTimeMs": NOW - 90_000, "durationMs": 80_000}
+        payload = {"sessions": [game]}
+        self.request(PRIVATE_IMPORT, "POST", payload, token=token, status=401)
+        self.request(PRIVATE_IMPORT, token=self.login, status=404)
+        with self.store._connect() as conn:
+            conn.execute("""
+                CREATE TRIGGER require_hidden BEFORE INSERT ON play_sessions
+                WHEN NOT EXISTS (SELECT 1 FROM hidden_game_packages
+                                 WHERE user_id = NEW.user_id AND package_name = NEW.package_name)
+                BEGIN SELECT RAISE(ABORT, 'package not hidden before insert'); END
+            """)
+        for duration in [80_000, 80_000, 40_000]:
+            game["durationMs"] = duration
+            result = self.request(PRIVATE_IMPORT, "POST", payload, token=self.login)
+            self.assertIs(result["hidden"], True)
+            self.assertEqual(1, result["accepted"])
+            for key in ("acceptedAliases", "acceptedBaselines", "conflicts", "rejected"):
+                self.assertEqual(0, result[key])
+            [row] = self.store.pull_sync(user_id=self.uid)["sessions"]
+            self.assertEqual("pc-steamvr", row["deviceId"])
+            self.assertEqual(duration, row["durationMs"])
+        self.assertTrue(self.request(VISIBILITY, token=self.login)["games"][0]["hidden"])
+        self.assertEqual([], self.request(PUBLIC + token)["apps"])
+        self.assertEqual([], self.request(PUBLIC + token + "/day?date=" + self.today)["apps"])
+        self.assertEqual([], self.request("/api/v1/leaderboard")["players"])
+        self.assertEqual(0, self.request(PROFILE, token=self.login)["summary"]["totalMs"])
+        self.assertEqual(40_000, self.request(PROFILE + "?calendar=annual", token=self.login)["summary"]["totalMs"])
+        self.store.push_sync({"deviceId": "pc-steamvr", "sessions": [
+            {"sessionId": game["sessionId"], "deleted": True}
+        ]}, user_id=self.uid)
+        conflict = self.request(PRIVATE_IMPORT, "POST", payload, token=self.login)
+        self.assertEqual(1, conflict["conflicts"])
+        self.assertEqual(0, conflict["accepted"])
+        self.assertTrue(self.store.pull_sync(user_id=self.uid)["sessions"][0]["deleted"])
+
+    def test_private_import_rejects_other_payloads_and_rolls_back_entire_batch(self):
+        game = {"sessionId": "test", "deviceId": "pc-steamvr", "packageName": "openvr:demo.exe",
+                "platform": "pcvr", "category": "streaming", "startTimeMs": NOW - 90_000, "durationMs": 60_000}
+        for bad in (None, "", "steam:12", "openvr:.exe", "openvr:Game.exe", "openvr:test.txt",
+                    "openvr:../a.exe", "openvr:d:\\a.exe", "openvr:a\n.exe", "openvr:demo\u200b.exe",
+                    "openvr:" + "x" * 245 + ".exe"):
+            self.request(PRIVATE_IMPORT, "POST", {"sessions": [dict(game, packageName=bad)]},
+                         token=self.login, status=400)
+        for bad in ({}, {"sessions": []}, {"sessions": [None]}, {"sessions": game},
+                    {"sessions": [game], "device": {}}, {"sessions": [game], "aliases": []},
+                    {"sessions": [game], "baselines": []}, {"sessions": [game], "syncVersion": 2}):
+            self.request(PRIVATE_IMPORT, "POST", bad, token=self.login, status=400)
+        for fields in ({"platform": "quest"}, {"category": "standalone"}, {"deviceId": "other"},
+                       {"deleted": True}, {"deleted": 0}, {"sessionId": ""}, {"aliases": []},
+                       {"durationMs": 0}, {"startTimeMs": -1}):
+            second = {**game, "sessionId": "second", "packageName": "openvr:other.exe", **fields}
+            self.request(PRIVATE_IMPORT, "POST", {"sessions": [game, second]}, token=self.login, status=400)
+        with self.store._connect() as conn:
+            self.assertFalse(self.store._hidden_packages(conn, self.uid))
+        self.assertEqual([], self.store.pull_sync(user_id=self.uid)["sessions"])
+        self.assertEqual([], self.store.list_devices(self.uid))
 
     def test_persistent_settings_rotation_and_revocation_are_account_scoped(self):
         other = self.store.register_user("other", "password")["token"]

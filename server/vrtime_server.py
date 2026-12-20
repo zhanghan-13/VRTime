@@ -1375,9 +1375,37 @@ class VRTimeStore:
     def _category(item: dict[str, Any]) -> str:
         return "streaming" if str(item.get("category") or "").strip().lower() == "streaming" else "standalone"
 
+    @staticmethod
+    def _private_import_packages(payload: dict[str, Any]) -> set[str]:
+        sessions = payload.get("sessions")
+        if set(payload) != {"sessions"} or not isinstance(sessions, list) or not sessions:
+            raise ValueError("私密导入仅接受非空的 sessions 列表")
+        text_fields = {"sessionId", "deviceName", "appName", "streamingClient", "localDate"}
+        fields = text_fields | {"platform", "category", "packageName", "deviceId", "deleted",
+                                "startTimeMs", "endTimeMs", "durationMs"}
+        packages = set()
+        for row in sessions:
+            if (not isinstance(row, dict) or not fields.issuperset(row)
+                    or any(not isinstance(row.get(k, ""), str) for k in text_fields)
+                    or not row.get("sessionId", "").strip() or row.get("deleted", False) is not False
+                    or row.get("platform") != "pcvr" or row.get("category") != "streaming"
+                    or row.get("deviceId", "pc-steamvr") != "pc-steamvr"):
+                raise ValueError("私密导入仅接受 PCVR 游戏会话")
+            pkg = row.get("packageName")
+            if (not isinstance(pkg, str) or len(pkg) > 255 or not pkg.isprintable() or pkg != pkg.lower()
+                    or not re.fullmatch(r'openvr:[^\\/:*?"<>|]+\.exe', pkg)):
+                raise ValueError("请提供小写的 OpenVR 程序文件名，不含路径")
+            packages.add(pkg)
+        return packages
+
     def push_sync(
         self, payload: dict[str, Any], user_id: str = LEGACY_USER_ID, *, importing: bool = False,
+        private_import: bool = False,
     ) -> dict[str, Any]:
+        if private_import:
+            packages = self._private_import_packages(payload)
+            payload = {**payload, "device": {"deviceId": "pc-steamvr", "deviceName": "PCVR (SteamVR)",
+                                            "platform": "pcvr"}}
         device = payload.get("device") or {}
         if not isinstance(device, dict):
             raise ValueError("Invalid device")
@@ -1396,6 +1424,13 @@ class VRTimeStore:
         affected: set[str] = set()
         with self._lock, self._connect() as conn:
             revision, stamp = self._begin_changes(conn, user_id)
+            if private_import:
+                # No reader can see this batch without its privacy settings, even on a separate connection.
+                conn.executemany(
+                    "INSERT INTO hidden_game_packages (user_id, package_name) VALUES (?, ?) "
+                    "ON CONFLICT(user_id, package_name) DO NOTHING",
+                    [(user_id, pkg) for pkg in packages],
+                )
             conn.execute(
                 """
                 INSERT INTO devices (user_id, device_id, device_name, platform, app_version, last_sync_at_ms, created_at_ms)
@@ -1437,6 +1472,10 @@ class VRTimeStore:
                     except (TypeError, ValueError, OverflowError):
                         status = "rejected"
                     counts[status] += 1
+            if private_import:
+                if counts["rejected"]:
+                    raise ValueError("私密导入包含无效会话，本次未导入任何记录")
+                counts["hidden"] = True
             for pkg in sorted(affected):
                 self._reconcile_pcvr(conn, user_id, pkg, revision, stamp)
             if affected:
@@ -3009,6 +3048,9 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
                 self._send_share(self.server.store.set_share(uid, body))
             elif path == "/api/v1/share/visibility":
                 self._send_json(HTTPStatus.OK, self.server.store.share_visibility(uid, body))
+            elif path == "/api/v1/share/private-import":
+                result = self.server.store.push_sync(body, user_id=uid, importing=True, private_import=True)
+                self._send_json(HTTPStatus.OK, result)
             elif path == "/api/v1/share/qr":
                 share = self.server.store.get_share(uid)
                 if not share["enabled"] or ("token" in body and body["token"] != share["token"]):

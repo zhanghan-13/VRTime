@@ -1,4 +1,5 @@
 import datetime as dt
+import io
 import json
 import tempfile
 import unittest
@@ -25,6 +26,7 @@ class SteamCloudSyncTest(unittest.TestCase):
         logs.mkdir()
         self.games = logs / "gameprocess_log.txt"
         self.monitor = logs / "vrmonitor.txt"
+        self.compositor = logs / "vrcompositor.txt"
         self.config = dict(server="https://example.invalid", userId="one", token="private-token",
                            sinceMs=to_ms(dt.datetime(2026, 12, 19, 22)))
         mock = patch("steam_cloud_sync.push_bundle")
@@ -33,6 +35,80 @@ class SteamCloudSyncTest(unittest.TestCase):
 
     def scan(self, **overrides):
         return sync_once({**self.config, **overrides}, self.folder, [self.root])
+
+    def private_game(self):
+        self.compositor.write_text(
+            'Sat Dec 19 2026 22:01:00.000 [Info] - External connection from C:\\Apps\\Sample.exe 23\n'
+            'Sat Dec 19 2026 22:02:00.000 [Info] - Process Sample (23) disconnected (Thread)\n'
+        )
+        return dict(executable="Sample.exe", appName="Sample", sinceMs=self.config["sinceMs"])
+
+    def test_openvr_is_opt_in_and_writes_only_after_privacy_confirmation(self):
+        game_config = self.private_game()
+        with patch("steam_cloud_sync.urllib.request.build_opener") as build:
+            send = build.return_value.open
+            self.assertEqual(self.scan(), 0)
+            self.assertEqual(self.scan(privateOpenVR={**game_config, "sinceMs": game_config["sinceMs"] + 120000}), 0)
+            send.assert_not_called()
+            send.side_effect = [
+                io.BytesIO(b'{"hidden":false}'),
+                io.BytesIO(b'{"hidden":true}'), io.BytesIO(b'{"accepted":1}'),
+                io.BytesIO(b'{"hidden":true}'), io.BytesIO(b'{"hidden":true,"accepted":1}'),
+            ]
+            with self.assertRaises(ValueError):
+                self.scan(privateOpenVR=game_config)
+            self.assertEqual(send.call_count, 1)
+            self.compositor.unlink()
+            self.assertEqual(self.scan(), 0)
+            self.assertEqual(self.scan(privateOpenVR=game_config, userId="other"), 0)
+            with self.assertRaises(ValueError):
+                self.scan(privateOpenVR=game_config)
+            self.assertEqual(self.scan(privateOpenVR=game_config, token="renewed"), 1)
+            self.assertEqual(self.scan(privateOpenVR=game_config), 0)
+            calls = [call.args[0] for call in send.call_args_list]
+            self.assertEqual([r.full_url.split("/")[-1] for r in calls],
+                             ["visibility", "visibility", "private-import", "visibility", "private-import"])
+            self.assertEqual(json.loads(calls[0].data), {"packageName": "openvr:sample.exe", "hidden": True})
+            self.assertEqual(calls[2].data, calls[4].data)
+            self.assertEqual(calls[4].get_header("Authorization"), "Bearer renewed")
+            self.assertEqual(json.loads(calls[4].data)["sessions"][0]["durationMs"], 60000)
+        self.push.assert_not_called()
+
+    def test_private_queue_retries_even_if_steam_import_fails(self):
+        selected = self.private_game()
+        self.games.write_text(game("2026-12-19 22:03:00", "2026-12-19 22:05:00"))
+        self.push.side_effect = [OSError("offline"), {"accepted": 1}]
+        with patch("steam_cloud_sync.push_private", side_effect=[OSError("offline"), {"accepted": 1}]) as private:
+            with self.assertRaises(OSError):
+                self.scan(privateOpenVR=selected)
+            self.compositor.unlink()
+            self.games.unlink()
+            self.assertEqual(self.scan(privateOpenVR=selected), 2)
+            self.assertEqual(self.scan(privateOpenVR=selected), 0)
+            for call in private.call_args_list:
+                self.assertEqual(call.args[2]["sessions"][0]["packageName"], "openvr:sample.exe")
+            for call in self.push.call_args_list:
+                self.assertEqual([r["packageName"] for r in call.args[2]["sessions"]], ["steam:1540210"])
+
+    def test_watch_detects_only_compositor_log_changing(self):
+        selected = self.private_game()
+        start, end = self.compositor.read_text().splitlines(keepends=True)
+        self.compositor.write_text(start)
+        states = []
+        def stop(interval):
+            if interval:
+                states.append(json.loads((self.folder / "status.json").read_bytes()))
+                if len(states) == 1:
+                    self.compositor.write_text(start + end)
+            return len(states) >= 3
+
+        with patch("steam_cloud_sync.discover_steam_roots", return_value=[self.root]), \
+                patch("steam_cloud_sync.push_private", return_value={"accepted": 1}) as upload:
+            watch({**self.config, "privateOpenVR": selected}, self.folder, stop)
+        self.assertEqual([s["accepted"] for s in states], [0, 1, 0])
+        self.assertTrue(all(s["privateOpenVR"] and "Sample" not in str(s) for s in states))
+        upload.assert_called_once()
+        self.push.assert_not_called()
 
     def test_vrchat_desktop_with_steamvr_running_then_headset(self):
         desktop = (

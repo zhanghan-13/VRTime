@@ -19,6 +19,7 @@ from vrtime_recover import (
     recover_all_local_pcvr,
     recover_apple_health_xml,
     recover_meta_archive,
+    recover_openvr_game,
     recover_srum_csv,
     recover_steam_gameprocess_logs,
     recover_steam_local,
@@ -633,6 +634,113 @@ class VRTimeRecoveryTests(unittest.TestCase):
                 rows = recover_steam_gameprocess_logs([root], live_now_ms=now, pid_checker=lambda pid: True)
                 self.assertEqual(rows[0]["sessionId"], sessions[0]["sessionId"])
                 self.assertEqual(rows[0]["durationMs"], minutes * 60_000)
+
+
+class OpenVRRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.logs = self.root / "logs"
+        self.logs.mkdir()
+        self.log = self.logs / "vrcompositor.txt"
+        self.previous = self.logs / "vrcompositor.previous.txt"
+        self.monitor = self.logs / "vrmonitor.txt"
+        self.steam = self.logs / "gameprocess_log.txt"
+        self.midnight = to_ms(dt.datetime(2020, 1, 2))
+
+    def recover(self, exe="SampleGame.exe", *, since=0, now=None):
+        self.ends = {}
+        self.pending = []
+        return recover_openvr_game(
+            [self.root], exe, "Sample Game", started_after_ms=since,
+            run_ends_out=self.ends, pending_games_out=self.pending, live_now_ms=now,
+        )
+
+    def test_exact_executable_and_pid_across_rotation_ignore_probes_and_open_connections(self):
+        self.steam.write_text(
+            "[2020-01-01 19:30:00] AppID 250820 adding PID 51 as a tracked process\n"
+            "[2020-01-01 19:30:01] AppID 250820 start in VR mode with 'Pico' 'PICO 4S' 1\n")
+        self.assertEqual([], self.recover())  # The runtime alone isn't gameplay.
+        self.previous.write_text(
+            "Wed Jan 01 2020 19:00:00.000 [Info] - External connection from C:\\NotSampleGame.exe 100\n"
+            "Wed Jan 01 2020 19:08:00.000 [Info] - Process SampleGame (100) disconnected\n"
+            "Wed Jan 01 2020 19:10:00.000 [Info] - External connection from C:\\SampleGameXexe 101\n"
+            "Wed Jan 01 2020 19:20:00.000 [Info] - Process SampleGame (101) disconnected\n"
+            "Wed Jan 01 2020 19:29:50.000 [Info] - External connection from C:\\SampleGame.exe 102\n"
+            "Wed Jan 01 2020 19:29:52.111 [Info] - Process SampleGame (102) disconnected (Thread(0x0)\n"
+            "Wed Jan 01 2020 19:30:00.123 [Info] - External connection from C:\\Test Games\\SAMPLEGAME.EXE 102\n"
+            "Wed Jan 01 2020 19:31:00.000 [Info] - Process SampleGame (103) disconnected\n")
+        self.log.write_text(
+            "Wed Jan 01 2020 19:31:00.000 [Info] - Process SampleGame (103) disconnected\n"
+            "Wed Jan 01 2020 19:32:00.000 [Info] - Process SomeOtherGame (102) disconnected\n"
+            "Wed Jan 01 2020 19:35:00.456 [Info] - Process samplegame (102) disconnected (Thread(0x0)\n"
+            "Wed Jan 01 2020 19:36:00.000 [Info] - External connection from C:\\SampleGame.exe 104\n")
+        [row] = self.recover()
+        start = to_ms(dt.datetime(2020, 1, 1, 19, 30)) + 123
+        self.assertEqual(f"steamvr:openvr:samplegame.exe:{start}", row["sessionId"])
+        self.assertEqual("openvr:samplegame.exe", row["packageName"])
+        self.assertEqual("Sample Game", row["appName"])
+        self.assertEqual("PCVR · PICO 4 Ultra", row["deviceName"])
+        self.assertEqual(300_333, row["durationMs"])
+        self.assertEqual({row["sessionId"]: start + 300_333}, self.ends)
+        self.assertEqual([], self.recover(since=start + 1))
+        self.assertEqual([], recover_steam_gameprocess_logs([self.root]))
+        for exe in ("", "*.exe", r"C:\SampleGame.exe", "folder/SampleGame.exe", "SampleGame",
+                    "One\nTwo.exe", "a" * 245 + ".exe"):
+            with self.assertRaises(ValueError):
+                self.recover(exe)
+
+    def test_non_ascii_filenames_with_spaces_and_literal_punctuation(self):
+        self.log.write_text(
+            "Thu Jan 02 2020 00:00:00.000 [Info] - External connection from C:\\游戏\\演示 (A) [1].exe 7\n"
+            "Thu Jan 02 2020 00:02:00.000 [Info] - Process 演示 (A) [1] (7) disconnected\n", encoding="utf-8")
+        [row] = self.recover("演示 (a) [1].EXE")
+        self.assertEqual("openvr:演示 (a) [1].exe", row["packageName"])
+
+    def test_restarts_overlap_rotation_and_cross_midnight_with_one_exit_checkpoint(self):
+        self.steam.write_text(
+            "[2020-01-01 20:00:00] AppID 250820 start in VR mode with 'Pico' 'PICO 4S'\n"
+            "[2020-01-01 20:01:00] Remove 250820 from running list\n")
+        run = (
+            "Wed Jan 01 2020 23:40:00.000 [Info] - External connection from C:\\SampleGame.exe 1\n"
+            "Wed Jan 01 2020 23:45:00.000 [Info] - Process SampleGame (1) disconnected\n")
+        self.previous.write_text(run)
+        self.log.write_text(run +
+            "Wed Jan 01 2020 23:50:00.000 [Info] - External connection from C:\\SampleGame.exe 2\n"
+            "Thu Jan 02 2020 00:15:00.000 [Info] - Process SampleGame (2) disconnected\n"
+            "Thu Jan 02 2020 00:20:00.001 [Info] - External connection from C:\\SampleGame.exe 3\n"
+            "Thu Jan 02 2020 00:20:30.001 [Info] - Process SampleGame (3) disconnected\n")
+        self.monitor.write_text(
+            "Wed Jan 01 2020 23:55:00.000 [Info] - to 'SteamVRSystemState_Standby'\n"
+            "Thu Jan 02 2020 00:11:00.000 [Info] - from 'SteamVRSystemState_Standby' to 'SteamVRSystemState_Ready'\n")
+        rows = self.recover()
+        self.assertEqual([600_000, 240_000, 30_000], [r["durationMs"] for r in rows])
+        self.assertEqual(["2020-01-01", "2020-01-02", "2020-01-02"], [r["localDate"] for r in rows])
+        self.assertEqual("PCVR (SteamVR)", rows[0]["deviceName"])
+        self.assertEqual(self.midnight + 660_000, rows[1]["startTimeMs"])
+        self.assertEqual([self.midnight + m for m in (900_000, 900_000, 1_230_001)],
+                         [self.ends[r["sessionId"]] for r in rows])
+        enrolled = self.recover(since=self.midnight - 600_000)
+        self.assertEqual([300_000, 240_000, 30_000], [r["durationMs"] for r in enrolled])
+
+    def test_open_break_defers_until_wake_or_threshold_and_preserves_disconnect(self):
+        self.log.write_text(
+            "Thu Jan 02 2020 00:00:00.000 [Info] - External connection from C:\\SampleGame.exe 7\n"
+            "Thu Jan 02 2020 00:08:00.000 [Info] - Process SampleGame (7) disconnected\n")
+        self.monitor.write_text("Thu Jan 02 2020 00:02:00.000 [Info] - to 'SteamVRSystemState_Standby'\n")
+        boundary = self.midnight + 17 * 60_000
+        self.assertEqual([], self.recover(now=boundary))
+        self.assertTrue(self.pending)
+        self.assertFalse(self.ends)
+        [row] = self.recover(now=boundary + 1)
+        self.assertEqual(120_000, row["durationMs"])
+        self.assertEqual(self.midnight + 480_000, self.ends[row["sessionId"]])
+        self.assertFalse(self.pending)
+        with self.monitor.open("a") as log:
+            log.write("Thu Jan 02 2020 00:17:00.000 [Info] - from 'SteamVRSystemState_Standby' to 'SteamVRSystemState_Ready'\n")
+        [row] = self.recover(now=boundary)
+        self.assertEqual(480_000, row["durationMs"])
 
 
 if __name__ == "__main__":

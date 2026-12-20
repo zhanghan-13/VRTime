@@ -8,6 +8,8 @@ param(
     [Parameter(ParameterSetName = 'Install')][string]$Server = 'https://vrtime.bugdesigner.cn',
     [Parameter(ParameterSetName = 'Run', Mandatory)][switch]$Run,
     [Parameter(ParameterSetName = 'Run')][string]$PythonExe = 'python.exe',
+    [Parameter(ParameterSetName = 'Private', Mandatory)][string]$PrivateOpenVRExe,
+    [Parameter(ParameterSetName = 'ClearPrivate', Mandatory)][switch]$ClearPrivateOpenVR,
     [Parameter(ParameterSetName = 'Uninstall', Mandatory)][switch]$Uninstall
 )
 
@@ -40,7 +42,21 @@ function Save-VRTimeConfig($config) {
     $bytes = $utf8.GetBytes(($config | ConvertTo-Json -Compress))
     $sealed = [Security.Cryptography.ProtectedData]::Protect($bytes, $null, $scope)
     [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($configPath)) | Out-Null
-    [IO.File]::WriteAllBytes($configPath, $sealed)
+    $temp = "$configPath.$([guid]::NewGuid()).tmp"
+    try {
+        [IO.File]::WriteAllBytes($temp, $sealed)
+        if ([IO.File]::Exists($configPath)) {
+            [IO.File]::Replace($temp, $configPath, [NullString]::Value)
+        } else { [IO.File]::Move($temp, $configPath) }
+    } finally {
+        if ([IO.File]::Exists($temp)) { Remove-Item -LiteralPath $temp }
+    }
+}
+
+function Get-VRTimeTriggers {
+    New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
+    # A console interruption can stop the worker without triggering RestartOnFailure.
+    New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Minutes 5)
 }
 
 function Invoke-VRTimeAuth($origin, $credential, $token) {
@@ -85,6 +101,34 @@ if ($Run) {
 
 $old = Read-VRTimeConfig
 $task = Get-ScheduledTask -TaskPath '\' -TaskName $taskName -ErrorAction SilentlyContinue
+if ($PrivateOpenVRExe -or $ClearPrivateOpenVR) {
+    if (!$old -or !$task) { throw '请先安装并登录 SteamVR 云同步。' }
+    if ($ClearPrivateOpenVR) {
+        $old.PSObject.Properties.Remove('privateOpenVR')
+    } else {
+        $exe = $PrivateOpenVRExe.Trim()
+        if ($exe -notmatch '^[^\\/:*?"<>|\p{C}]+\.exe$' -or $exe.Length -gt 124) {
+            throw '请提供独立游戏的 .exe 文件名，不含路径。'
+        }
+        $name = [IO.Path]::GetFileNameWithoutExtension($exe)
+        if ($old.privateOpenVR.executable -ne $exe) {
+            # Include a game already running when enabled, but never import past launches.
+            $start = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+            $active = Get-Process -Name ([WildcardPattern]::Escape($name)) -ErrorAction SilentlyContinue |
+                Where-Object { $_.ProcessName -eq $name -and $_.StartTime } |
+                Sort-Object StartTime -Descending | Select-Object -First 1
+            if ($active) { $start = ([DateTimeOffset]$active.StartTime).ToUnixTimeMilliseconds() }
+            $entry = @{ executable = $exe; appName = $name; sinceMs = $start }
+            $old | Add-Member -NotePropertyName privateOpenVR -NotePropertyValue $entry -Force
+        }
+    }
+    Save-VRTimeConfig $old
+    if ($task.State -eq 'Running') { $task | Stop-ScheduledTask }
+    Set-ScheduledTask -TaskName $taskName -Trigger @(Get-VRTimeTriggers) | Out-Null
+    Start-ScheduledTask -TaskName $taskName
+    Write-Host '已更新本机的私人游戏采集设置。'
+    return
+}
 if ($Uninstall) {
     if ($task) {
         $task | Stop-ScheduledTask
@@ -101,13 +145,16 @@ if ($Uninstall) {
     try { $auth = Invoke-VRTimeAuth $origin $credential }
     catch { throw 'VRTime 登录失败，请检查服务地址、网络和账号密码。' }
     if (!$auth.token -or !$auth.user.userId) { throw 'VRTime 登录响应不完整。' }
-    $since = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    if ($old.server -eq $origin -and $old.userId -ceq $auth.user.userId) { $since = $old.sinceMs }
-
-    Save-VRTimeConfig @{ server = $origin; userId = $auth.user.userId; sinceMs = $since; token = $auth.token }
+    $new = @{ server = $origin; userId = $auth.user.userId; token = $auth.token
+              sinceMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+    if ($old.server -eq $origin -and $old.userId -ceq $auth.user.userId) {
+        $new.sinceMs = $old.sinceMs
+        if ($old.privateOpenVR) { $new.privateOpenVR = $old.privateOpenVR }
+    }
+    Save-VRTimeConfig $new
     $arguments = "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -WindowStyle Hidden -File `"$PSCommandPath`" -Run -PythonExe `"$python`""
     $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument $arguments
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
+    $trigger = @(Get-VRTimeTriggers)
     $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) `
         -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)

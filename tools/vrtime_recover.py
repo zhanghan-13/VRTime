@@ -30,7 +30,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Iterator, NamedTuple
 
 # 常见 SteamVR / PCVR 游戏 AppID 映射（可通过 --steam-appids 追加自定义 AppID）
 KNOWN_STEAMVR_APPS: dict[str, str] = {
@@ -473,6 +473,21 @@ VRMON_TS_RE = re.compile(
 
 MAX_LIVE_PCVR_MS = 12 * 3_600_000
 STANDBY_GRACE_MS = 15 * 60_000
+MIN_PCVR_MS = 30_000
+
+
+def _steam_log_lines(logs_dir: Path, stem: str) -> Iterator[str]:
+    for suffix in (".previous.txt", ".txt"):
+        try:
+            with (logs_dir / (stem + suffix)).open(encoding="utf-8", errors="ignore") as log:
+                yield from log
+        except OSError:
+            continue
+
+
+def _vr_log_ms(match: re.Match, tz: dt.timezone) -> int:
+    stamp = dt.datetime.strptime(match[1], "%b %d %Y %H:%M:%S").replace(tzinfo=tz)
+    return int(stamp.timestamp() * 1000) + int(((match[2] or "") + "000")[:3])
 
 
 def _is_pid_running(pid: int) -> bool:
@@ -535,8 +550,7 @@ def parse_vrmonitor_standby_intervals(
             if "SteamVRSystemState_" not in body:
                 continue
             try:
-                ts_dt = dt.datetime.strptime(m.group(1), "%b %d %Y %H:%M:%S").replace(tzinfo=tz)
-                ts_ms = int(ts_dt.timestamp() * 1000) + int(((m.group(2) or "") + "000")[:3])
+                ts_ms = _vr_log_ms(m, tz)
             except ValueError:
                 continue
             if "to 'SteamVRSystemState_Standby'" in body:
@@ -706,7 +720,7 @@ def recover_steam_gameprocess_logs(
     steam_roots: list[Path],
     extra_appids: set[str] | None = None,
     tz: dt.timezone = DEFAULT_TZ,
-    min_duration_ms: int = 30_000,
+    min_duration_ms: int = MIN_PCVR_MS,
     include_live: bool = True,
     live_now_ms: int | None = None,
     pid_checker: Any = None,
@@ -731,35 +745,15 @@ def recover_steam_gameprocess_logs(
     is_alive = pid_checker if pid_checker is not None else _is_pid_running
 
     sessions: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
 
     for root in steam_roots:
         logs_dir = root / "logs"
         if not logs_dir.exists():
             continue
-        open_start: list[int] = []
-        breaks = parse_vrmonitor_standby_intervals(
-            logs_dir, tz=tz, close_open_at_ms=now_ts_ms, open_start_out=open_start,
-        )
-        # Classify each continuous break before intersecting it with a run or midnight.
-        standby_intervals = [(a, b) for a, b in breaks if b - a > STANDBY_GRACE_MS]
-        undecided = bool(open_start) and now_ts_ms - open_start[0] <= STANDBY_GRACE_MS
-
-        raw_lines: list[str] = []
-        for fname in ("gameprocess_log.previous.txt", "gameprocess_log.txt"):
-            fp = logs_dir / fname
-            if fp.exists():
-                try:
-                    raw_lines.extend(fp.read_text(encoding="utf-8", errors="ignore").splitlines())
-                except OSError:
-                    continue
-        if not raw_lines:
-            continue
-
         active: dict[str, dict[str, Any]] = {}
         completed: list[tuple[str, int, int, str, str]] = []
 
-        for ln in raw_lines:
+        for ln in _steam_log_lines(logs_dir, "gameprocess_log"):
             m = GAMEPROC_TS_RE.match(ln.strip())
             if not m:
                 continue
@@ -831,78 +825,208 @@ def recover_steam_gameprocess_logs(
                     if live_games_out is not None:
                         live_games_out.append(names_map.get(aid, KNOWN_STEAMVR_APPS.get(aid, f"Steam App {aid}")))
 
-        # Coalesce rapid restarts / crash-relaunch of the same VR game within 5 minutes
-        completed.sort(key=lambda x: x[1])
-        grouped_by_app: dict[str, list[_GameRun]] = {}
-        for aid, s_ms, e_ms, vend, mod in completed:
-            # Apply enrolment before joining rapid restarts or splitting at midnight.
-            if s_ms < started_after_ms:
-                continue
-            runs = grouped_by_app.setdefault(aid, [])
-            previous = runs[-1] if runs else None
-            if not previous or s_ms - previous.spans[-1][1] > 5 * 60_000:
-                runs.append(_GameRun([(s_ms, e_ms)], vend, mod))
-                continue
-            # Rotation can repeat launches. Merge overlapping ranges and keep
-            # genuine gaps separate, even though a rapid restart is one run.
-            last_start, last_end = previous.spans[-1]
-            if s_ms <= last_end:
-                previous.spans[-1] = (last_start, max(last_end, e_ms))
-            else:
-                previous.spans.append((s_ms, e_ms))
-            runs[-1] = _GameRun(previous.spans, previous.vendor or vend, previous.model or mod)
-
-        for aid, runs in grouped_by_app.items():
-            app_name = names_map.get(aid, KNOWN_STEAMVR_APPS.get(aid, f"Steam App {aid}"))
-            pkg = f"steam:{aid}"
-            for intervals, vend, mod in runs:
-                # A short open break could still become a long one. Watchers must
-                # not commit a provisional day or advance the exit-time checkpoint.
-                if undecided and pending_games_out is not None and intervals[-1][1] > open_start[0]:
-                    pending_games_out.append(aid)
-                    continue
-                if excluded_out is not None:
-                    for s, e in intervals:
-                        for a, b in standby_intervals:
-                            if a < e and b > s:
-                                excluded_out.setdefault(pkg, []).append((max(a, s), min(b, e)))
-                active_segs = [
-                    active_part
-                    for s_ms, e_ms in intervals
-                    for active_part in _subtract_intervals(s_ms, e_ms, standby_intervals)
-                ]
-                if not active_segs:
-                    continue
-                device_name, stream_client = _friendly_hmd_descriptor(vend, mod)
-                if sum(e - s for s, e in active_segs) < min_duration_ms:
-                    continue
-                for p_start, p_end, act_ms, d_str in _split_active_segments_by_day(active_segs, tz=tz):
-                    sid = f"steamvr:{pkg}:{p_start}"
-                    if sid in seen_ids:
-                        continue
-                    seen_ids.add(sid)
-                    if run_ends_out is not None:
-                        # Stable even when SteamVR rotates its shorter standby logs.
-                        run_ends_out[sid] = intervals[-1][1]
-                    sessions.append(
-                        {
-                            "sessionId": sid,
-                            "deviceId": "pc-steamvr",
-                            "deviceName": device_name,
-                            "platform": "pcvr",
-                            "packageName": pkg,
-                            "appName": app_name,
-                            "category": "streaming",
-                            "startTimeMs": p_start,
-                            "endTimeMs": p_end,
-                            "durationMs": act_ms,
-                            "localDate": d_str,
-                            "streamingClient": stream_client,
-                        }
-                    )
+        _append_vr_runs(
+            sessions, logs_dir, completed, names_map, namespace="steam", tz=tz, now_ts_ms=now_ts_ms,
+            started_after_ms=started_after_ms, min_duration_ms=min_duration_ms, run_ends_out=run_ends_out,
+            pending_games_out=pending_games_out, excluded_out=excluded_out,
+        )
 
     sessions.sort(key=lambda x: x["startTimeMs"])
     return sessions
+
+
+def _runtime_headsets(logs_dir: Path) -> list[tuple[int, str, str]]:
+    """SteamVR itself can identify the headset even without a Steam game ID."""
+    events = []
+    for line in _steam_log_lines(logs_dir, "gameprocess_log"):
+        if "250820" not in line:
+            continue
+        stamp = GAMEPROC_TS_RE.match(line.strip())
+        if not stamp:
+            continue
+        launch = GAMEPROC_VR_RE.search(stamp[2])
+        removal = GAMEPROC_REM_RE.search(stamp[2])
+        if launch and launch[1] == "250820":
+            headset = launch[2], launch[3]
+        elif removal and removal[1] == "250820":
+            headset = "", ""
+        else:
+            continue
+        try:
+            when = to_ms(dt.datetime.strptime(stamp[1], "%Y-%m-%d %H:%M:%S"))
+        except ValueError:
+            continue
+        events.append((when, *headset))
+    return sorted(events, key=lambda event: event[0])
+
+
+def _connection_headset(events: list[tuple[int, str, str]], start: int, end: int) -> tuple[str, str]:
+    # The first VR-mode declaration can follow the compositor connection.
+    # Don't carry a headset across runtime exits or guess between models.
+    models = set()
+    for when, vendor, model in reversed(events):
+        if when > end:
+            continue
+        if not (vendor or model) or when < start - MAX_LIVE_PCVR_MS:
+            break
+        models.add((vendor, model))
+        if when <= start:
+            break
+    return models.pop() if len(models) == 1 else ("", "")
+
+
+def recover_openvr_game(
+    steam_roots: list[Path], executable: str, app_name: str, *,
+    started_after_ms: int, run_ends_out: dict[str, int], pending_games_out: list[str],
+    live_now_ms: int | None = None,
+) -> list[dict[str, Any]]:
+    """Recover only completed compositor connections for one explicitly selected executable."""
+    if (not isinstance(executable, str) or not executable.isprintable()
+            or len("openvr:" + executable.lower()) > 255
+            or not re.fullmatch(r'[^\\/:*?"<>|]+\.exe', executable, re.I)):
+        raise ValueError("请指定单个 .exe 文件名")
+    if not isinstance(app_name, str) or not app_name.strip():
+        raise ValueError("请指定游戏名称")
+    exe = executable.lower()
+    connected = re.compile(r'External connection from "?(?:.*[\\/])?' + re.escape(exe) + r'"? (\d+)$', re.I)
+    disconnected = re.compile(r"Process " + re.escape(exe[:-4]) + r" \((\d+)\) disconnected\b", re.I)
+    now = live_now_ms if live_now_ms is not None else int(time.time() * 1000)
+    sessions: list[dict[str, Any]] = []
+    for root in steam_roots:
+        logs_dir = root / "logs"
+        events = []
+        for line in _steam_log_lines(logs_dir, "vrcompositor"):
+            stamp = VRMON_TS_RE.match(line.strip())
+            if not stamp:
+                continue
+            opened = connected.match(stamp[3])
+            event = opened or disconnected.match(stamp[3])
+            if not event:
+                continue
+            try:
+                when = _vr_log_ms(stamp, DEFAULT_TZ)
+            except ValueError:
+                continue
+            if started_after_ms <= when <= now:
+                events.append((when, event[1], bool(opened)))
+        if not events:
+            continue
+        headsets = _runtime_headsets(logs_dir)
+        active: dict[str, int] = {}
+        completed = []
+        # Rotated logs may overlap or contain opposite ends of one connection.
+        for when, pid, opening in sorted(events, key=lambda event: event[0]):
+            if opening:
+                active[pid] = when
+                continue
+            start = active.pop(pid, None)
+            # Discard startup probes before merging nearby restarts.
+            if start is not None and when - start >= MIN_PCVR_MS:
+                completed.append((exe, start, when, *_connection_headset(headsets, start, when)))
+        _append_vr_runs(
+            sessions, logs_dir, completed, {exe: app_name.strip()}, namespace="openvr",
+            tz=DEFAULT_TZ, now_ts_ms=now, started_after_ms=started_after_ms, min_duration_ms=MIN_PCVR_MS,
+            run_ends_out=run_ends_out, pending_games_out=pending_games_out,
+        )
+    return sorted(sessions, key=lambda s: s["startTimeMs"])
+
+
+def _append_vr_runs(
+    sessions: list[dict[str, Any]],
+    logs_dir: Path,
+    completed: list[tuple[str, int, int, str, str]],
+    names_map: dict[str, str],
+    *,
+    namespace: str,
+    tz: dt.timezone,
+    now_ts_ms: int,
+    started_after_ms: int,
+    min_duration_ms: int,
+    run_ends_out: dict[str, int] | None,
+    pending_games_out: list[str] | None,
+    excluded_out: dict[str, list[tuple[int, int]]] | None = None,
+) -> None:
+    """Apply the same standby, restart, enrolment and midnight rules to both launch sources."""
+    if not completed:
+        return
+    seen_ids = {s["sessionId"] for s in sessions}
+    open_start: list[int] = []
+    breaks = parse_vrmonitor_standby_intervals(
+        logs_dir, tz=tz, close_open_at_ms=now_ts_ms, open_start_out=open_start,
+    )
+    # Classify each continuous break before intersecting it with a run or midnight.
+    standby_intervals = [(a, b) for a, b in breaks if b - a > STANDBY_GRACE_MS]
+    undecided = bool(open_start) and now_ts_ms - open_start[0] <= STANDBY_GRACE_MS
+
+    # Coalesce rapid restarts / crash-relaunch of the same VR game within 5 minutes
+    completed.sort(key=lambda x: x[1])
+    grouped_by_app: dict[str, list[_GameRun]] = {}
+    for aid, s_ms, e_ms, vend, mod in completed:
+        # Apply enrolment before joining rapid restarts or splitting at midnight.
+        if s_ms < started_after_ms:
+            continue
+        runs = grouped_by_app.setdefault(aid, [])
+        previous = runs[-1] if runs else None
+        if not previous or s_ms - previous.spans[-1][1] > 5 * 60_000:
+            runs.append(_GameRun([(s_ms, e_ms)], vend, mod))
+            continue
+        # Rotation can repeat launches. Merge overlapping ranges and keep
+        # genuine gaps separate, even though a rapid restart is one run.
+        last_start, last_end = previous.spans[-1]
+        if s_ms <= last_end:
+            previous.spans[-1] = (last_start, max(last_end, e_ms))
+        else:
+            previous.spans.append((s_ms, e_ms))
+        runs[-1] = _GameRun(previous.spans, previous.vendor or vend, previous.model or mod)
+
+    for aid, runs in grouped_by_app.items():
+        app_name = names_map.get(aid, f"Steam App {aid}")
+        pkg = f"{namespace}:{aid}"
+        for intervals, vend, mod in runs:
+            # A short open break could still become a long one. Watchers must
+            # not commit a provisional day or advance the exit-time checkpoint.
+            if undecided and pending_games_out is not None and intervals[-1][1] > open_start[0]:
+                pending_games_out.append(aid)
+                continue
+            if excluded_out is not None:
+                for s, e in intervals:
+                    for a, b in standby_intervals:
+                        if a < e and b > s:
+                            excluded_out.setdefault(pkg, []).append((max(a, s), min(b, e)))
+            active_segs = [
+                active_part
+                for s_ms, e_ms in intervals
+                for active_part in _subtract_intervals(s_ms, e_ms, standby_intervals)
+            ]
+            if not active_segs:
+                continue
+            device_name, stream_client = _friendly_hmd_descriptor(vend, mod)
+            if sum(e - s for s, e in active_segs) < min_duration_ms:
+                continue
+            for p_start, p_end, act_ms, d_str in _split_active_segments_by_day(active_segs, tz=tz):
+                sid = f"steamvr:{pkg}:{p_start}"
+                if sid in seen_ids:
+                    continue
+                seen_ids.add(sid)
+                if run_ends_out is not None:
+                    # Stable even when SteamVR rotates its shorter standby logs.
+                    run_ends_out[sid] = intervals[-1][1]
+                sessions.append(
+                    {
+                        "sessionId": sid,
+                        "deviceId": "pc-steamvr",
+                        "deviceName": device_name,
+                        "platform": "pcvr",
+                        "packageName": pkg,
+                        "appName": app_name,
+                        "category": "streaming",
+                        "startTimeMs": p_start,
+                        "endTimeMs": p_end,
+                        "durationMs": act_ms,
+                        "localDate": d_str,
+                        "streamingClient": stream_client,
+                    }
+                )
 
 
 def recover_all_local_pcvr(

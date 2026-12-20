@@ -38,7 +38,19 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "$bin\windows_clou
 
 首次登录后立即启动，以后随当前 Windows 用户登录运行。它每 30 秒检查一次 Steam 日志，只上传启用后启动、且 Steam 已记录退出的 VR 游戏。游戏退出时若头显还在待机，采集器会等到唤醒或待机超过 15 分钟再结算。跨午夜按北京时间分到两天。不会把旧的 Steam 累计时长重新传一遍。需要补以前的记录请用上面的历史导入工具。
 
-密码仅用于登录。Windows 为当前用户加密保存登录令牌，令牌过期后重新运行上面的命令。同一服务和账号续期时保留原来的采集起点和待传记录。采集器使用本机 Steam 日志，多个 Steam 账号共用电脑时请留意上传范围。
+密码仅用于登录。Windows 为当前用户加密保存登录令牌，令牌过期后重新运行上面的命令。同一服务和账号续期时保留原来的采集起点、私人游戏设置和待传记录。采集器使用本机 Steam 日志，多个 Steam 账号共用电脑时请留意上传范围。计划任务每 5 分钟尝试恢复已停止的进程，不会重复启动。要持续暂停，请在任务计划程序禁用当前用户的 `VRTimeSteamCloud-` 任务。
+
+### 额外记录一款仅自己可见的独立游戏
+
+已经安装上面的云同步后，可以指定一款没有 Steam 游戏编号、通过 SteamVR 运行的独立 OpenVR 游戏。把示例里的 `Example.exe` 换成实际程序文件名，不带目录。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "$env:LOCALAPPDATA\VRTime\SteamCloud\bin\windows_cloud_sync.ps1" -PrivateOpenVRExe Example.exe
+```
+
+默认不启用。只统计这款程序在 SteamVR 合成器日志中已连接并断开的时段，包含启用时正在运行的这一局。仅启动桌面程序不会计时。忽略不足 30 秒的探测连接，按上面的待机规则结算。日志轮转前若缺少连接或断开事件，该次可能漏记。
+
+每次上传前都会重新确认隐藏状态。服务器在同一事务中隐藏对应游戏并写入明细。私密接口不可用时，记录留在本机单独重试。切换游戏或账号不会把原来的待传数据发给新账号。若要停止这项采集，把命令末尾的 `-PrivateOpenVRExe Example.exe` 换成 `-ClearPrivateOpenVR`。已同步的记录仍保持隐藏。手动取消隐藏会立即公开历史记录。
 
 查看 `%LOCALAPPDATA%\VRTime\SteamCloud\status.json` 可了解上次检查结果。`watching` 表示正在监听，`steam-not-found` 表示未找到 Steam，`retrying` 表示将重试，`login-required` 表示需要重新登录。离线时明细暂存在同一目录，收到服务器完整回执后清除。游戏结束后可在看板刷新「全部设备」查看。
 

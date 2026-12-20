@@ -86,6 +86,8 @@ python -B tools/verify_headset_web.py
 
 旧版分享卡使用 `GET /api/v1/me/profile` 的近 182 天数据，同样遵守隐藏设置。个人看板使用 `GET /api/v1/me/profile?calendar=annual` 或私有统计接口。导出和同步仍包含私人记录，请只把分享链接和新生成的卡片发给访客。
 
+Windows 采集器将明确指定的独立 OpenVR 游戏发往 `POST /api/v1/share/private-import`，只接受含 `sessions` 的请求。会话使用 `openvr:` 加小写程序文件名作为包名。隐藏设置和本批会话在同一事务中提交，成功后返回 `hidden: true` 和导入计数。客户端不会回退到普通导入。配置方法见[独立游戏采集](../tools/README.md#额外记录一款仅自己可见的独立游戏)。
+
 ## 分享地址
 
 未配置 `VRTIME_PUBLIC_URL` 时，卡片沿用生成它的客户端当前所连服务根地址。填入访客能访问的服务根地址，例如 `https://vr.example.com`，重启后重新生成图片。头显的 USB 同步地址和鉴权请求仍使用原地址。仅设置变量不会创建域名、证书或公网转发。
