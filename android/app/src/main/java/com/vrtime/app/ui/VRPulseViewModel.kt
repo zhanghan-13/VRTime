@@ -21,14 +21,13 @@ import com.vrtime.app.model.AccountProfile
 import com.vrtime.app.model.AppCategory
 import com.vrtime.app.model.AppSortMode
 import com.vrtime.app.model.AppStat
-import com.vrtime.app.model.DailyAppGroup
 import com.vrtime.app.model.DevicePlatform
 import com.vrtime.app.model.FilterMode
 import com.vrtime.app.model.GameAlias
-import com.vrtime.app.model.HeatmapDay
 import com.vrtime.app.model.LegacyBaseline
 import com.vrtime.app.model.LegacySource
 import com.vrtime.app.model.OverviewSummary
+import com.vrtime.app.model.PlayCalendar
 import com.vrtime.app.model.PlaySession
 import com.vrtime.app.model.SyncConfig
 import com.vrtime.app.sync.AutoSyncScheduler
@@ -59,7 +58,6 @@ enum class NavTab(val label: String) {
 data class VRPulseUiState(
     val activeTab: NavTab = NavTab.OVERVIEW,
     val filterMode: FilterMode = FilterMode.ALL,
-    val selectedDate: String = LocalDate.now().toString(),
     val searchQuery: String = "",
     val appSortMode: AppSortMode = AppSortMode.DURATION,
     val selectedAppId: String? = null,
@@ -70,9 +68,7 @@ data class VRPulseUiState(
     val totalSessionCount: Int = 0,
     val baselines: List<LegacyBaseline> = emptyList(),
     val summary: OverviewSummary = OverviewSummary(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    val heatmap: Map<String, HeatmapDay> = emptyMap(),
-    val selectedDaySessions: List<PlaySession> = emptyList(),
-    val selectedDayApps: List<DailyAppGroup> = emptyList(),
+    val calendar: PlayCalendar = PlayCalendar(),
     val allApps: List<AppStat> = emptyList(),
     val isAuthenticating: Boolean = false,
     val isSyncing: Boolean = false,
@@ -94,7 +90,6 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     private val syncClient = CloudSyncClient()
 
     private var liveAutoSyncJob: Job? = null
-    private var lastObservedDate: String = LocalDate.now().toString()
     private var lastCollectAtMs: Long = 0L
     private var lastAutoSyncAtMs: Long = 0L
 
@@ -108,7 +103,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     val uiState: StateFlow<VRPulseUiState> = _uiState.asStateFlow()
 
     private val filterFlow = MutableStateFlow(FilterMode.ALL)
-    private val selectedDateFlow = MutableStateFlow(LocalDate.now().toString())
+    private val todayFlow = MutableStateFlow(LocalDate.now())
     private val configFlow = MutableStateFlow(_uiState.value.config)
 
     init {
@@ -141,6 +136,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
         liveAutoSyncJob = viewModelScope.launch {
             while (isActive) {
                 delay(60_000L)
+                syncTodayDateIfRolledOver()
                 if (configFlow.value.isAccountLoggedIn) {
                     maybeAutoSyncInBackground(force = false)
                 }
@@ -182,7 +178,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                     )
                     cfg to aliases.count { !it.synced }
                 }
-                combine(data, filterFlow, selectedDateFlow, profileConfig) { rows, filter, selDate, account ->
+                combine(data, filterFlow, todayFlow, profileConfig) { rows, filter, today, account ->
                     val (sessionEntities, baselineEntities, unsyncedCount) = rows
                     val (cfg, dirtyAliases) = account
                     val activeSessions = sessionEntities.map { it.toDomain() }
@@ -198,21 +194,11 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                     )
                     val filteredSessions = SessionAggregator.filterSessions(effectiveAllSessions, filter)
                     val filteredBaselines = SessionAggregator.filterBaselines(effectiveAllBaselines, filter)
-                    val today = LocalDate.now()
                     val summary = SessionAggregator.computeSummary(
                         sessions = filteredSessions,
                         baselines = filteredBaselines,
                         today = today,
-                        windowDays = 182,
                         preprocessed = true
-                    )
-                    val heatmap = SessionAggregator.computeHeatmapMap(filteredSessions)
-                    val daySessions = filteredSessions
-                        .filter { it.localDate == selDate }
-                        .sortedBy { it.startTimeMs }
-                    val dayApps = SessionAggregator.groupDaySessions(
-                        sessions = daySessions,
-                        customAliases = cfg.customGameAliases
                     )
                     val apps = SessionAggregator.computeAppStats(
                         sessions = filteredSessions,
@@ -223,15 +209,12 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
 
                     _uiState.value.copy(
                         filterMode = filter,
-                        selectedDate = selDate,
                         config = cfg,
                         unsyncedCount = unsyncedCount + dirtyAliases,
                         totalSessionCount = effectiveAllSessions.size,
                         baselines = effectiveAllBaselines,
                         summary = summary,
-                        heatmap = heatmap,
-                        selectedDaySessions = daySessions,
-                        selectedDayApps = dayApps,
+                        calendar = SessionAggregator.computeCalendar(apps, today),
                         allApps = apps,
                         selectedAppId = _uiState.value.selectedAppId
                             ?.takeIf { id -> apps.any { it.canonicalId == id } }
@@ -244,10 +227,10 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
                     next.config.deviceId == active.deviceId) {
                     _uiState.update { current ->
                         current.copy(
-                            config = next.config, filterMode = next.filterMode, selectedDate = next.selectedDate,
+                            config = next.config, filterMode = next.filterMode,
                             unsyncedCount = next.unsyncedCount, totalSessionCount = next.totalSessionCount,
-                            baselines = next.baselines, summary = next.summary, heatmap = next.heatmap,
-                            selectedDaySessions = next.selectedDaySessions, selectedDayApps = next.selectedDayApps,
+                            baselines = next.baselines, summary = next.summary,
+                            calendar = next.calendar.restore(current.calendar, current.filterMode == next.filterMode),
                             allApps = next.allApps,
                             selectedAppId = current.selectedAppId?.takeIf { id -> next.allApps.any { it.canonicalId == id } }
                                 ?: next.selectedAppId
@@ -259,13 +242,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun syncTodayDateIfRolledOver() {
-        val today = LocalDate.now().toString()
-        if (today != lastObservedDate) {
-            if (selectedDateFlow.value == lastObservedDate) {
-                selectedDateFlow.value = today
-            }
-            lastObservedDate = today
-        }
+        todayFlow.value = LocalDate.now()
     }
 
     fun refreshPermissionState() {
@@ -295,7 +272,11 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun selectDate(isoDate: String) {
-        selectedDateFlow.value = isoDate
+        _uiState.update { it.copy(calendar = it.calendar.selectDate(isoDate)) }
+    }
+
+    fun selectHeatmapGame(id: String?) {
+        _uiState.update { it.copy(calendar = it.calendar.selectGame(id)) }
     }
 
     fun updateSearch(query: String) {
@@ -389,6 +370,7 @@ class VRPulseViewModel(application: Application) : AndroidViewModel(application)
 
     private fun changeProfile(config: SyncConfig) {
         foregroundSync?.cancel()
+        filterFlow.value = FilterMode.ALL
         _uiState.update {
             VRPulseUiState(
                 activeTab = it.activeTab,

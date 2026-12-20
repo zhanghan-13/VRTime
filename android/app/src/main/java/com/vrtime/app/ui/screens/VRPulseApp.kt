@@ -433,6 +433,7 @@ private fun MainWorkspace(
                 state = state,
                 isWideLayout = isWide,
                 onSelectDate = viewModel::selectDate,
+                onSelectGame = viewModel::selectHeatmapGame,
                 onOpenApp = { cid -> viewModel.selectApp(cid, switchToAppsTab = true) },
                 onViewAllApps = { viewModel.selectTab(NavTab.APPS) },
                 modifier = Modifier.weight(1f)

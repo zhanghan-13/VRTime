@@ -3,6 +3,7 @@ package com.vrtime.app
 import com.vrtime.app.data.DataExporter
 import com.vrtime.app.model.AppCategory
 import com.vrtime.app.model.DevicePlatform
+import com.vrtime.app.model.FilterMode
 import com.vrtime.app.model.GameAlias
 import com.vrtime.app.model.LegacyBaseline
 import com.vrtime.app.model.LegacySource
@@ -739,6 +740,70 @@ class SessionAggregatorTest {
             durationMs = minutes * minute,
             localDate = "2026-12-04"
         )
+    }
+
+    @Test
+    fun calendarUsesFullCanonicalSessionsAndOnlyDatedPlayInRange() {
+        val today = LocalDate.parse("2026-12-04")
+        val first = today.minusDays(181).toString()
+        val sessions = (0..12).map { play(1, it * 3) } + listOf(
+            play(1, 45).copy(platform = DevicePlatform.PCVR, packageName = "steam:620980",
+                category = AppCategory.STREAMING, appName = "PC port"),
+            play(4, 50).copy(platform = DevicePlatform.PICO, category = AppCategory.STREAMING,
+                packageName = "com.picovr.picostreamassistant", appName = "PICO 互联"),
+            play(5, 60).copy(packageName = "other", appName = "Other game"),
+            play(8).copy(localDate = first, packageName = "mapped", appName = "Custom title"),
+            play(1).copy(localDate = today.minusDays(182).toString(), packageName = "old", appName = "Old game"),
+            play(1).copy(localDate = today.plusDays(1).toString(), packageName = "future", appName = "Future game"),
+            play(0).copy(packageName = "zero", appName = "Nothing"),
+            play(1).copy(packageName = "deleted", deleted = true)
+        )
+        val archive = LegacyBaseline("archive", DevicePlatform.QUEST, "archive", "Archive", AppCategory.STANDALONE, 90 * minute)
+        val aliases = mapOf("mapped" to GameAlias("mapped", "game:beat_saber", "Beat Saber"))
+        val apps = SessionAggregator.computeAppStats(sessions, listOf(archive), aliases)
+        val all = SessionAggregator.computeCalendar(apps, today)
+        assertEquals(listOf("Beat Saber", "Other game"), all.games.values.toList())
+        assertEquals(mapOf(first to 8 * minute, today.toString() to 19 * minute), all.dailyMs)
+        assertEquals(2, all.selectedDayApps.size)
+        val game = all.selectGame("game:beat_saber")
+        assertEquals(mapOf(first to 8 * minute, today.toString() to 14 * minute), game.dailyMs)
+        val day = game.selectedDayApps.single()
+        assertEquals(14, day.sessions.size)
+        assertEquals(13 * minute, day.questMs)
+        assertEquals(minute, day.pcvrMs)
+        assertEquals("game:beat_saber", game.selectDate(first).selectedDayApps.single().canonicalId)
+        assertEquals(all.dailyMs, game.selectGame(null).dailyMs)
+        assertEquals("Archive", apps.first().appName)
+    }
+
+    @Test
+    fun calendarKeepsExplicitEmptyDatesButRetargetsOnGameAndPlatformChanges() {
+        val today = LocalDate.parse("2026-12-04")
+        val yesterday = today.minusDays(1).toString()
+        val earlier = today.minusDays(3).toString()
+        val sessions = listOf(
+            play(10),
+            play(4).copy(platform = DevicePlatform.PICO, localDate = yesterday, packageName = "pico.demo", appName = "A Demo"),
+            play(1).copy(localDate = earlier, packageName = "quest.demo", appName = "A-Demo", durationMs = 12_000)
+        )
+        fun calendar(mode: FilterMode) = SessionAggregator.computeCalendar(
+            SessionAggregator.computeAppStats(SessionAggregator.filterSessions(sessions, mode)), today
+        )
+        val all = calendar(FilterMode.ALL)
+        val game = all.selectGame("pkg:pico.demo")
+        assertEquals(yesterday, game.selectedDate)
+        assertEquals(mapOf(yesterday to 4 * minute, earlier to 12_000L), game.dailyMs)
+        assertEquals("pkg:pico.demo", game.selectDate(earlier).selectedDayApps.single().canonicalId)
+        val empty = game.selectDate(today.toString())
+        assertTrue(empty.selectedDayApps.isEmpty())
+        assertEquals(today.toString(), all.restore(empty, sameDevice = true).selectedDate)
+        assertEquals(yesterday, calendar(FilterMode.PICO).restore(empty, sameDevice = false).selectedDate)
+        val reset = calendar(FilterMode.STREAMING).restore(game, sameDevice = false)
+        assertEquals(null, reset.gameId)
+        assertEquals(today.toString(), reset.selectedDate)
+        assertTrue(reset.games.isEmpty())
+        assertTrue(reset.dailyMs.isEmpty())
+        assertEquals(null, all.restore(reset, sameDevice = false).gameId)
     }
 
     @Test

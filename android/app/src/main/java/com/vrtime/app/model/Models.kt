@@ -1,6 +1,7 @@
 package com.vrtime.app.model
 
 import com.vrtime.app.BuildConfig
+import java.time.LocalDate
 
 enum class DevicePlatform(val apiValue: String, val displayName: String) {
     QUEST("quest", "Meta Quest"),
@@ -126,6 +127,41 @@ data class DailyAppGroup(
     val sessions: List<PlaySession>
 )
 
+/** A day tap can select an empty date. Changing the game or device prefers a played date. */
+data class PlayCalendar(
+    val today: LocalDate = LocalDate.now(),
+    val games: Map<String, String> = emptyMap(),
+    private val groups: Map<String, List<DailyAppGroup>> = emptyMap(),
+    val gameId: String? = null,
+    private val preferredDate: String? = null,
+    private val allowEmpty: Boolean = false
+) {
+    companion object {
+        const val DAYS = 26 * 7
+    }
+
+    private fun matches(group: DailyAppGroup) = gameId == null || gameId == group.canonicalId
+
+    val dailyMs = groups.mapValues { (_, apps) ->
+        apps.sumOf { if (matches(it)) it.totalMs else 0L }
+    }.filterValues { it > 0 }
+    val selectedDate = preferredDate?.takeIf { allowEmpty || it in dailyMs }
+        ?: dailyMs.keys.maxOrNull() ?: today.toString()
+    val selectedDayApps = groups[selectedDate].orEmpty().filter(::matches)
+
+    fun selectDate(date: String) = copy(preferredDate = date, allowEmpty = true)
+
+    fun selectGame(id: String?, date: String = selectedDate) =
+        copy(gameId = id?.takeIf { it in games }, preferredDate = date, allowEmpty = false)
+
+    fun restore(previous: PlayCalendar, sameDevice: Boolean): PlayCalendar {
+        val next = selectGame(previous.gameId, previous.selectedDate)
+        return if (sameDevice && previous.allowEmpty && previous.gameId == next.gameId && today == previous.today) {
+            next.selectDate(previous.selectedDate)
+        } else next
+    }
+}
+
 data class AppStat(
     val canonicalId: String,
     val packageName: String,
@@ -142,7 +178,7 @@ data class AppStat(
     val platformCount: Int = 1,
     val sessionCount: Int,
     val lastDate: String,
-    val recentSessions: List<PlaySession>,
+    val sessions: List<PlaySession>,
     val baselines: List<LegacyBaseline> = emptyList(),
     val isCustomMerged: Boolean = false
 )

@@ -23,8 +23,8 @@ android {
         applicationId = "com.vrtime.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 16
-        versionName = "1.5.0"
+        versionCode = 17
+        versionName = "1.5.1"
 
         buildConfigField("String", "CLOUD_API_BASE_URL", "\"$configuredCloudUrl\"")
         buildConfigField(

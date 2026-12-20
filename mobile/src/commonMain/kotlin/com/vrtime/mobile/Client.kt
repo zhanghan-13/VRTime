@@ -45,14 +45,21 @@ internal fun validOrigin(input: String, allowLoopback: Boolean): String {
 internal data class Profile(
     val owner: String, val today: String, val startDate: String,
     val total: Long, val week: Long, val activeDays: Int, val legacy: Long,
-    val heatmap: Map<String, Long>, val games: List<Game>
+    val heatmap: Map<String, Long>, val games: List<Game>, val calendarGames: List<CalendarGame>
 )
+internal data class CalendarGame(val id: String, val name: String, val dailyMs: Map<String, Long>)
 internal data class Game(
     val name: String, val total: Long, val lastDate: String,
     val platforms: List<Pair<String, Long>>
 )
-internal data class Day(val date: String, val total: Long, val offset: Int, val games: List<DayGame>)
-internal data class DayGame(val name: String, val total: Long, val sessions: List<Play>)
+internal data class Day(val date: String, val total: Long, val offset: Int, val games: List<DayGame>) {
+    fun forGame(id: String?): Day {
+        if (id == null) return this
+        val matching = games.filter { it.id == id }
+        return copy(total = matching.sumOf { it.total }, games = matching)
+    }
+}
+internal data class DayGame(val id: String?, val name: String, val total: Long, val sessions: List<Play>)
 internal data class Play(val start: Long, val end: Long, val duration: Long, val platform: String)
 internal data class Sharing(val token: String, val nickname: String, val times: Boolean, val origin: String) {
     val link get() = "$origin/p/$token"
@@ -101,16 +108,24 @@ internal class Client(private val device: Device, val session: Session) {
     suspend fun profile(): Profile {
         val data = json("me/profile")
         val summary = data.getValue("summary").jsonObject
+        val heatmap = data.objects("heatmap").associate { it.string("date") to it.long("totalMs") }
+        // Older servers only send the combined calendar. Do not infer dates from lifetime rankings.
+        val calendarGames = data["calendarGames"]?.jsonArray.orEmpty().mapNotNull { entry ->
+            val game = entry.jsonObject
+            val days = game.getValue("dailyMs").jsonObject.mapValues { it.value.jsonPrimitive.long }
+                .filter { (date, ms) -> date in heatmap && ms > 0 }
+            if (days.isEmpty()) null else CalendarGame(game.string("id"), game.string("appName"), days)
+        }
         return Profile(
             data.string("displayName"), data.string("today"), data.string("startDate"),
             summary.long("totalMs"), summary.long("last7DaysMs"), summary.long("activeDays").toInt(),
             summary.long("legacyMs"),
-            data.objects("heatmap").associate { it.string("date") to it.long("totalMs") },
+            heatmap,
             data.objects("apps").map { app ->
                 Game(app.string("appName"), app.long("totalMs"), app.string("lastDate"),
                     platformLabels.map { (key, label) -> label to app.long(key + "Ms") }
                         .filter { it.second > 0 }.sortedByDescending { it.second })
-            }
+            }, calendarGames
         )
     }
 
@@ -118,7 +133,7 @@ internal class Client(private val device: Device, val session: Session) {
         val data = json("me/profile/day?date=" + date)
         return Day(data.string("date"), data.long("totalMs"), data.long("tzOffsetMinutes").toInt(),
             data.objects("apps").map { app ->
-                DayGame(app.string("appName"), app.long("totalMs"), app.objects("sessions").map {
+                DayGame(app["gameId"]?.jsonPrimitive?.contentOrNull, app.string("appName"), app.long("totalMs"), app.objects("sessions").map {
                     Play(it.long("startTimeMs"), it.long("endTimeMs"), it.long("durationMs"),
                         platformLabels[it.string("platform")] ?: "VR")
                 })

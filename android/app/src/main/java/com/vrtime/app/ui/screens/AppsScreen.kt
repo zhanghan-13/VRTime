@@ -639,7 +639,7 @@ private fun AppDetailPane(
                     color = VRColors.TextSecondary
                 )
 
-                if (app.recentSessions.isEmpty()) {
+                if (app.sessions.isEmpty()) {
                     Text(
                         text = "暂无近 10 天逐次精确会话（此后启动将自动记录）",
                         fontSize = 12.sp,
@@ -647,7 +647,7 @@ private fun AppDetailPane(
                     )
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        app.recentSessions.take(8).forEach { s ->
+                        app.sessions.take(8).forEach { s ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()

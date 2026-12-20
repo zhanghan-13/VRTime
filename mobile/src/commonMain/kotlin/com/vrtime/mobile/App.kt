@@ -38,8 +38,12 @@ internal class State(val device: Device, private val scope: CoroutineScope) {
     var page by mutableStateOf(Page.Calendar)
     var profile by mutableStateOf<Profile?>(null)
         private set
-    var day by mutableStateOf<Day?>(null)
+    var calendarGame by mutableStateOf<CalendarGame?>(null)
         private set
+    var selectedDate by mutableStateOf("")
+        private set
+    private var fullDay by mutableStateOf<Day?>(null)
+    val day get() = fullDay?.forGame(calendarGame?.id)
     var sharing by mutableStateOf<Sharing?>(null)
         private set
     var shareLoaded by mutableStateOf(false)
@@ -55,7 +59,9 @@ internal class State(val device: Device, private val scope: CoroutineScope) {
         if (!device.storeSession("")) message = "未能清除设备登录状态，请检查系统存储"
         client = null
         profile = null
-        day = null
+        calendarGame = null
+        selectedDate = ""
+        fullDay = null
         clearShare()
         page = Page.Calendar
     }
@@ -113,16 +119,31 @@ internal class State(val device: Device, private val scope: CoroutineScope) {
         clearShare()
         val data = active.profile()
         profile = data
-        val date = day?.date?.takeIf { it in data.startDate..data.today }
-            ?: data.heatmap.keys.maxOrNull() ?: data.today
-        day = null
+        calendarGame = data.calendarGames.find { it.id == calendarGame?.id }
+        selectedDate = preferredDate(data)
+        fullDay = null
         if (page == Page.Share) loadShare(active)
-        day = active.day(date)
+        fullDay = active.day(selectedDate)
     }
 
-    fun select(date: String) = runTask {
-        day = null
-        day = checkNotNull(client).day(date)
+    private fun preferredDate(data: Profile): String {
+        val days = calendarGame?.dailyMs ?: data.heatmap
+        return selectedDate.takeIf { it in days } ?: days.keys.maxOrNull() ?: data.today
+    }
+
+    fun filterGame(id: String?) = runTask {
+        val data = checkNotNull(profile)
+        calendarGame = data.calendarGames.find { it.id == id }
+        val date = preferredDate(data)
+        if (fullDay?.date != date) loadDay(date)
+    }
+
+    fun select(date: String) = runTask { loadDay(date) }
+
+    private suspend fun loadDay(date: String) {
+        selectedDate = date
+        fullDay = null
+        fullDay = checkNotNull(client).day(date)
     }
 
     fun goTo(next: Page) {

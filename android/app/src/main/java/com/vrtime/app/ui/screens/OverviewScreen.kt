@@ -60,6 +60,7 @@ fun OverviewScreen(
     state: VRPulseUiState,
     isWideLayout: Boolean,
     onSelectDate: (String) -> Unit,
+    onSelectGame: (String?) -> Unit,
     onOpenApp: (String) -> Unit,
     onViewAllApps: () -> Unit,
     modifier: Modifier = Modifier
@@ -73,8 +74,8 @@ fun OverviewScreen(
         TelemetryStrip(summary = state.summary)
 
         ContributionHeatmapCard(
-            heatmap = state.heatmap,
-            selectedDate = state.selectedDate,
+            calendar = state.calendar,
+            onSelectGame = onSelectGame,
             onSelectDate = onSelectDate
         )
 
@@ -85,8 +86,8 @@ fun OverviewScreen(
                 verticalAlignment = Alignment.Top
             ) {
                 SelectedDayPanel(
-                    selectedDate = state.selectedDate,
-                    appGroups = state.selectedDayApps,
+                    selectedDate = state.calendar.selectedDate,
+                    appGroups = state.calendar.selectedDayApps,
                     totalSessionCount = state.totalSessionCount,
                     baselineCount = state.baselines.size,
                     legacyMs = state.summary.legacyMs,
@@ -102,8 +103,8 @@ fun OverviewScreen(
             }
         } else {
             SelectedDayPanel(
-                selectedDate = state.selectedDate,
-                appGroups = state.selectedDayApps,
+                selectedDate = state.calendar.selectedDate,
+                appGroups = state.calendar.selectedDayApps,
                 totalSessionCount = state.totalSessionCount,
                 baselineCount = state.baselines.size,
                 legacyMs = state.summary.legacyMs,

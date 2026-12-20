@@ -1,6 +1,8 @@
 package com.vrtime.mobile
 
 import androidx.compose.ui.graphics.ImageBitmap
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
@@ -55,6 +57,7 @@ class MobileTest {
     private class TestDevice : Device {
         override val allowLoopback = true
         var response = ""
+        var responses = mapOf<String, String>()
         var code = 200
         var saved = ""
         var endpoint = ""
@@ -66,7 +69,7 @@ class MobileTest {
             credential = token
             payload = body
             methodName = method
-            return Reply(code, response.encodeToByteArray())
+            return Reply(code, (responses[url.substringAfter("/api/v1/")] ?: response).encodeToByteArray())
         }
         override fun storeSession(value: String): Boolean { saved = value; return true }
         override fun readSession() = saved
@@ -135,12 +138,72 @@ class MobileTest {
             "apps":[{"appName":"Quest Game","totalMs":8400000,"questMs":1200000,"pcvrMs":7200000,
             "picoMs":0,"androidMs":0,"lastDate":"2026-12-12"}]}"""
         val profile = c.profile()
+        assertTrue(profile.calendarGames.isEmpty())
         assertEquals(8400_000, profile.total)
         assertEquals("PCVR", profile.games.single().platforms.first().first)
         d.response = """{"date":"2026-12-12","totalMs":1200000,"tzOffsetMinutes":480,
             "apps":[{"appName":"Quest Game","totalMs":1200000,"sessions":[]}]}"""
         val day = c.day(profile.today)
         assertEquals(profile.week, day.total)
+        assertNull(day.games.single().id)
         assertTrue(day.games.single().sessions.isEmpty())
+    }
+
+    @Test fun calendarFiltersByIdentityAndKeepsGlobalTotalsAndUnfilteredDay() {
+        val device = TestDevice()
+        device.storeSession(Session(DEFAULT_ORIGIN, "token").encode())
+        val summary = """{"displayName":"Player","today":"2026-12-12","startDate":"2026-06-14",
+            "summary":{"totalMs":9000000,"activeDays":2,"last7DaysMs":600000,"legacyMs":7200000},
+            "heatmap":[{"date":"2026-11-08","totalMs":1200000},{"date":"2026-12-12","totalMs":600000}],
+            "apps":[],"calendarGames":[
+                {"id":"a","appName":"Twin","dailyMs":{"2026-11-08":300000,"2026-12-12":600000}},
+                {"id":"b","appName":"Twin","dailyMs":{"2026-11-08":900000}},
+                {"id":"old","appName":"Old","dailyMs":{"2024-01-01":1000,"2026-12-12":0}}
+            ]}"""
+        device.responses = mapOf(
+            "me/profile" to summary,
+            "me/profile/day?date=2026-12-12" to """{"date":"2026-12-12","totalMs":600000,"tzOffsetMinutes":480,
+                "apps":[{"gameId":"a","appName":"Twin","totalMs":600000,"sessions":[]}]}""",
+            "me/profile/day?date=2026-11-08" to """{"date":"2026-11-08","totalMs":1200000,"tzOffsetMinutes":480,
+                "apps":[{"gameId":"b","appName":"Twin","totalMs":900000,"sessions":[
+                    {"platform":"pico","startTimeMs":300000,"endTimeMs":1200000,"durationMs":900000}]},
+                    {"gameId":"a","appName":"Twin","totalMs":300000,"sessions":[]}]}"""
+        )
+        val state = State(device, CoroutineScope(Dispatchers.Unconfined))
+        state.refresh()
+        assertEquals("", state.error)
+        assertEquals("2026-12-12", state.selectedDate)
+        assertEquals(listOf("a", "b"), state.profile?.calendarGames?.map { it.id })
+        state.filterGame("b")
+        assertEquals("2026-11-08", state.selectedDate)
+        assertEquals(mapOf("2026-11-08" to 900_000L), state.calendarGame?.dailyMs)
+        assertEquals(900_000L, state.day?.total)
+        assertEquals("PICO", state.day?.games?.single()?.sessions?.single()?.platform)
+        assertEquals(9_000_000L, state.profile?.total)
+        assertEquals(1_800_000L, state.profile?.heatmap?.values?.sum())
+        state.filterGame("a")
+        assertEquals("2026-11-08", state.selectedDate)
+        assertEquals(300_000L, state.day?.total)
+        assertTrue(state.day!!.games.single().sessions.isEmpty())
+        state.filterGame(null)
+        assertEquals(1_200_000L, state.day?.total)
+        assertEquals(2, state.day?.games?.size)
+        state.filterGame("b")
+        state.select("2026-12-12")
+        assertEquals("2026-12-12", state.day?.date)
+        assertTrue(state.day!!.games.isEmpty())
+        assertEquals(0L, state.day?.total)
+        state.refresh()
+        assertEquals("b", state.calendarGame?.id)
+        device.responses = device.responses + ("me/profile" to summary.replace("\"b\"", "\"c\""))
+        state.refresh()
+        assertNull(state.calendarGame)
+        state.filterGame("a")
+        device.code = 401
+        state.refresh()
+        assertNull(state.profile)
+        assertNull(state.calendarGame)
+        assertNull(state.day)
+        assertEquals("", state.selectedDate)
     }
 }

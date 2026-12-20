@@ -58,7 +58,7 @@ internal fun CalendarPanel(profile: Profile, state: State) {
                 }
             }
         }
-        Calendar(profile, day?.date, state)
+        Calendar(profile, state)
         if (day != null) {
             Column(Modifier.fillMaxWidth().background(Color.White, Panel).padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -84,7 +84,14 @@ internal fun CalendarPanel(profile: Profile, state: State) {
                 }
                 if (day.games.isNotEmpty()) Label("按服务器时区 ${zone(day.offset)} 显示")
             }
-        } else if (!state.working) {
+        } else if (state.working) {
+            // Keep the calendar in place when the previous day's details were scrolled into view.
+            Column(Modifier.fillMaxWidth().heightIn(min = 160.dp).background(Color.White, Panel).padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(state.selectedDate, fontWeight = FontWeight.Bold, color = Ink, fontSize = 18.sp)
+                Label("正在读取当天记录…")
+            }
+        } else {
             Label("点选日历可查看当天记录")
         }
         if (profile.legacy > 0) Label("累计时长包含 ${duration(profile.legacy)} 历史存量，这部分没有具体日期。")
@@ -92,16 +99,57 @@ internal fun CalendarPanel(profile: Profile, state: State) {
 }
 
 @Composable
-private fun Calendar(profile: Profile, selected: String?, state: State) {
-    var month by remember(profile.today) { mutableStateOf(Month.of(selected ?: profile.heatmap.keys.maxOrNull() ?: profile.today)) }
+private fun GamePicker(games: List<CalendarGame>, state: State) {
+    val current = state.calendarGame
+    var expanded by remember { mutableStateOf(false) }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val menuWidth = maxWidth
+        TextButton(
+            onClick = { expanded = true }, enabled = !state.working,
+            modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp),
+            colors = ButtonDefaults.textButtonColors(containerColor = Light),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+        ) {
+            Text(current?.name ?: "全部游戏", Modifier.weight(1f), maxLines = 1,
+                overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
+            Text("▾", Modifier.padding(start = 8.dp), fontSize = 18.sp)
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false },
+            modifier = Modifier.width(menuWidth).heightIn(max = 320.dp)) {
+            for (game in listOf(null) + games) {
+                val selected = game?.id == current?.id
+                DropdownMenuItem(
+                    text = {
+                        Text(game?.name ?: "全部游戏", color = if (selected) Green else Ink,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
+                    },
+                    onClick = {
+                        expanded = false
+                        if (!selected) state.filterGame(game?.id)
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun Calendar(profile: Profile, state: State) {
+    val selected = state.selectedDate
+    val month = Month.of(selected)
+    val heatmap = state.calendarGame?.dailyMs ?: profile.heatmap
     fun moveTo(value: Month) {
-        month = value
-        val date = profile.heatmap.keys.filter { it.startsWith(value.key) }.maxOrNull()
+        val date = heatmap.keys.filter { it.startsWith(value.key) }.maxOrNull()
             ?: minOf(value.date(value.days), profile.today)
         state.select(date)
     }
     Column(Modifier.fillMaxWidth().background(Color.White, Panel).padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (profile.calendarGames.isNotEmpty()) {
+            GamePicker(profile.calendarGames, state)
+            Label("近 182 天活跃 ${heatmap.size} 天 · ${duration(heatmap.values.sum())}",
+                Modifier.padding(horizontal = 6.dp), color = Green)
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = { moveTo(month.previous()) },
                 enabled = month.key > profile.startDate.take(7) && !state.working) { Text("上月") }
@@ -126,7 +174,7 @@ private fun Calendar(profile: Profile, selected: String?, state: State) {
                     }
                     val date = month.date(ordinal)
                     val enabled = date in profile.startDate..profile.today
-                    val ms = profile.heatmap[date] ?: 0
+                    val ms = heatmap[date] ?: 0
                     val shape = RoundedCornerShape(9.dp)
                     val color = when {
                         !enabled -> Color.Transparent
@@ -148,7 +196,7 @@ private fun Calendar(profile: Profile, selected: String?, state: State) {
         }
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            Label("最近 182 天", Modifier.weight(1f))
+            Label(if (profile.calendarGames.isEmpty()) "最近 182 天" else "点选日期查看记录", Modifier.weight(1f))
             Label("少")
             for (color in listOf(Paper, Color(0xffc4efdb), Color(0xff75d4ab), Green)) {
                 Box(Modifier.size(12.dp).background(color, CircleShape))
