@@ -462,7 +462,7 @@ class VRTimeRecoveryTests(unittest.TestCase):
             self.assertEqual(srum_sessions[0]["packageName"], "com.VirtualDesktop.Android")
             self.assertEqual(srum_sessions[0]["durationMs"], 2_400_000)
 
-    def test_steam_gameprocess_and_standby_deduction_filters_2d_games(self) -> None:
+    def test_short_breaks_count_individually_and_still_filter_2d_games(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "logs").mkdir()
@@ -476,7 +476,7 @@ class VRTimeRecoveryTests(unittest.TestCase):
                 '"AppState" { "appid" "1540210" "name" "Arizona Sunshine 2" }', encoding="utf-8"
             )
 
-            # Simulate 60m Arizona Sunshine 2 with a 10m headset standby break + accidental RDR2 overlap
+            # Two separate breaks total 25m, but neither one exceeds 15m.
             (root / "logs" / "gameprocess_log.txt").write_text(
                 "[2026-12-06 17:00:00] AppID 1540210 adding PID 100 as a tracked process\n"
                 "[2026-12-06 17:00:05] AppID 1540210 start in VR mode with 'Pico' 'PICO 4S' 1\n"
@@ -488,12 +488,14 @@ class VRTimeRecoveryTests(unittest.TestCase):
             )
             (root / "logs" / "vrmonitor.txt").write_text(
                 "Sun Dec 06 2026 17:20:00.000 [Info] - [System] Unknown Transition from 'SteamVRSystemState_Ready' to 'SteamVRSystemState_Standby'.\n"
-                "Sun Dec 06 2026 17:30:00.000 [Info] - [System] Unknown Transition from 'SteamVRSystemState_Standby' to 'SteamVRSystemState_Ready'.\n",
+                "Sun Dec 06 2026 17:30:00.000 [Info] - [System] Unknown Transition from 'SteamVRSystemState_Standby' to 'SteamVRSystemState_Ready'.\n"
+                "Sun Dec 06 2026 17:40:00.000 [Info] - to 'SteamVRSystemState_Standby'\n"
+                "Sun Dec 06 2026 17:55:00.000 [Info] - from 'SteamVRSystemState_Standby' to 'SteamVRSystemState_Ready'\n",
                 encoding="utf-8",
             )
 
             standby = parse_vrmonitor_standby_intervals(root / "logs")
-            self.assertEqual(len(standby), 1)
+            self.assertEqual([end - start for start, end in standby], [10 * 60_000, 15 * 60_000])
 
             sessions = recover_steam_gameprocess_logs([root])
             self.assertEqual(len(sessions), 1)  # RDR2 cleanly filtered out!
@@ -501,18 +503,87 @@ class VRTimeRecoveryTests(unittest.TestCase):
             self.assertEqual(s["packageName"], "steam:1540210")
             self.assertEqual(s["appName"], "Arizona Sunshine 2")
             self.assertEqual(s["deviceName"], "PCVR · PICO 4 Ultra")
-            self.assertEqual(s["durationMs"], 50 * 60_000)  # 60m wall - 10m standby = exact 50m!
+            self.assertEqual(s["durationMs"], 60 * 60_000)
             self.assertEqual(s["localDate"], "2026-12-06")
 
-            # Verify localconfig.vdf baseline deducts already-recovered 50m from 120m total -> 70m remainder
+            # Count short breaks only once, even when Steam's cumulative total covers them.
             vdf = root / "localconfig.vdf"
             vdf.write_text(
                 '"UserLocalConfigStore" { "Software" { "Valve" { "Steam" { "apps" { "1540210" { "Playtime" "120" } } } } } }',
                 encoding="utf-8",
             )
+            cutoff = to_ms(dt.datetime(2026, 12, 6, 18)) // 1000
+            os.utime(vdf, (cutoff, cutoff))
             baselines = recover_steam_local([vdf], recovered_sessions=sessions)
             self.assertEqual(len(baselines), 1)
-            self.assertEqual(baselines[0]["durationMs"], 70 * 60_000)
+            self.assertEqual(baselines[0]["durationMs"], 60 * 60_000)
+
+    def test_standby_threshold_uses_milliseconds_across_log_rotation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logs = root / "logs"
+            logs.mkdir()
+            (logs / "gameprocess_log.txt").write_text(
+                "[2026-12-06 20:00:00] AppID 1540210 start in VR mode with 'Pico' 'PICO 4S'\n"
+                "[2026-12-06 21:00:00] Remove 1540210 from running list\n")
+            (logs / "vrmonitor.previous.txt").write_text(
+                "Sun Dec 06 2026 20:10:00.500 [Info] - to 'SteamVRSystemState_Standby'\n")
+            for ms, expected in ((500, 3_600_000), (501, 2_699_999)):
+                with self.subTest(wake_ms=ms):
+                    (logs / "vrmonitor.txt").write_text(
+                        f"Sun Dec 06 2026 20:25:00.{ms} [Info] - "
+                        "from 'SteamVRSystemState_Standby' to 'SteamVRSystemState_Ready'\n")
+                    sessions = recover_steam_gameprocess_logs([root], include_live=False)
+                    self.assertEqual([s["durationMs"] for s in sessions], [expected])
+
+    def test_steam_counters_cannot_add_long_standby_back(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logs = root / "logs"
+            logs.mkdir()
+            (logs / "gameprocess_log.txt").write_text(
+                "[2020-01-01 20:00:00] AppID 1540210 start in VR mode with 'Pico' 'PICO 4S'\n"
+                "[2020-01-01 21:00:00] Remove 1540210 from running list\n")
+            (logs / "vrmonitor.txt").write_text(
+                "Wed Jan 01 2020 20:20:00.000 [Info] - to 'SteamVRSystemState_Standby'\n"
+                "Wed Jan 01 2020 20:40:00.000 [Info] - from 'SteamVRSystemState_Standby' to 'SteamVRSystemState_Ready'\n")
+            (root / "localconfig.vdf").write_text('"Steam" { "apps" { "1540210" { "Playtime" "120" } } }')
+
+            def check(sessions, baselines):
+                self.assertEqual([s["durationMs"] for s in sessions], [40 * 60_000])
+                self.assertEqual(len(baselines), 1)
+                self.assertEqual(baselines[0]["steamReportedMs"], 120 * 60_000)
+                self.assertEqual(baselines[0]["cumulativeMs"], 100 * 60_000)
+                self.assertEqual(baselines[0]["durationMs"], 60 * 60_000)
+
+            sessions, baselines, _ = recover_all_local_pcvr(tmp, include_live=False, vrchat_dir=root)
+            check(sessions, baselines)
+            out = root / "export.json"
+            args = ["recover", "--steam-vr-auto", tmp, "--vrchat-logs", tmp, "-o", str(out)]
+            for extra in ([], ["--steam-id", "1", "--steam-api-key", "fake"]):
+                response = io.BytesIO(b'{"response":{"games":[{"appid":1540210,"playtime_forever":120}]}}')
+                with patch.object(sys, "argv", args + extra), redirect_stdout(io.StringIO()), \
+                        patch("urllib.request.urlopen", return_value=response):
+                    main()
+                bundle = json.loads(out.read_bytes())
+                check(bundle["sessions"], bundle["baselines"])
+
+    def test_vrchat_log_cannot_fill_standby_at_the_end_of_a_game(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logs = root / "logs"
+            logs.mkdir()
+            (logs / "gameprocess_log.txt").write_text(
+                "[2020-01-01 20:00:00] AppID 438100 start in VR mode with 'Pico' 'PICO 4S'\n"
+                "[2020-01-01 21:00:00] Remove 438100 from running list\n")
+            (logs / "vrmonitor.txt").write_text(
+                "Wed Jan 01 2020 20:40:00.000 [Info] - to 'SteamVRSystemState_Standby'\n"
+                "Wed Jan 01 2020 21:00:00.000 [Info] - from 'SteamVRSystemState_Standby' to 'SteamVRSystemState_Ready'\n")
+            (root / "output_log_1.txt").write_text(
+                "2020.01.01 20:00:01 Debug - VR Enabled\n2020.01.01 21:00:00 Log - Exit\n")
+            sessions, _, meta = recover_all_local_pcvr(tmp, include_live=False, vrchat_dir=root)
+            self.assertEqual(meta["vrchatExtraSessionCount"], 0)
+            self.assertEqual([s["durationMs"] for s in sessions], [40 * 60_000])
 
     def test_live_ongoing_pcvr_game_syncs_mid_stream(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -542,7 +613,7 @@ class VRTimeRecoveryTests(unittest.TestCase):
                 live_games_out=live_names,
             )
             self.assertEqual(len(sessions), 1)
-            self.assertEqual(sessions[0]["durationMs"], 20 * 60_000)  # 25m elapsed - 5m standby = 20m live!
+            self.assertEqual(sessions[0]["durationMs"], 25 * 60_000)
             self.assertEqual(live_names, ["Arizona Sunshine 2"])
 
             # Dead/crashed PID must NOT emit a ghost live session
@@ -553,6 +624,15 @@ class VRTimeRecoveryTests(unittest.TestCase):
                 pid_checker=lambda pid: False,
             )
             self.assertEqual(len(sessions_dead), 0)
+
+            # A second, still-open break crosses the threshold without new log lines.
+            with (root / "logs" / "vrmonitor.txt").open("a", encoding="utf-8") as log:
+                log.write("Sun Dec 06 2026 20:30:00.000 [Info] - to 'SteamVRSystemState_Standby'\n")
+            boundary = to_ms(dt.datetime(2026, 12, 6, 20, 45))
+            for now, minutes in ((boundary, 45), (boundary + 1_000, 30)):
+                rows = recover_steam_gameprocess_logs([root], live_now_ms=now, pid_checker=lambda pid: True)
+                self.assertEqual(rows[0]["sessionId"], sessions[0]["sessionId"])
+                self.assertEqual(rows[0]["durationMs"], minutes * 60_000)
 
 
 if __name__ == "__main__":

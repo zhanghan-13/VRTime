@@ -10,7 +10,9 @@
 python .\vrtime_recover.py --steam-vr-auto -o .\vrtime-pcvr.json
 ```
 
-工具解析 Steam 游戏进程和待机日志，按自然日拆分会话，再用 VRChat 日志补充未覆盖的时段。Steam 累计快照会保留原始时长、覆盖区间和扣除明细后的剩余时长，即使剩余为零也会输出。新版服务端会结合已入库明细重新计算，避免日志轮转后重复累计。
+工具解析 Steam 游戏进程和待机日志，按自然日拆分会话，再用 VRChat 日志补充未覆盖的时段。单次连续待机不超过 15 分钟照常计入，超过时扣掉与游戏运行重合的整段。先判断整段时长，再按游戏和午夜切分。退出后重新启动的间隔不计时。
+
+自动扫描导出的 Steam 快照用 `steamReportedMs` 保留 Steam 累计原值供对照。`cumulativeMs` 扣除已确认的长待机后用于对账，`durationMs` 只保留明细尚未覆盖的余额。单独读取 Steam 累计或 Web API 无法还原待机，请优先使用 `--steam-vr-auto`。旧待机日志已被覆盖的时段，只能按现有记录核对。
 
 本地快照用 `localconfig.vdf` 的修改时间估算截止点。Steam 的累计时长可能包含同款游戏的非 VR 模式。共用电脑时请检查导出结果，避免把其他人的记录导入自己的账号。
 
@@ -34,7 +36,7 @@ Copy-Item -LiteralPath .\windows_cloud_sync.ps1, .\steam_cloud_sync.py, .\vrtime
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "$bin\windows_cloud_sync.ps1"
 ```
 
-首次登录后立即启动，以后随当前 Windows 用户登录运行。它每 30 秒检查一次 Steam 日志，只上传启用后启动、且 Steam 已记录退出的 VR 游戏。会扣除可识别的头显待机时间，跨午夜按北京时间分到两天。不会把旧的 Steam 累计时长重新传一遍。需要补以前的记录请用上面的历史导入工具。
+首次登录后立即启动，以后随当前 Windows 用户登录运行。它每 30 秒检查一次 Steam 日志，只上传启用后启动、且 Steam 已记录退出的 VR 游戏。游戏退出时若头显还在待机，采集器会等到唤醒或待机超过 15 分钟再结算。跨午夜按北京时间分到两天。不会把旧的 Steam 累计时长重新传一遍。需要补以前的记录请用上面的历史导入工具。
 
 密码仅用于登录。Windows 为当前用户加密保存登录令牌，令牌过期后重新运行上面的命令。同一服务和账号续期时保留原来的采集起点和待传记录。采集器使用本机 Steam 日志，多个 Steam 账号共用电脑时请留意上传范围。
 

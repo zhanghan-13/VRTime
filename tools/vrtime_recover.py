@@ -377,7 +377,8 @@ def _steam_snapshot(appid: str, name: str, mins: int, cutoff_ms: int, source: st
 
 
 def _reconcile_steam_baselines(
-    snapshots: list[dict[str, Any]], sessions: list[dict[str, Any]]
+    snapshots: list[dict[str, Any]], sessions: list[dict[str, Any]],
+    excluded: dict[str, list[tuple[int, int]]] | None = None,
 ) -> list[dict[str, Any]]:
     # Local and Web API data are two estimates of the same lifetime counter.
     by_package: dict[str, dict[str, Any]] = {}
@@ -387,11 +388,21 @@ def _reconcile_steam_baselines(
         # minutes in this counter. Subtracting VR sessions cannot separate them.
         if pkg == "steam:438100":
             continue
+        reported = item.get("steamReportedMs", item["cumulativeMs"])
         prev = by_package.get(pkg)
-        if prev is None or (item["cumulativeMs"], item["coveredUntilMs"]) > (
-            prev["cumulativeMs"], prev["coveredUntilMs"]
+        if prev is None or (reported, item["coveredUntilMs"]) > (
+            prev["steamReportedMs"], prev["coveredUntilMs"]
         ):
-            by_package[pkg] = {**item, "durationMs": item["cumulativeMs"]}
+            by_package[pkg] = {**item, "steamReportedMs": reported, "durationMs": item["cumulativeMs"]}
+
+    # The server and headset reconcile against cumulativeMs. Deduct known
+    # standby from the reference first or it would return as undated play.
+    for pkg, item in by_package.items():
+        if excluded and pkg in excluded:
+            until = item["coveredUntilMs"]
+            idle = sum(max(0, min(end, until) - max(start, item["coveredFromMs"]))
+                       for start, end in set(excluded[pkg]))
+            item["cumulativeMs"] = item["durationMs"] = max(0, item["steamReportedMs"] - idle)
 
     # v2 readers only understand durationMs. Keep the cumulative snapshot even
     # at zero remainder so the server can reconcile older, already stored logs.
@@ -410,7 +421,8 @@ def _reconcile_steam_baselines(
         end = int(s.get("endTimeMs", start + duration))
         covered = max(0, min(end, b["coveredUntilMs"]) - start)
         b["durationMs"] = max(0, b["durationMs"] - min(covered, duration))
-    return sorted(by_package.values(), key=lambda b: b["cumulativeMs"], reverse=True)
+    return sorted((b for b in by_package.values() if b["cumulativeMs"] > 0),
+                  key=lambda b: b["cumulativeMs"], reverse=True)
 
 
 def recover_steam_local(
@@ -419,6 +431,7 @@ def recover_steam_local(
     include_all: bool = False,
     recovered_sessions: list[dict[str, Any]] | None = None,
     app_names: dict[str, str] | None = None,
+    excluded: dict[str, list[tuple[int, int]]] | None = None,
 ) -> list[dict[str, Any]]:
     allowed = (set(KNOWN_STEAMVR_APPS.keys()) - {"250820"}) | (extra_appids or set())
     snapshots = []
@@ -440,7 +453,7 @@ def recover_steam_local(
                 continue
             name = names.get(appid, KNOWN_STEAMVR_APPS.get(appid, f"Steam App {appid}"))
             snapshots.append(_steam_snapshot(appid, name, mins, cutoff, "Steam 本地记录导入"))
-    return _reconcile_steam_baselines(snapshots, recovered_sessions or [])
+    return _reconcile_steam_baselines(snapshots, recovered_sessions or [], excluded)
 
 
 # ---------------------------------------------------------------------------
@@ -455,10 +468,11 @@ GAMEPROC_REM_RE = re.compile(r"Remove (\d+) from running list")
 VRCHAT_NO_VR_RE = re.compile(r"""(?:^|[\s"'])--no-vr(?=$|[\s"'])""", re.I)
 
 VRMON_TS_RE = re.compile(
-    r"^[A-Z][a-z]{2} ([A-Z][a-z]{2} \d{2} \d{4} \d{2}:\d{2}:\d{2})(?:\.\d+)?\s+\[.*?\]\s+-\s+(.*)$"
+    r"^[A-Z][a-z]{2} ([A-Z][a-z]{2} \d{2} \d{4} \d{2}:\d{2}:\d{2})(?:\.(\d+))?\s+\[.*?\]\s+-\s+(.*)$"
 )
 
 MAX_LIVE_PCVR_MS = 12 * 3_600_000
+STANDBY_GRACE_MS = 15 * 60_000
 
 
 def _is_pid_running(pid: int) -> bool:
@@ -496,11 +510,12 @@ def parse_vrmonitor_standby_intervals(
     logs_dir: Path,
     tz: dt.timezone = DEFAULT_TZ,
     close_open_at_ms: int | None = None,
+    open_start_out: list[int] | None = None,
 ) -> list[tuple[int, int]]:
     """
     Parse SteamVR `vrmonitor.previous.txt` & `vrmonitor.txt` to extract headset standby
-    intervals `[standby_start_ms, standby_end_ms]` so headset-off AFK time is deducted
-    accurately from PCVR game sessions (including ongoing standby if `close_open_at_ms` is set).
+    intervals before applying the grace period. An open interval ends at
+    `close_open_at_ms` for this scan only. A real wake at that instant is final.
     """
     intervals: list[tuple[int, int]] = []
     standby_start: int | None = None
@@ -516,12 +531,12 @@ def parse_vrmonitor_standby_intervals(
             m = VRMON_TS_RE.match(ln.strip())
             if not m:
                 continue
-            body = m.group(2)
+            body = m.group(3)
             if "SteamVRSystemState_" not in body:
                 continue
             try:
                 ts_dt = dt.datetime.strptime(m.group(1), "%b %d %Y %H:%M:%S").replace(tzinfo=tz)
-                ts_ms = int(ts_dt.timestamp() * 1000)
+                ts_ms = int(ts_dt.timestamp() * 1000) + int(((m.group(2) or "") + "000")[:3])
             except ValueError:
                 continue
             if "to 'SteamVRSystemState_Standby'" in body:
@@ -535,6 +550,8 @@ def parse_vrmonitor_standby_intervals(
                 standby_start = None
     if standby_start is not None and close_open_at_ms is not None and close_open_at_ms > standby_start:
         intervals.append((standby_start, close_open_at_ms))
+        if open_start_out is not None:
+            open_start_out.append(standby_start)
     intervals.sort()
     merged: list[tuple[int, int]] = []
     for s, e in intervals:
@@ -635,7 +652,9 @@ def _split_imported_session(
     return [_session_part(item, s, e, day) for s, e, _, day in _split_active_segments_by_day([span], tz)]
 
 
-def _deduplicate_sessions(sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _deduplicate_sessions(
+    sessions: list[dict[str, Any]], excluded: dict[str, list[tuple[int, int]]] | None = None,
+) -> list[dict[str, Any]]:
     """Keep SteamVR first, then uncovered VRChat logs, then SRUM estimates."""
     transport_pkgs = {p for p, _ in SRUM_VR_EXECUTABLES.values() if not p.startswith("steam:")} | {"steam:250820"}
 
@@ -646,6 +665,9 @@ def _deduplicate_sessions(sessions: list[dict[str, Any]]) -> list[dict[str, Any]
             rank = 1 if s["sessionId"].startswith("pc-vrchat:") else 0
         return rank, -s["durationMs"]
 
+    # Secondary logs can extend beyond the first/last active instant. Do
+    # not fill a known standby gap with a VRChat or Windows estimate.
+    idle = [span for spans in (excluded or {}).values() for span in spans]
     seen: set[str] = set()
     by_game: dict[tuple[str, str], list[tuple[int, int]]] = {}
     by_day: dict[str, list[tuple[int, int]]] = {}
@@ -667,7 +689,7 @@ def _deduplicate_sessions(sessions: list[dict[str, Any]]) -> list[dict[str, Any]
             # SteamVR duration already excludes standby and restart gaps.
             result.append(item)
         else:
-            for s, e in _subtract_intervals(start, end, sorted(covered)):
+            for s, e in _subtract_intervals(start, end, sorted(covered + idle)):
                 result.append(_session_part(item, s, e, day))
         game_spans.append((start, end))
         day_spans.append((start, end))
@@ -693,6 +715,7 @@ def recover_steam_gameprocess_logs(
     *,
     started_after_ms: int = 0,
     run_ends_out: dict[str, int] | None = None,
+    excluded_out: dict[str, list[tuple[int, int]]] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Recover exact per-day, per-game PCVR streaming sessions from Steam's
@@ -714,9 +737,13 @@ def recover_steam_gameprocess_logs(
         logs_dir = root / "logs"
         if not logs_dir.exists():
             continue
-        standby_intervals = parse_vrmonitor_standby_intervals(
-            logs_dir, tz=tz, close_open_at_ms=now_ts_ms
+        open_start: list[int] = []
+        breaks = parse_vrmonitor_standby_intervals(
+            logs_dir, tz=tz, close_open_at_ms=now_ts_ms, open_start_out=open_start,
         )
+        # Classify each continuous break before intersecting it with a run or midnight.
+        standby_intervals = [(a, b) for a, b in breaks if b - a > STANDBY_GRACE_MS]
+        undecided = bool(open_start) and now_ts_ms - open_start[0] <= STANDBY_GRACE_MS
 
         raw_lines: list[str] = []
         for fname in ("gameprocess_log.previous.txt", "gameprocess_log.txt"):
@@ -829,6 +856,16 @@ def recover_steam_gameprocess_logs(
             app_name = names_map.get(aid, KNOWN_STEAMVR_APPS.get(aid, f"Steam App {aid}"))
             pkg = f"steam:{aid}"
             for intervals, vend, mod in runs:
+                # A short open break could still become a long one. Watchers must
+                # not commit a provisional day or advance the exit-time checkpoint.
+                if undecided and pending_games_out is not None and intervals[-1][1] > open_start[0]:
+                    pending_games_out.append(aid)
+                    continue
+                if excluded_out is not None:
+                    for s, e in intervals:
+                        for a, b in standby_intervals:
+                            if a < e and b > s:
+                                excluded_out.setdefault(pkg, []).append((max(a, s), min(b, e)))
                 active_segs = [
                     active_part
                     for s_ms, e_ms in intervals
@@ -887,14 +924,17 @@ def recover_all_local_pcvr(
 
     live_games: list[str] = []
     pending_games: list[str] = []
+    excluded: dict[str, list[tuple[int, int]]] = {}
     steam_sessions = recover_steam_gameprocess_logs(
         roots,
         extra_appids=all_extra,
         include_live=include_live,
         live_games_out=live_games,
         pending_games_out=pending_games,
+        excluded_out=excluded,
     )
-    all_sessions = _deduplicate_sessions(steam_sessions + recover_vrchat_logs(vrchat_dir))
+    extra = [] if "438100" in pending_games else recover_vrchat_logs(vrchat_dir)
+    all_sessions = _deduplicate_sessions(steam_sessions + extra, excluded)
     vdfs = discover_steam_vdfs(explicit_steam_path)
     baselines = recover_steam_local(
         vdfs,
@@ -902,7 +942,10 @@ def recover_all_local_pcvr(
         include_all=include_all_steam,
         recovered_sessions=all_sessions,
         app_names=app_names,
+        excluded=excluded,
     )
+    pending_packages = sorted({f"steam:{aid}" for aid in pending_games})
+    baselines = [b for b in baselines if b["packageName"] not in pending_packages]
     meta = {
         "steamRoots": [str(r) for r in roots],
         "steamSessionCount": len(steam_sessions),
@@ -910,6 +953,8 @@ def recover_all_local_pcvr(
         "baselineCount": len(baselines),
         "liveGames": sorted(set(live_games)),
         "hasPendingLive": bool(pending_games),
+        "pendingPackages": pending_packages,
+        "standbyByPackage": excluded,
     }
     return all_sessions, baselines, meta
 
@@ -1361,6 +1406,8 @@ def main() -> None:
         sessions: list[dict[str, Any]] = []
         baselines: list[dict[str, Any]] = []
         poll_live = False
+        excluded = {}
+        waiting = []
 
         if args.steam_vr_auto or args.watch:
             s_found, b_found, meta = recover_all_local_pcvr(
@@ -1370,6 +1417,8 @@ def main() -> None:
                 vrchat_dir=vrc_dir,
             )
             poll_live = bool(meta["liveGames"] or meta["hasPendingLive"])
+            excluded = meta.get("standbyByPackage", {})
+            waiting = meta.get("pendingPackages", [])
             print(
                 f"[SteamVR 真实游戏] 精确逐天会话 {meta['steamSessionCount']} 条"
                 f"（+ VRChat 日志 {meta['vrchatExtraSessionCount']} 条），累计快照 {meta['baselineCount']} 项"
@@ -1385,7 +1434,7 @@ def main() -> None:
         if args.steam_id and args.steam_api_key:
             found = recover_steam_web_api(args.steam_id, args.steam_api_key, extra_appids=extra_appids, include_all=args.all_steam)
             print(f"[Steam Web API] 抢救 {len(found)} 款游戏历史存量")
-            baselines.extend(found)
+            baselines.extend(b for b in found if b["packageName"] not in waiting)
 
         if args.vrchat_logs and not (args.steam_vr_auto or args.watch):
             found = recover_vrchat_logs(vrc_dir)
@@ -1422,8 +1471,8 @@ def main() -> None:
                     rows.append(row)
 
         # All import modes must reconcile against the final set of exact records.
-        sessions = _deduplicate_sessions(sessions)
-        baselines = _reconcile_steam_baselines(baselines, sessions)
+        sessions = _deduplicate_sessions(sessions, excluded)
+        baselines = _reconcile_steam_baselines(baselines, sessions, excluded)
         bundle = {
             "app": "VRTime",
             "schemaVersion": 2,

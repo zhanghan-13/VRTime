@@ -22,7 +22,7 @@ def save(path: Path, data: dict) -> None:
     _atomic_write(path, json.dumps(data, ensure_ascii=False).encode("utf-8"))
 
 
-def sync_once(config: dict, folder: Path, roots: list[Path]) -> int:
+def sync_once(config: dict, folder: Path, roots: list[Path], waiting: list[str] | None = None) -> int:
     server = config["server"]
     since = config["sinceMs"]
     if (urlsplit(server).scheme != "https" or not config["userId"] or not config["token"]
@@ -36,6 +36,7 @@ def sync_once(config: dict, folder: Path, roots: list[Path]) -> int:
     run_ends: dict[str, int] = {}
     sessions = recover_steam_gameprocess_logs(
         roots, include_live=False, started_after_ms=since, run_ends_out=run_ends,
+        pending_games_out=waiting if waiting is not None else [],
     )
     # Compare against the previous scan for the whole batch. All days of one
     # game share a Steam exit time, even when that game ended during standby.
@@ -65,9 +66,11 @@ def watch(config: dict, folder: Path, stopped) -> None:
         try:
             roots = discover_steam_roots()
             signature = pcvr_source_signature(roots)
-            count = sync_once(config, folder, roots) if signature != previous else 0
+            waiting: list[str] = []
+            count = sync_once(config, folder, roots, waiting) if signature != previous else 0
             status = {"state": "watching" if roots else "steam-not-found", "accepted": count}
-            previous = signature
+            # A standby interval can cross 15 minutes without another log write.
+            previous = None if waiting else signature
         except (OSError, ValueError, http.client.HTTPException) as exc:
             previous = None
             expired = isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403)

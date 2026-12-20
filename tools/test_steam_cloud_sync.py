@@ -48,22 +48,28 @@ class SteamCloudSyncTest(unittest.TestCase):
         rows = self.push.call_args.args[2]["sessions"]
         self.assertEqual([(r["packageName"], r["durationMs"]) for r in rows], [("steam:438100", 180_000)])
 
-    def test_cross_midnight_excludes_old_games_relaunch_gap_and_standby(self):
+    def test_classify_standby_before_clipping_to_launch_and_midnight(self):
         self.games.write_text(
             game("2026-12-19 21:35:00", "2026-12-19 22:15:00")
             + game("2026-12-19 22:16:00", "2026-12-19 22:30:00")
             + game("2026-12-19 22:31:00", "2026-12-20 01:05:00")
             + "[2026-12-20 01:20:00] AppID 1540210 start in VR mode with 'Pico' 'PICO 4S' 1\n")
         self.monitor.write_text(
-            "Sat Dec 19 2026 22:15:55.000 [Info] - to 'SteamVRSystemState_Standby'\n"
+            # Only 2m of this 17m break overlap the first eligible launch.
+            "Sat Dec 19 2026 22:01:00.000 [Info] - to 'SteamVRSystemState_Standby'\n"
             "Sat Dec 19 2026 22:18:00.000 [Info] - from 'SteamVRSystemState_Standby' to 'SteamVRSystemState_Ready'\n"
-            "Sun Dec 20 2026 01:00:00.000 [Info] - to 'SteamVRSystemState_Standby'\n")
+            # 15m01s across midnight: deduct the entire break on both dates.
+            "Sat Dec 19 2026 23:55:00.000 [Info] - to 'SteamVRSystemState_Standby'\n"
+            "Sun Dec 20 2026 00:10:01.000 [Info] - from 'SteamVRSystemState_Standby' to 'SteamVRSystemState_Ready'\n"
+            "Sun Dec 20 2026 01:00:00.000 [Info] - to 'SteamVRSystemState_Standby'\n"
+            "Sun Dec 20 2026 01:05:00.000 [Info] - from 'SteamVRSystemState_Standby' to 'SteamVRSystemState_Ready'\n")
         self.push.return_value = {"accepted": 2}
         self.assertEqual(self.scan(), 2)
         bundle = self.push.call_args.args[2]
         self.assertEqual(list(bundle), ["sessions"])
+        # Day one: 104m minus the 1m restart gap, 2m and 5m. Day two: 65m minus 10m01s.
         self.assertEqual([(r["localDate"], r["durationMs"]) for r in bundle["sessions"]],
-                         [("2026-12-19", 101 * 60_000), ("2026-12-20", 60 * 60_000)])
+                         [("2026-12-19", 96 * 60_000), ("2026-12-20", 55 * 60_000 - 1_000)])
         # Vanishing standby history changes both the ID and duration on a fresh scan.
         self.monitor.unlink()
         self.assertEqual(self.scan(), 0)
@@ -84,6 +90,39 @@ class SteamCloudSyncTest(unittest.TestCase):
         self.assertEqual(self.scan(), 0)
         for path in self.folder.iterdir():
             self.assertNotIn("private-token", path.read_text())
+
+    def test_watcher_revisits_game_ended_in_standby_even_without_new_logs(self):
+        self.games.write_text(game("2026-12-19 22:00:00", "2026-12-19 22:25:00"))
+        self.monitor.write_text("Sat Dec 19 2026 22:20:00.000 [Info] - to 'SteamVRSystemState_Standby'\n")
+        self.push.return_value = {"accepted": 1}
+        boundary = to_ms(dt.datetime(2026, 12, 19, 22, 35)) // 1000
+        uploads = []
+
+        def stopped(milliseconds):
+            if not milliseconds:
+                return False
+            uploads.append(self.push.call_count)
+            clock.return_value += 30
+            return len(uploads) == 3
+
+        with patch("steam_cloud_sync.discover_steam_roots", return_value=[self.root]), \
+                patch("time.time", return_value=boundary) as clock:
+            watch(self.config, self.folder, stopped)
+        self.assertEqual(uploads, [0, 1, 1])
+        self.assertEqual(self.push.call_args.args[2]["sessions"][0]["durationMs"], 20 * 60_000)
+
+    def test_wake_at_exactly_fifteen_minutes_keeps_the_part_before_exit(self):
+        self.games.write_text(game("2026-12-19 22:00:00", "2026-12-19 22:25:00"))
+        entry = "Sat Dec 19 2026 22:20:00.000 [Info] - to 'SteamVRSystemState_Standby'\n"
+        self.monitor.write_text(entry)
+        self.push.return_value = {"accepted": 1}
+        with patch("time.time", return_value=to_ms(dt.datetime(2026, 12, 19, 22, 35)) // 1000):
+            self.assertEqual(self.scan(), 0)
+            self.monitor.write_text(entry + "Sat Dec 19 2026 22:35:00.000 [Info] - "
+                                    "from 'SteamVRSystemState_Standby' to 'SteamVRSystemState_Ready'\n")
+            self.assertEqual(self.scan(), 1)
+        self.push.assert_called_once()
+        self.assertEqual(self.push.call_args.args[2]["sessions"][0]["durationMs"], 25 * 60_000)
 
     def test_watcher_retries_without_a_file_change_and_stops_with_launcher(self):
         self.games.write_text(game("2026-12-19 23:10:00", "2026-12-19 23:30:00"))
