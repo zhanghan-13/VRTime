@@ -221,7 +221,10 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(["Visible Game"], [a["appName"] for a in public_day["apps"]])
         self.assertEqual(1, len(public_day["apps"][0]["sessions"]))
         ranking = self.request(board)
-        self.assertEqual([{"displayName": "小明", "totalMs": 20_000}], ranking["players"])
+        profile_id = ranking["players"][0]["profileId"]
+        self.assertEqual([{"displayName": "小明", "profileId": profile_id, "totalMs": 20_000}], ranking["players"])
+        self.assertEqual(self.request(public), self.request(PUBLIC + profile_id))
+        self.assertEqual(public_day, self.request(PUBLIC + profile_id + day))
         self.assertEqual(["Visible Game"], [g["name"] for g in ranking["games"]])
         self.request(detail, status=404)
         self.assertEqual(220_000, private["summary"]["totalMs"])
@@ -255,8 +258,9 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual([], self.request(PUBLIC + first)["apps"])
         [rank] = self.request("/api/v1/leaderboard")["games"]
         self.assertEqual(1, rank["players"])
-        self.assertEqual([{"displayName": "B", "totalMs": 2000}],
-                         self.request("/api/v1/leaderboard?game=" + rank["id"])["players"])
+        [player] = self.request("/api/v1/leaderboard?game=" + rank["id"])["players"]
+        self.assertEqual(("B", 2000), (player["displayName"], player["totalMs"]))
+        self.assertEqual("B", self.request(PUBLIC + player["profileId"])["displayName"])
         self.store.upsert_aliases(self.uid, [{"packageName": "demo.b", "canonicalId": "custom:alias",
                                              "displayName": "Renamed"}])
         second = self.enable(rotate=True)
@@ -574,17 +578,32 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(link, self.enable(displayName="Player", showTimes=True))
         board = self.request(route)
         self.assertEqual("no-store", self.headers["Cache-Control"])
-        self.assertEqual([{"displayName": "Player", "totalMs": 60000}], board["players"])
+        profile_id = board["players"][0]["profileId"]
+        self.assertNotEqual(link, profile_id)
+        self.assertEqual([{"displayName": "Player", "profileId": profile_id, "totalMs": 60000}], board["players"])
+        self.request("/p/" + profile_id)
+        self.assertEqual(self.request(PUBLIC + link), self.request(PUBLIC + profile_id))
+        self.request(SHARE, token=profile_id, status=401)
         detail = route + "?game=" + board["games"][0]["id"]
         self.assertEqual(board["players"], self.request(detail)["players"])
         for path in (route+"?game=", detail+"&game=other", route+"?game=../private"):
             self.request(path, status=400)
         self.assertEqual(link, self.enable(listed=False))
         self.assertEqual([], self.request(route)["players"])
+        self.request("/p/" + profile_id, status=404)
+        self.request(PUBLIC + profile_id, status=404)
+        self.request(PUBLIC + profile_id + "/day?date=" + self.today, status=404)
         self.request(detail, status=404)
         self.assertEqual(60000, self.request(PUBLIC+link)["summary"]["totalMs"])
         self.enable(listed=True)
+        rejoined = self.request(route)["players"][0]["profileId"]
+        self.assertNotEqual(profile_id, rejoined)
+        self.enable(rotate=True)
+        self.request(PUBLIC + rejoined, status=404)
+        rotated = self.request(route)["players"][0]["profileId"]
+        self.request(PUBLIC + rotated)
         self.request(SHARE, "DELETE", token=self.login)
+        self.request(PUBLIC + rotated, status=404)
         self.assertEqual([], self.request(route)["players"])
         self.enable()
         self.assertEqual([], self.request(route)["players"])

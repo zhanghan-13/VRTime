@@ -375,7 +375,8 @@ class VRTimeStore:
                     token TEXT UNIQUE NOT NULL,
                     display_name TEXT NOT NULL,
                     show_times INTEGER NOT NULL DEFAULT 0,
-                    listed INTEGER NOT NULL DEFAULT 0
+                    listed INTEGER NOT NULL DEFAULT 0,
+                    listed_id TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS hidden_game_packages (
@@ -414,8 +415,14 @@ class VRTimeStore:
             )
 
             # Existing unlisted links stay private to their holders until the owner opts in.
-            if "listed" not in self._table_columns(conn, "profile_shares"):
+            share_columns = self._table_columns(conn, "profile_shares")
+            if "listed" not in share_columns:
                 conn.execute("ALTER TABLE profile_shares ADD COLUMN listed INTEGER NOT NULL DEFAULT 0")
+            if "listed_id" not in share_columns:
+                conn.execute("ALTER TABLE profile_shares ADD COLUMN listed_id TEXT")
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_shares_listed_id ON profile_shares(listed_id)")
+            conn.execute("UPDATE profile_shares SET listed_id = lower(hex(randomblob(16))) "
+                         "WHERE listed = 1 AND listed_id IS NULL")
 
             # Ensure legacy default user exists for v1.1 DB migration and optional VRTIME_SYNC_TOKEN
             conn.execute(
@@ -829,16 +836,25 @@ class VRTimeStore:
                 """,
                 (user_id, secrets.token_urlsafe(24), name.strip(), show_times, listed, rotate, listed),
             )
+            # A saved leaderboard URL must stop working on opt-out, even after rejoining.
+            conn.execute(
+                """UPDATE profile_shares SET listed_id = CASE
+                       WHEN listed = 0 THEN NULL
+                       WHEN ? OR listed_id IS NULL THEN lower(hex(randomblob(16)))
+                       ELSE listed_id END
+                   WHERE user_id = ?""",
+                (rotate, user_id),
+            )
             row = conn.execute("SELECT * FROM profile_shares WHERE user_id = ?", (user_id,)).fetchone()
         return self._share_settings(row)
 
     def leaderboard(self, game_id: str | None = None) -> dict[str, Any] | None:
         with self._lock:
             with self._connect() as conn:
-                participants = [(r["user_id"], r["display_name"]) for r in conn.execute(
-                    "SELECT user_id, display_name FROM profile_shares WHERE listed = 1 AND user_id <> ?",
+                participants = conn.execute(
+                    "SELECT user_id, display_name, listed_id FROM profile_shares WHERE listed = 1 AND user_id <> ?",
                     (LEGACY_USER_ID,),
-                )]
+                ).fetchall()
             return build_leaderboard(self, participants, game_id)
 
     def revoke_share(self, user_id: str) -> None:
@@ -916,7 +932,10 @@ class VRTimeStore:
 
     def _lookup_share(self, token: str) -> sqlite3.Row | None:
         with self._lock, self._connect() as conn:
-            return conn.execute("SELECT * FROM profile_shares WHERE token = ?", (token,)).fetchone()
+            return conn.execute(
+                "SELECT * FROM profile_shares WHERE token = ? OR (listed = 1 AND listed_id = ? AND user_id <> ?)",
+                (token, token, LEGACY_USER_ID),
+            ).fetchone()
 
     def has_share(self, token: str) -> bool:
         return self._lookup_share(token) is not None

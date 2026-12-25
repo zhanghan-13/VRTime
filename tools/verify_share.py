@@ -429,13 +429,25 @@ def main():
           return left.top === right.top && left.right < right.left;
         }""")
         viewer.locator(".ranking-link").click()
-        viewer.get_by_text("旅行者", exact=True).wait_for()
+        player = viewer.get_by_role("link", name="查看旅行者的访客主页")
+        expect(player.locator(".avatar")).to_have_text("旅")
+        listed_link = private.public_url + player.get_attribute("href")
+        assert listed_link != link
+        viewer.set_viewport_size({"width": 320, "height": 720})
+        assert viewer.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        player.locator(".avatar").click()
+        expect(viewer.locator("h1")).to_have_text("旅行者")
+        assert viewer.url == listed_link
+        viewer.wait_for_selector(".slot time")
+        viewer.go_back()
+        viewer.set_viewport_size({"width": 1440, "height": 900})
         viewer.click("#games-tab")
         viewer.fill("#game-search","leap")
         viewer.locator(".game-row").click()
         viewer.locator("#detail").wait_for()
         assert viewer.locator("#game-title").inner_text() == "Leap"
-        viewer.get_by_text("旅行者",exact=True).wait_for()
+        expect(player.locator(".name")).to_have_text("旅行者")
+        assert private.public_url + player.get_attribute("href") == listed_link
         viewer.click("#back-games")
         assert viewer.input_value("#game-search") == "leap"
         viewer.locator("#back").click()
@@ -447,6 +459,7 @@ def main():
         owner.wait_for_selector(".vs-save", state="hidden")
         assert store.leaderboard()["players"] == []
         assert owner.input_value(".vs-link") == link
+        assert viewer.request.get(listed_link).status == 404
         viewer.reload()
         viewer.get_by_text("玩家仅公开了每天的合计时长。").wait_for()
         games.select_option(label="Trail")

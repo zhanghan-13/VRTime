@@ -55,15 +55,15 @@ def _game_title(app):
     return title
 
 
-def _players(totals, names):
-    rows = [{"displayName": names[uid], "totalMs": total} for uid, total in totals.items()]
+def _players(totals, profiles):
+    rows = [{**profiles[uid], "totalMs": total} for uid, total in totals.items()]
     return sorted(rows, key=lambda row: (-row["totalMs"], _key(row["displayName"]), row["displayName"]))
 
 
 def build_leaderboard(store, participants, game_id=None):
     """Return public totals or a single game, without querying unlisted accounts."""
     today = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=store.tz_offset_minutes)).date().isoformat()
-    names = dict(participants)
+    profiles = {uid: {"displayName": name, "profileId": listed_id} for uid, name, listed_id in participants}
     totals = {}
     records = []
     parents = {}
@@ -75,7 +75,7 @@ def build_leaderboard(store, participants, game_id=None):
             key = parents[key]
         return key
 
-    for uid in names:
+    for uid in profiles:
         sessions, baselines, aliases = store._stats_data(uid, public_until=today, for_sharing=True)
         overview = store._overview_stats(sessions, baselines, 182, today)
         total = overview["summary"]["totalMs"]
@@ -114,9 +114,9 @@ def build_leaderboard(store, participants, game_id=None):
         public_id = hashlib.sha256(_key(name).encode()).hexdigest()[:24]
         game = {"id": public_id, "name": name, "totalMs": sum(per_player.values()), "players": len(per_player)}
         if public_id == game_id:
-            return {"game": game, "players": _players(per_player, names)}
+            return {"game": game, "players": _players(per_player, profiles)}
         games.append(game)
     if game_id is not None:
         return None
     games.sort(key=lambda game: (-game["totalMs"], _key(game["name"])))
-    return {"players": _players(totals, names), "games": games}
+    return {"players": _players(totals, profiles), "games": games}

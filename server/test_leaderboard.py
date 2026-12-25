@@ -16,7 +16,7 @@ class LeaderboardTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.store = VRTimeStore(Path(temp.name) / "board.db")
-        self.people = [("private-a", "Amy"), ("private-b", "Bob")]
+        self.people = [("private-a", "Amy", "a" * 32), ("private-b", "Bob", "b" * 32)]
 
     def play(self, uid, package, name, hours=1, *, baseline=False, **fields):
         item = {"packageName": package, "appName": name, "durationMs": hours * HOUR,
@@ -58,6 +58,24 @@ class LeaderboardTest(unittest.TestCase):
             self.assertTrue(upgraded.get_public_profile("a" * 32)["showTimes"])
             self.assertEqual(uid, upgraded.authenticate_token(auth["token"])["userId"])
 
+    def test_upgrade_gives_existing_participants_a_separate_stable_profile_link(self):
+        uid = self.store.register_user("listedplayer", "password")["user"]["userId"]
+        self.play(uid, "quest.one", "One")
+        with self.store._connect() as db:
+            db.executescript("""
+                DROP TABLE profile_shares;
+                CREATE TABLE profile_shares (
+                    user_id TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL,
+                    show_times INTEGER NOT NULL DEFAULT 0, listed INTEGER NOT NULL DEFAULT 0
+                );
+            """)
+            db.execute("INSERT INTO profile_shares VALUES (?, ?, ?, 0, 1)", (uid, "b" * 32, "Player"))
+        upgraded = VRTimeStore(self.store.db_path)
+        [player] = upgraded.leaderboard()["players"]
+        self.assertNotEqual("b" * 32, player["profileId"])
+        self.assertEqual(upgraded.get_public_profile("b" * 32), upgraded.get_public_profile(player["profileId"]))
+        self.assertEqual([player], VRTimeStore(self.store.db_path).leaderboard()["players"])
+
     def test_visibility_and_public_projection(self):
         a = self.store.register_user("owner", "password", "owner@example.org")
         b = self.store.register_user("other", "password")
@@ -72,12 +90,15 @@ class LeaderboardTest(unittest.TestCase):
         with patch.object(self.store, "_stats_data", wraps=self.store._stats_data) as calls:
             result = self.store.leaderboard()
             self.assertEqual([uid], [call.args[0] for call in calls.call_args_list])
-        self.assertEqual([{"displayName": "Player", "totalMs": 2 * HOUR}], result["players"])
+        profile_id = result["players"][0]["profileId"]
+        self.assertRegex(profile_id, r"^[0-9a-f]{32}$")
+        player = {"displayName": "Player", "profileId": profile_id}
+        self.assertEqual([dict(player, totalMs=2 * HOUR)], result["players"])
         [game] = result["games"]
         self.assertRegex(game["id"], r"^[0-9a-f]{24}$")
         self.assertEqual({"id": game["id"], "name": "Public Game", "totalMs": HOUR, "players": 1}, game)
         detail = self.store.leaderboard(game["id"])
-        self.assertEqual({"game": game, "players": [{"displayName": "Player", "totalMs": HOUR}]}, detail)
+        self.assertEqual({"game": game, "players": [dict(player, totalMs=HOUR)]}, detail)
         for private in (uid, hidden, a["token"], share["token"], "owner", "Unlisted", "com.private",
                         "userId", "canonicalId", "private-device", "packageName", "sessionId", "legacyMs"):
             self.assertNotIn(private, json.dumps([result, detail]))
@@ -92,14 +113,14 @@ class LeaderboardTest(unittest.TestCase):
         self.play("private-b", "steam:620980", "Beat Saber", 4, baseline=True, platform="pcvr", category="streaming")
         result = build_leaderboard(self.store, self.people)
         self.assertEqual([9 * HOUR, 5 * HOUR], [row["totalMs"] for row in result["players"]])
-        for uid, name in self.people:
+        for uid, name, profile_id in self.people:
             total = self.store.get_overview(user_id=uid)["summary"]["totalMs"]
-            self.assertIn({"displayName": name, "totalMs": total}, result["players"])
+            self.assertIn({"displayName": name, "profileId": profile_id, "totalMs": total}, result["players"])
         [game] = result["games"]
         self.assertEqual(("Beat Saber", 9 * HOUR, 2), (game["name"], game["totalMs"], game["players"]))
         detail = build_leaderboard(self.store, self.people, game["id"])
-        self.assertEqual([{"displayName": "Amy", "totalMs": 5 * HOUR},
-                          {"displayName": "Bob", "totalMs": 4 * HOUR}], detail["players"])
+        self.assertEqual([{"displayName": "Amy", "profileId": "a" * 32, "totalMs": 5 * HOUR},
+                          {"displayName": "Bob", "profileId": "b" * 32, "totalMs": 4 * HOUR}], detail["players"])
 
     def test_localized_package_and_title_variants_keep_sequels_separate(self):
         self.play("private-a", "quest.alpha", "星际之旅", 2)
@@ -113,8 +134,8 @@ class LeaderboardTest(unittest.TestCase):
         game = board["games"][0]
         self.assertEqual(2, game["players"])
         detail = build_leaderboard(self.store, self.people, game["id"])
-        self.assertEqual([{"displayName": "Amy", "totalMs": 3 * HOUR},
-                          {"displayName": "Bob", "totalMs": 3 * HOUR}], detail["players"])
+        self.assertEqual([{"displayName": "Amy", "profileId": "a" * 32, "totalMs": 3 * HOUR},
+                          {"displayName": "Bob", "profileId": "b" * 32, "totalMs": 3 * HOUR}], detail["players"])
 
     def test_alias_ids_are_private_and_only_titles_cross_accounts(self):
         for uid, title in [("private-a", "Space Run"), ("private-b", "Space Run 2")]:
@@ -152,8 +173,9 @@ class LeaderboardTest(unittest.TestCase):
         self.play("private-a", "com.VirtualDesktop.Android", "Virtual Desktop")
         self.play("private-a", "quest.one", "Target")
         self.play("private-b", "quest.two", "Target")
-        board = build_leaderboard(self.store, [("private-a", "Same"), ("private-b", "Same"), ("private-a", "Same")])
-        self.assertEqual(2, len(board["players"]))
+        same = [(uid, "Same", profile_id) for uid, _, profile_id in self.people]
+        board = build_leaderboard(self.store, same + same[:1])
+        self.assertCountEqual(["a" * 32, "b" * 32], [p["profileId"] for p in board["players"]])
         [game] = board["games"]
         self.assertEqual(("Target", 2 * HOUR, 2), (game["name"], game["totalMs"], game["players"]))
 

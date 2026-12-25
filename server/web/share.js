@@ -109,7 +109,7 @@ window.VRShare = (() => {
             <label>公开昵称<input type="text" name="nickname" maxlength="32" autocomplete="off" required placeholder="给自己取个名字"></label>
             <p>持有链接的人可查看昵称、游戏时长和历年日历。主页随同步更新，海报保留近 26 周。</p>
             <label class="vs-check"><input type="checkbox" name="times">同时公开每次游玩的起止时刻和平台</label>
-            <label class="vs-check"><input type="checkbox" name="listed">参加公开排行榜，展示昵称、总时长和各游戏时长</label>
+            <label class="vs-check"><input type="checkbox" name="listed">参加公开排行榜，展示昵称、总时长和各游戏时长，允许从榜单访问我的访客主页</label>
             <button class="vs-privacy" type="button">隐藏游戏<span>正在读取…</span></button>
             <p class="vs-warning" hidden></p>
             <div class="vs-pair">
