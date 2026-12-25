@@ -32,6 +32,14 @@ dialog.vr-share { color-scheme:light; box-sizing:border-box; background:white; b
 .vr-share .vs-stop { color:#b53d3d }
 .vr-share button:disabled { opacity:.6; cursor:default }
 .vr-share .vs-close { font:24px/1 Arial; width:42px; min-height:42px; border-radius:50% }
+.vr-share .vs-avatar { display:flex; gap:8px; align-items:center; justify-content:space-between; margin-bottom:12px }
+.vr-share .vs-avatar-upload { width:auto; text-align:left; gap:11px; background:transparent; padding:3px; color:#007655 }
+.vr-share .vs-avatar-preview { flex:none; display:grid; place-items:center; width:48px; height:48px; border-radius:50%; overflow:hidden; background:#e3f5ed; font-size:21px; font-weight:700 }
+.vr-share .vs-avatar-preview img { width:100%; height:100%; object-fit:cover }
+.vr-share .vs-avatar-upload small { display:block; margin-top:3px; color:#526b6a; font-size:12px; font-weight:400 }
+.vr-share .vs-avatar-remove { width:auto; flex:none; background:none; color:#526b6a; font-size:13px }
+.vr-share p.vs-avatar-error { color:#ad3030 }
+.vr-share .vs-avatar-error:empty { display:none }
 .vr-share .vs-privacy { justify-content:space-between; padding:0 13px }
 .vr-share .vs-privacy span,.vr-share .vs-result { font-size:13px; color:#007655; font-weight:500 }
 .vr-share .vs-privacy span::after { content:"›"; font-size:19px; margin-left:9px; vertical-align:-1px }

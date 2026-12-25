@@ -1,3 +1,4 @@
+import base64
 import datetime as dt
 import http.client
 import io
@@ -7,6 +8,7 @@ import struct
 import tempfile
 import threading
 import unittest
+import zlib
 from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
@@ -86,6 +88,92 @@ class ProfileTest(unittest.TestCase):
         self.request(PUBLIC + self.login, status=404)
         self.request(PUBLIC + token, "POST", status=401)
         self.request(PUBLIC + token, "DELETE", token=self.login, status=404)
+
+    def test_avatar_is_a_separate_png_only_on_active_profile_links(self):
+        self.store.push_sync({"deviceId": "quest", "baselines": [
+            {"baselineId": "one", "packageName": "test.game", "appName": "Example", "durationMs": 60000},
+        ]}, user_id=self.uid)
+        pixels = b"\x10\x23\x45\x80" * (160 * 160)
+        settings = self.request(SHARE, "POST", {
+            "displayName": "小明", "listed": True, "avatarPixels": base64.b64encode(pixels).decode(),
+        }, token=self.login)
+        link = settings["token"]
+        self.assertTrue(settings["hasAvatar"])
+        self.assertEqual(settings, self.request(SHARE, token=self.login))
+        self.assertNotIn("avatarPixels", settings)
+        route = "/api/v1/leaderboard"
+        board = self.request(route)
+        [player] = board["players"]
+        listed = player["profileId"]
+        self.assertEqual({"displayName": "小明", "totalMs": 60000, "profileId": listed, "hasAvatar": True}, player)
+        self.assertEqual([player], self.request(route + "?game=" + board["games"][0]["id"])["players"])
+        self.assertNotIn(link, json.dumps(board))
+        for key in (link, listed):
+            path = PUBLIC + key
+            self.assertTrue(self.request(path)["hasAvatar"])
+            self.assertNotIn("hasAvatar", self.request(path + "/day?date=" + self.today))
+            png = self.request(path + "/avatar")
+            self.assertEqual("image/png", self.headers.get_content_type())
+            self.assertEqual("no-store", self.headers["Cache-Control"])
+            self.assertEqual("nosniff", self.headers["X-Content-Type-Options"])
+            self.assertEqual(b"\x89PNG\r\n\x1a\n", png[:8])
+            self.assertEqual((160, 160, 8, 6), struct.unpack_from(">IIBB", png, 16))
+            self.assertEqual(b"IDAT", png[37:41])
+            self.assertEqual((b"\x00" + pixels[:640]) * 160, zlib.decompress(png[41:-16]))
+
+        # Unlisting invalidates the independent avatar URL, not the original link.
+        self.assertEqual(link, self.enable(listed=False))
+        self.request(PUBLIC + listed + "/avatar", status=404)
+        self.assertEqual(png, self.request(PUBLIC + link + "/avatar"))
+        new_link = self.enable(rotate=True, listed=True)
+        new_listed = self.request(route)["players"][0]["profileId"]
+        self.request(PUBLIC + link + "/avatar", status=404)
+        self.assertEqual(png, self.request(PUBLIC + new_listed + "/avatar"))
+        self.request(SHARE, "DELETE", token=self.login)
+        for key in (new_link, new_listed):
+            self.request(PUBLIC + key + "/avatar", status=404)
+        self.request(PUBLIC + self.enable() + "/avatar", status=404)
+
+    def test_avatar_edits_are_account_scoped_and_omission_preserves_the_image(self):
+        link = self.enable()
+        path = PUBLIC + link + "/avatar"
+        self.request(path, status=404)
+        first = base64.b64encode(bytes(160 * 160 * 4)).decode()
+        self.assertEqual(link, self.enable(avatarPixels=first))
+        png = self.request(path)
+        self.assertEqual(link, self.enable(displayName="Updated"))
+        self.assertEqual(png, self.request(path))
+        other = self.store.register_user("other", "password")
+        second = base64.b64encode(b"\xff" * (160 * 160 * 4)).decode()
+        other_link = self.request(SHARE, "POST", {"displayName": "Updated", "avatarPixels": second,
+                                                "userId": self.uid, "token": link}, token=other["token"])["token"]
+        replacement = self.request(PUBLIC + other_link + "/avatar")
+        self.assertNotEqual(png, replacement)
+        self.assertEqual(png, self.request(path))
+        self.assertEqual(link, self.enable(avatarPixels=second))
+        self.assertEqual(replacement, self.request(path))
+        self.assertEqual(link, self.enable(avatarPixels=None))
+        self.assertNotIn("hasAvatar", self.request(SHARE, token=self.login))
+        self.assertNotIn("hasAvatar", self.request(PUBLIC + link))
+        self.request(path, status=404)
+        self.assertEqual(replacement, self.request(PUBLIC + other_link + "/avatar"))
+
+    def test_invalid_avatar_leaves_share_and_image_unchanged(self):
+        valid = base64.b64encode(bytes(160 * 160 * 4)).decode()
+        token = self.enable(avatarPixels=valid)
+        path = PUBLIC + token + "/avatar"
+        settings = self.request(SHARE, token=self.login)
+        png = self.request(path)
+        for bad in (False, [], {}, "", "data:image/png;base64,AAAA", valid[:-4], valid + "AAAA",
+                    "!" + valid[1:], valid[:-2] + "AA", valid[:-3] + "B=="):
+            self.request(SHARE, "POST", {"displayName": "Changed", "listed": True, "rotate": True,
+                                        "avatarPixels": bad}, token=self.login, status=400)
+        for auth, status in ((None, 401), (token, 401), ("legacy-key", 403)):
+            self.request(SHARE, "POST", {"displayName": "Changed", "avatarPixels": None}, token=auth, status=status)
+        self.request(path, "POST", token=self.login, status=404)
+        self.request(path, "DELETE", token=self.login, status=404)
+        self.assertEqual(settings, self.request(SHARE, token=self.login))
+        self.assertEqual(png, self.request(path))
 
     def test_private_import_hides_before_insert_and_uses_live_pcvr_updates(self):
         token = self.enable(listed=True, showTimes=True)

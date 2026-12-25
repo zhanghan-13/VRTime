@@ -44,10 +44,10 @@ from urllib.parse import parse_qs, urlparse
 
 if __package__:
     from .leaderboard import build_leaderboard
-    from .share_qr import normalize_origin, qr_png
+    from .share_qr import avatar_png, normalize_origin, qr_png
 else:
     from leaderboard import build_leaderboard
-    from share_qr import normalize_origin, qr_png
+    from share_qr import avatar_png, normalize_origin, qr_png
 
 APP_VERSION = "1.5.0"
 DISCOVERY_MAGIC = b"VRTIME_DISCOVER_V1"
@@ -376,7 +376,8 @@ class VRTimeStore:
                     display_name TEXT NOT NULL,
                     show_times INTEGER NOT NULL DEFAULT 0,
                     listed INTEGER NOT NULL DEFAULT 0,
-                    listed_id TEXT
+                    listed_id TEXT,
+                    avatar_png BLOB
                 );
 
                 CREATE TABLE IF NOT EXISTS hidden_game_packages (
@@ -420,6 +421,8 @@ class VRTimeStore:
                 conn.execute("ALTER TABLE profile_shares ADD COLUMN listed INTEGER NOT NULL DEFAULT 0")
             if "listed_id" not in share_columns:
                 conn.execute("ALTER TABLE profile_shares ADD COLUMN listed_id TEXT")
+            if "avatar_png" not in share_columns:
+                conn.execute("ALTER TABLE profile_shares ADD COLUMN avatar_png BLOB")
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_shares_listed_id ON profile_shares(listed_id)")
             conn.execute("UPDATE profile_shares SET listed_id = lower(hex(randomblob(16))) "
                          "WHERE listed = 1 AND listed_id IS NULL")
@@ -800,17 +803,22 @@ class VRTimeStore:
     # A share link can only select a public projection. It is never a login token.
     def get_share(self, user_id: str) -> dict[str, Any]:
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT * FROM profile_shares WHERE user_id = ?", (user_id,)).fetchone()
-        return self._share_settings(row)
+            return self._share_settings(conn, user_id)
 
     @staticmethod
-    def _share_settings(row: sqlite3.Row | None) -> dict[str, Any]:
+    def _share_settings(conn: sqlite3.Connection, user_id: str) -> dict[str, Any]:
+        row = conn.execute(
+            "SELECT token, display_name, show_times, listed, avatar_png IS NOT NULL AS has_avatar "
+            "FROM profile_shares WHERE user_id = ?", (user_id,),
+        ).fetchone()
         if not row:
             return {"enabled": False}
         settings = {"enabled": True, "token": row["token"], "displayName": row["display_name"],
                     "showTimes": bool(row["show_times"])}
         if row["listed"]:
             settings["listed"] = True
+        if row["has_avatar"]:
+            settings["hasAvatar"] = True
         return settings
 
     def set_share(self, user_id: str, settings: dict[str, Any]) -> dict[str, Any]:
@@ -824,6 +832,8 @@ class VRTimeStore:
             raise ValueError("公开昵称需为 1–32 个可显示字符")
         if not isinstance(show_times, bool) or not isinstance(rotate, bool):
             raise ValueError("showTimes 和 rotate 需为布尔值")
+        pixels = settings.get("avatarPixels")
+        avatar = avatar_png(pixels) if pixels is not None else None
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
@@ -841,18 +851,19 @@ class VRTimeStore:
                 """UPDATE profile_shares SET listed_id = CASE
                        WHEN listed = 0 THEN NULL
                        WHEN ? OR listed_id IS NULL THEN lower(hex(randomblob(16)))
-                       ELSE listed_id END
+                       ELSE listed_id END,
+                       avatar_png = CASE WHEN ? THEN ? ELSE avatar_png END
                    WHERE user_id = ?""",
-                (rotate, user_id),
+                (rotate, "avatarPixels" in settings, avatar, user_id),
             )
-            row = conn.execute("SELECT * FROM profile_shares WHERE user_id = ?", (user_id,)).fetchone()
-        return self._share_settings(row)
+            return self._share_settings(conn, user_id)
 
     def leaderboard(self, game_id: str | None = None) -> dict[str, Any] | None:
         with self._lock:
             with self._connect() as conn:
                 participants = conn.execute(
-                    "SELECT user_id, display_name, listed_id FROM profile_shares WHERE listed = 1 AND user_id <> ?",
+                    "SELECT user_id, display_name, listed_id, avatar_png IS NOT NULL "
+                    "FROM profile_shares WHERE listed = 1 AND user_id <> ?",
                     (LEGACY_USER_ID,),
                 ).fetchall()
             return build_leaderboard(self, participants, game_id)
@@ -930,15 +941,21 @@ class VRTimeStore:
             groups.setdefault(cid, set()).add(package.lower())
         return cls._expand_hidden(hidden, groups.values())
 
-    def _lookup_share(self, token: str) -> sqlite3.Row | None:
+    def _lookup_share(self, token: str, *, include_avatar: bool = False) -> sqlite3.Row | None:
         with self._lock, self._connect() as conn:
             return conn.execute(
-                "SELECT * FROM profile_shares WHERE token = ? OR (listed = 1 AND listed_id = ? AND user_id <> ?)",
-                (token, token, LEGACY_USER_ID),
+                "SELECT user_id, display_name, show_times, avatar_png IS NOT NULL AS has_avatar, "
+                "CASE WHEN ? THEN avatar_png END AS avatar_png "
+                "FROM profile_shares WHERE token = ? OR (listed = 1 AND listed_id = ? AND user_id <> ?)",
+                (include_avatar, token, token, LEGACY_USER_ID),
             ).fetchone()
 
     def has_share(self, token: str) -> bool:
         return self._lookup_share(token) is not None
+
+    def get_public_avatar(self, token: str) -> bytes | None:
+        row = self._lookup_share(token, include_avatar=True)
+        return row["avatar_png"] if row else None
 
     def get_public_profile(
         self, token: str, date: str | None = None, year: int | None = None,
@@ -947,8 +964,11 @@ class VRTimeStore:
             row = self._lookup_share(token)
             if not row:
                 return None
-            return self.get_profile(row["user_id"], row["display_name"], bool(row["show_times"]), date,
-                                    public=True, year=year)
+            profile = self.get_profile(row["user_id"], row["display_name"], bool(row["show_times"]), date,
+                                       public=True, year=year)
+            if date is None and row["has_avatar"]:
+                profile["hasAvatar"] = True
+            return profile
 
     # ------------------------------------------------------------------
     # Custom Cross-Platform Game Aliases (per user)
@@ -2698,6 +2718,7 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
         self._send_cors_headers()
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Robots-Tag", "noindex")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
@@ -2832,9 +2853,14 @@ class VRTimeRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/v1/public/"):
-            match = re.fullmatch(r"/api/v1/public/([A-Za-z0-9_-]{32})(/day)?", path)
+            match = re.fullmatch(r"/api/v1/public/([A-Za-z0-9_-]{32})(/day|/avatar)?", path)
             data = None
-            if match:
+            if match and match[2] == "/avatar":
+                avatar = self.server.store.get_public_avatar(match[1])
+                if avatar is not None:
+                    self._send_bytes(HTTPStatus.OK, avatar, "image/png")
+                    return
+            elif match:
                 try:
                     year = _requested_year(qs)
                     date = None

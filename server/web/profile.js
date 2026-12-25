@@ -22,6 +22,20 @@ window.VRView = (() => {
     return el;
   }
 
+  function avatar(node, name, profileId, preview) {
+    const initial = Array.from(name.trim() || 'V')[0].toUpperCase();
+    node.setAttribute('aria-hidden','true');
+    node.textContent = initial;
+    if (!profileId && !preview) return;
+    const img = new Image();
+    img.alt = '';
+    img.loading = 'lazy';
+    img.onerror = () => img.replaceWith(initial);
+    // Browsers can reuse an earlier image within this document even with no-store.
+    img.src = preview || '/api/v1/public/' + encodeURIComponent(profileId) + '/avatar?v=' + Date.now();
+    node.replaceChildren(img);
+  }
+
   // Draw the same small night landscape on the profile and the exported card.
   function landscape(ctx) {
     ctx.save();
@@ -433,7 +447,9 @@ window.VRView = (() => {
     canvas.width = 1240; canvas.height = 600; canvas.setAttribute('aria-hidden','true');
     const ctx = canvas.getContext('2d');
     ctx.scale(2,2); landscape(ctx);
-    add(hero,'h1','',data.displayName);
+    const player = onRevoked ? add(hero,'div','hero-player') : hero;
+    if (onRevoked) avatar(add(player,'span','avatar'), data.displayName, data.hasAvatar && location.pathname.slice(3));
+    add(player,'h1','',data.displayName);
     add(hero,'div','hero-label','累计 VR 时长');
     const total = add(hero,'div','total');
     for (const part of duration(data.summary.totalMs).split(' ')) {
@@ -489,5 +505,5 @@ window.VRView = (() => {
     guest(root);
     window.addEventListener('pageshow', e => { if (e.persisted) guest(root); });
   }
-  return {render, message, duration, landscape, level};
+  return {render, message, duration, landscape, level, avatar};
 })();

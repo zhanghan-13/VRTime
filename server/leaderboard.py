@@ -63,7 +63,11 @@ def _players(totals, profiles):
 def build_leaderboard(store, participants, game_id=None):
     """Return public totals or a single game, without querying unlisted accounts."""
     today = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=store.tz_offset_minutes)).date().isoformat()
-    profiles = {uid: {"displayName": name, "profileId": listed_id} for uid, name, listed_id in participants}
+    profiles = {}
+    for uid, name, listed_id, has_avatar in participants:
+        profiles[uid] = {"displayName": name, "profileId": listed_id}
+        if has_avatar:
+            profiles[uid]["hasAvatar"] = True
     totals = {}
     records = []
     parents = {}

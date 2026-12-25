@@ -16,7 +16,7 @@ class LeaderboardTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.store = VRTimeStore(Path(temp.name) / "board.db")
-        self.people = [("private-a", "Amy", "a" * 32), ("private-b", "Bob", "b" * 32)]
+        self.people = [("private-a", "Amy", "a" * 32, False), ("private-b", "Bob", "b" * 32, False)]
 
     def play(self, uid, package, name, hours=1, *, baseline=False, **fields):
         item = {"packageName": package, "appName": name, "durationMs": hours * HOUR,
@@ -73,6 +73,8 @@ class LeaderboardTest(unittest.TestCase):
         upgraded = VRTimeStore(self.store.db_path)
         [player] = upgraded.leaderboard()["players"]
         self.assertNotEqual("b" * 32, player["profileId"])
+        self.assertNotIn("hasAvatar", player)
+        self.assertIsNone(upgraded.get_public_avatar(player["profileId"]))
         self.assertEqual(upgraded.get_public_profile("b" * 32), upgraded.get_public_profile(player["profileId"]))
         self.assertEqual([player], VRTimeStore(self.store.db_path).leaderboard()["players"])
 
@@ -113,7 +115,7 @@ class LeaderboardTest(unittest.TestCase):
         self.play("private-b", "steam:620980", "Beat Saber", 4, baseline=True, platform="pcvr", category="streaming")
         result = build_leaderboard(self.store, self.people)
         self.assertEqual([9 * HOUR, 5 * HOUR], [row["totalMs"] for row in result["players"]])
-        for uid, name, profile_id in self.people:
+        for uid, name, profile_id, _ in self.people:
             total = self.store.get_overview(user_id=uid)["summary"]["totalMs"]
             self.assertIn({"displayName": name, "profileId": profile_id, "totalMs": total}, result["players"])
         [game] = result["games"]
@@ -173,7 +175,7 @@ class LeaderboardTest(unittest.TestCase):
         self.play("private-a", "com.VirtualDesktop.Android", "Virtual Desktop")
         self.play("private-a", "quest.one", "Target")
         self.play("private-b", "quest.two", "Target")
-        same = [(uid, "Same", profile_id) for uid, _, profile_id in self.people]
+        same = [(uid, "Same", profile_id, has_avatar) for uid, _, profile_id, has_avatar in self.people]
         board = build_leaderboard(self.store, same + same[:1])
         self.assertCountEqual(["a" * 32, "b" * 32], [p["profileId"] for p in board["players"]])
         [game] = board["games"]

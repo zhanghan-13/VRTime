@@ -53,8 +53,7 @@
           player.href = '/p/' + encodeURIComponent(item.profileId);
           player.setAttribute('aria-label', '查看' + item.displayName + '的访客主页');
         }
-        const initial = Array.from(item.displayName)[0].toUpperCase();
-        add(player, 'span', 'avatar', initial).setAttribute('aria-hidden', 'true');
+        VRView.avatar(add(player, 'span', 'avatar'), item.displayName, item.hasAvatar && item.profileId);
         add(player, 'span', 'name', item.displayName);
       }
       add(row, 'span', 'time', VRView.duration(item.totalMs));

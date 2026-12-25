@@ -217,6 +217,45 @@ def check_dashboard_filter(page):
     assert "Trail" not in page.locator("#day-list").inner_text()
 
 
+def check_avatars(owner, viewer, link, directory):
+    def check_image(image, color):
+        expect(image).to_be_visible()
+        expect(image).to_have_js_property("naturalWidth", 160)
+        expect(image).to_have_js_property("naturalHeight", 160)
+        # A pixel near the edge detects stretching instead of a centered square crop.
+        assert image.evaluate("""img => {
+          const ctx = document.createElement('canvas').getContext('2d');
+          ctx.drawImage(img, 0, 0);
+          return Array.from(ctx.getImageData(5, 5, 1, 1).data);
+        }""") == [*color, 255]
+
+    expect(viewer.locator(".hero .avatar")).to_have_text("旅")
+    for color in [(50, 150, 90), (210, 80, 60)]:
+        sample = Image.new("RGB", (320, 160), "black")
+        sample.paste(color, (80, 0, 240, 160))
+        sample.save(directory / "avatar.png")
+        owner.locator(".vr-share input[type=file]").set_input_files(directory / "avatar.png")
+        expect(owner.locator(".vs-save")).to_be_visible()
+        check_image(owner.locator(".vs-avatar-preview img"), color)
+        owner.click(".vs-save")
+        expect(owner.locator(".vs-save")).to_be_hidden()
+        check_image(owner.locator(".vs-avatar-preview img"), color)
+        viewer.goto(link)
+        check_image(viewer.locator(".hero .avatar img"), color)
+        viewer.locator(".ranking-link").click()
+        check_image(viewer.locator(".player .avatar img"), color)
+        viewer.locator(".player .avatar img").click()
+        expect(viewer.locator("h1")).to_have_text("旅行者")
+        check_image(viewer.locator(".hero .avatar img"), color)
+
+    owner.click(".vs-avatar-remove")
+    expect(owner.locator(".vs-avatar-preview")).to_have_text("旅")
+    owner.click(".vs-save")
+    expect(owner.locator(".vs-save")).to_be_hidden()
+    viewer.goto(link)
+    expect(viewer.locator(".hero .avatar")).to_have_text("旅")
+
+
 def check_hidden_game(owner, viewer, link):
     # A failed update must clear the old poster and leave unrelated edits intact.
     owner.fill("[name=nickname]", "旅行者 2")
@@ -365,6 +404,7 @@ def main():
         expect(viewer.locator(".year-label")).to_contain_text("2026")
         assert not viewer.locator(".year-switch").count()
         check_profile_filter(viewer, guest=True)
+        check_avatars(owner, viewer, link, directory)
         check_hidden_game(owner, viewer, link)
 
         # A sync adds a non-adjacent year, including an older game missing from 2026.
@@ -519,7 +559,7 @@ def main():
         expect(owner.locator(".vs-games label").first).to_have_text("Archive")
         check_guest_timeline(viewer, store, private.public_url, now)
         assert not errors, errors
-        print("PASS: poster, QR, copy, direct guest link, active years, game filters on three views, "
+        print("PASS: avatars, poster, QR, copy, direct guest link, active years, game filters on three views, "
               "guest timeline and rank pagination, time privacy, hidden games, rotation, revocation, QR failure")
 
 

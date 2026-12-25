@@ -78,6 +78,29 @@ window.VRShare = (() => {
     return origin.origin + '/p/' + settings.token;
   }
 
+  // Only send the cropped pixels. The original file and its metadata stay on the device.
+  async function prepareAvatar(file) {
+    if (!['image/jpeg','image/png','image/webp'].includes(file.type))
+      throw new Error('请选择 JPG、PNG 或 WebP 图片。');
+    if (file.size > 20 * 1024 * 1024) throw new Error('请选择不超过 20 MB 的图片。');
+    const src = URL.createObjectURL(file);
+    try {
+      const img = new Image();
+      img.src = src;
+      await img.decode();
+      const size = 160, w = img.naturalWidth, h = img.naturalHeight, side = Math.min(w,h);
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img,(w-side)/2,(h-side)/2,side,side,0,0,size,size);
+      const bytes = ctx.getImageData(0,0,size,size).data;
+      return {preview:canvas.toDataURL(), pixels:btoa(Array.from(bytes, b=>String.fromCharCode(b)).join(''))};
+    } catch {
+      throw new Error('无法读取这张图片，请换一张试试。');
+    } finally { URL.revokeObjectURL(src); }
+  }
+
   let dialog;
   function close() {
     if (dialog) { dialog.close(); dialog.remove(); dialog = null; }
@@ -106,10 +129,19 @@ window.VRShare = (() => {
               </div>
               <p class="vs-status" role="status"></p>
             </div>
+            <div class="vs-avatar">
+              <input type="file" accept="image/jpeg,image/png,image/webp" aria-label="选择头像图片" hidden>
+              <button type="button" class="vs-avatar-upload">
+                <span class="vs-avatar-preview"></span>
+                <span><span class="vs-avatar-action">上传头像</span><small>JPG、PNG 或 WebP · 居中裁剪</small></span>
+              </button>
+              <button type="button" class="vs-avatar-remove" hidden>移除头像</button>
+            </div>
+            <p class="vs-avatar-error" role="alert"></p>
             <label>公开昵称<input type="text" name="nickname" maxlength="32" autocomplete="off" required placeholder="给自己取个名字"></label>
-            <p>持有链接的人可查看昵称、游戏时长和历年日历。主页随同步更新，海报保留近 26 周。</p>
+            <p>持有链接的人可查看头像、昵称、游戏时长和历年日历。主页随同步更新，海报保留近 26 周。</p>
             <label class="vs-check"><input type="checkbox" name="times">同时公开每次游玩的起止时刻和平台</label>
-            <label class="vs-check"><input type="checkbox" name="listed">参加公开排行榜，展示昵称、总时长和各游戏时长，允许从榜单访问我的访客主页</label>
+            <label class="vs-check"><input type="checkbox" name="listed">参加公开排行榜，展示头像、昵称和游玩时长，允许从榜单访问我的访客主页</label>
             <button class="vs-privacy" type="button">隐藏游戏<span>正在读取…</span></button>
             <p class="vs-warning" hidden></p>
             <div class="vs-pair">
@@ -139,7 +171,7 @@ window.VRShare = (() => {
       </section>`;
     const $ = sel => modal.querySelector(sel);
     const form = $('form'), fieldset = $('form fieldset'), status = $('.vs-status'), notice = $('.vs-notice');
-    const name = form.elements.nickname, times = form.elements.times, listed = form.elements.listed, image = $('img');
+    const name = form.elements.nickname, times = form.elements.times, listed = form.elements.listed, image = $('.vs-image img');
     const input = $('.vs-link'), retry = $('.vs-retry'), download = $('.vs-download');
     const alive = () => dialog === modal && modal.open;
     let profile, settings, url, file, posterVersion = 0, visibilityReady = false;
@@ -311,8 +343,43 @@ window.VRShare = (() => {
       }
       if (alive() && target === url) status.textContent = '访客主页链接已复制';
     }
+    const picker = $('.vs-avatar input'), avatarError = $('.vs-avatar-error');
+    const upload = $('.vs-avatar-upload'), remove = $('.vs-avatar-remove');
+    // Omit unchanged avatars. An explicit null removes the image on save.
+    let avatarChange;
+    function showAvatar() {
+      const saved = avatarChange === undefined && settings.hasAvatar;
+      VRView.avatar($('.vs-avatar-preview'), name.value, saved && settings.token, avatarChange?.preview);
+      remove.hidden = !saved && !avatarChange;
+      $('.vs-avatar-action').textContent = remove.hidden ? '上传头像' : '更换头像';
+    }
+    upload.onclick = () => picker.click();
+    picker.onchange = async () => {
+      const selected = picker.files[0];
+      if (!selected) return;
+      picker.value = '';
+      fieldset.disabled = true;
+      avatarError.textContent = '';
+      try {
+        avatarChange = await prepareAvatar(selected);
+        if (!alive()) return;
+        showAvatar();
+        edits();
+      } catch(e) {
+        avatarError.textContent = e.message;
+      } finally {
+        fieldset.disabled = false;
+      }
+    };
+    remove.onclick = () => {
+      avatarChange = settings.hasAvatar ? null : undefined;
+      avatarError.textContent = '';
+      showAvatar();
+      edits();
+      upload.focus();
+    };
     function edits() {
-      const dirty = settings.enabled && (settings.displayName !== name.value.trim() ||
+      const dirty = settings.enabled && (avatarChange !== undefined || settings.displayName !== name.value.trim() ||
         settings.showTimes !== times.checked || !!settings.listed !== listed.checked);
       $('.vs-save').hidden = settings.enabled && !dirty;
       $('.vs-save').disabled = $('.vs-publish-link').disabled = !visibilityReady;
@@ -330,6 +397,9 @@ window.VRShare = (() => {
         onLink(url);
         settings = result;
         name.value = result.displayName || '';
+        avatarChange = undefined;
+        avatarError.textContent = '';
+        showAvatar();
         times.checked = !!result.showTimes;
         listed.checked = !!result.listed;
         $('.vs-enabled').hidden = $('.vs-manage').hidden = !result.enabled;
@@ -353,15 +423,20 @@ window.VRShare = (() => {
       if (!visibilityReady) return;
       if (!name.value.trim()) { notice.textContent = '请填写公开昵称'; name.focus(); return; }
       if (!$('.vs-save').hidden) refresh('POST',{
-        displayName:name.value.trim(), showTimes:times.checked, listed:listed.checked
+        displayName:name.value.trim(), showTimes:times.checked, listed:listed.checked,
+        avatarPixels:avatarChange && avatarChange.pixels
       }, e.submitter?.value==='copy');
     };
-    name.oninput = times.onchange = listed.onchange = edits;
+    times.onchange = listed.onchange = edits;
+    name.oninput = () => {
+      if (remove.hidden) showAvatar();
+      edits();
+    };
     name.onchange = () => { if (!settings.enabled && profile) preview(settings); };
     retry.onclick = () => preview(settings);
     input.onclick = () => input.select();
     $('.vs-stop').onclick = () => {
-      if (confirm('关闭后会退出排行榜，旧二维码和链接都会失效。已保存的图片仍会保留，确定关闭？')) refresh('DELETE');
+      if (confirm('关闭后会退出排行榜、移除公开头像，旧二维码和链接都会失效。已保存的图片仍会保留，确定关闭？')) refresh('DELETE');
     };
     $('.vs-rotate').onclick = () => {
       if (confirm('更换后旧二维码和链接会立即失效，确定更换？'))

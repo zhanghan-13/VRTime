@@ -26,6 +26,11 @@ button:active:not(:disabled),.action:active { transform:scale(.97) }
 .hero canvas { position:absolute; right:0; top:0; width:auto; height:100%; z-index:-1; pointer-events:none }
 .hero::before { content:""; position:absolute; z-index:-1; inset:0; background:linear-gradient(90deg,#102d31 12%,transparent 100%) }
 .hero h1 { max-width:70%; font-size:21px; font-weight:550; overflow-wrap:anywhere; text-shadow:0 1px 7px #102d31 }
+.avatar { display:grid; place-items:center; flex:none; overflow:hidden; border-radius:50%; background:var(--soft); color:var(--green); font-weight:700 }
+.avatar img { display:block; width:100%; height:100%; object-fit:cover }
+.hero-player { display:flex; align-items:center; gap:14px }
+.hero-player .avatar { width:58px; height:58px; font-size:25px; box-shadow:0 0 0 2px #ffffff52 }
+.hero-player + .hero-label { margin-top:17px }
 .hero-label { margin-top:23px; font-size:13px; color:#b8dcd4 }
 .total { font-size:clamp(50px,6vw,72px); letter-spacing:-.055em; font-weight:650; line-height:1.1; margin:1px 0 24px }
 .total small { margin:0 .9em 0 .4em; font-size:16px; color:#d8ede7; font-weight:500; letter-spacing:normal }
@@ -171,6 +176,8 @@ footer { text-align:center; padding:0 12px; line-height:1.9 }
   .hero { border-radius:19px; padding:20px }
   .hero canvas { right:0; width:84%; height:auto; opacity:.83 }
   .hero h1 { font-size:18px; max-width:57% }
+  .hero-player { gap:10px }
+  .hero-player .avatar { width:44px; height:44px; font-size:20px }
   .hero-label { margin-top:30px }
   .total { margin-bottom:21px; font-size:clamp(37px,11vw,54px) }
   .total small { font-size:13px }
