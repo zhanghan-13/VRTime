@@ -53,6 +53,24 @@ function Save-VRTimeConfig($config) {
     }
 }
 
+function New-VRTimeAction([string]$Python) {
+    # A console app can open Windows Terminal before -WindowStyle Hidden takes effect.
+    # Version the GUI launcher by source so renewal never overwrites a running binary.
+    $source = Join-Path $PSScriptRoot 'RunPowerShell.cs'
+    if (!(Test-Path -LiteralPath $source)) { throw '缺少 RunPowerShell.cs。' }
+    $version = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.Substring(0, 12)
+    $bin = Join-Path $env:LOCALAPPDATA 'VRTime\SteamCloud\bin'
+    $launcher = Join-Path $bin "VRTimeBackground-$version.exe"
+    if (!(Test-Path -LiteralPath $launcher -PathType Leaf)) {
+        [IO.Directory]::CreateDirectory($bin) | Out-Null
+        $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
+        $output = & $compiler /nologo /target:winexe /optimize+ "/out:$launcher" $source
+        if ($LASTEXITCODE -ne 0) { throw "无法生成 VRTime 后台启动器。$output" }
+    }
+    $arguments = "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -WindowStyle Hidden -File `"$PSCommandPath`" -Run -PythonExe `"$Python`""
+    New-ScheduledTaskAction -Execute $launcher -Argument $arguments
+}
+
 function Get-VRTimeTriggers {
     New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
     # A console interruption can stop the worker without triggering RestartOnFailure.
@@ -140,6 +158,7 @@ if ($Uninstall) {
     $origin = Get-VRTimeOrigin $Server
     if (!(Test-Path -LiteralPath $worker)) { throw '缺少 steam_cloud_sync.py。' }
     $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+    $action = New-VRTimeAction $python
     $credential = Get-Credential -Message "请登录 VRTime（$origin），输入用户名或邮箱及密码。"
     if (!$credential) { return }
     try { $auth = Invoke-VRTimeAuth $origin $credential }
@@ -152,8 +171,6 @@ if ($Uninstall) {
         if ($old.privateOpenVR) { $new.privateOpenVR = $old.privateOpenVR }
     }
     Save-VRTimeConfig $new
-    $arguments = "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -WindowStyle Hidden -File `"$PSCommandPath`" -Run -PythonExe `"$python`""
-    $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument $arguments
     $trigger = @(Get-VRTimeTriggers)
     $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) `

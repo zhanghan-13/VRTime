@@ -32,11 +32,11 @@ python .\vrtime_recover.py --steam-id "$env:STEAM_ID64" --steam-api-key "$env:ST
 ```powershell
 $bin = Join-Path $env:LOCALAPPDATA 'VRTime\SteamCloud\bin'
 New-Item -ItemType Directory -Force -Path $bin | Out-Null
-Copy-Item -LiteralPath .\windows_cloud_sync.ps1, .\steam_cloud_sync.py, .\vrtime_recover.py -Destination $bin -Force
+Copy-Item -LiteralPath .\windows_cloud_sync.ps1, .\RunPowerShell.cs, .\steam_cloud_sync.py, .\vrtime_recover.py -Destination $bin -Force
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "$bin\windows_cloud_sync.ps1"
 ```
 
-首次登录后立即启动，以后随当前 Windows 用户登录运行。它每 30 秒检查一次 Steam 日志，只上传启用后启动、且 Steam 已记录退出的 VR 游戏。游戏退出时若头显还在待机，采集器会等到唤醒或待机超过 15 分钟再结算。跨午夜按北京时间分到两天。不会把旧的 Steam 累计时长重新传一遍。需要补以前的记录请用上面的历史导入工具。
+安装脚本用 Windows 自带的 .NET Framework 编译无窗口启动器。首次登录后立即启动，以后随当前 Windows 用户登录在后台运行。它每 30 秒检查一次 Steam 日志，只上传启用后启动、且 Steam 已记录退出的 VR 游戏。游戏退出时若头显还在待机，采集器会等到唤醒或待机超过 15 分钟再结算。跨午夜按北京时间分到两天。不会把旧的 Steam 累计时长重新传一遍。需要补以前的记录请用上面的历史导入工具。
 
 密码仅用于登录。Windows 为当前用户加密保存登录令牌，令牌过期后重新运行上面的命令。同一服务和账号续期时保留原来的采集起点、私人游戏设置和待传记录。采集器使用本机 Steam 日志，多个 Steam 账号共用电脑时请留意上传范围。计划任务每 5 分钟尝试恢复已停止的进程，不会重复启动。要持续暂停，请在任务计划程序禁用当前用户的 `VRTimeSteamCloud-` 任务。
 
